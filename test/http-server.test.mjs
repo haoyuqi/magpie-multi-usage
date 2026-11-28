@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
 import { loadConfig } from "../src/config.mjs";
-import { startHttpServer, TOKEN_HEADER } from "../src/http-server.mjs";
+import { startHttpServer, DEFAULT_PORT, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
 async function withTempDir(fn) {
@@ -45,6 +48,209 @@ function rawHttpRequest({ port, method = "GET", requestPath = "/", headers = {},
       req.write(body);
     }
     req.end();
+  });
+}
+
+/**
+ * Minimal http.Server stand-in for deterministically driving the bind backoff
+ * state machine without real sockets. Each listen() call consumes the next
+ * scripted step: a socket error code, "listening", or "deferred".
+ */
+class FakeBindServer extends EventEmitter {
+  constructor({ script = ["listening"], addressValue = { port: 50000 } } = {}) {
+    super();
+    this.script = script;
+    this.addressValue = addressValue;
+    this.listenCalls = 0;
+    this.pending = null;
+    this.listeningState = false;
+  }
+
+  listen() {
+    const step = this.script[Math.min(this.listenCalls, this.script.length - 1)];
+    this.listenCalls += 1;
+    if (step === "listening") {
+      queueMicrotask(() => {
+        this.listeningState = true;
+        this.emit("listening");
+      });
+      return;
+    }
+    if (step === "deferred") {
+      this.pending = {
+        fail: (code) => {
+          this.pending = null;
+          queueMicrotask(() => this.emit("error", Object.assign(new Error(code), { code })));
+        },
+        succeed: () => {
+          this.pending = null;
+          queueMicrotask(() => {
+            this.listeningState = true;
+            this.emit("listening");
+          });
+        },
+      };
+      return;
+    }
+    queueMicrotask(() => this.emit("error", Object.assign(new Error(step), { code: step })));
+  }
+
+  address() {
+    return this.addressValue;
+  }
+
+  get listening() {
+    return this.listeningState;
+  }
+
+  close(callback) {
+    this.listeningState = false;
+    if (callback) {
+      queueMicrotask(callback);
+    }
+  }
+}
+
+function installFakeServerFactory(fake) {
+  const original = http.createServer;
+  http.createServer = (handler) => {
+    if (typeof handler === "function") {
+      fake.on("request", handler);
+    }
+    return fake;
+  };
+  return () => {
+    http.createServer = original;
+  };
+}
+
+function installHandledPromise() {
+  const NativePromise = Promise;
+  class HandledPromise extends NativePromise {
+    constructor(executor) {
+      super(executor);
+      // Mark the created promise as handled so the deliberate rejection of the
+      // internal `ready` promise in the throw path cannot fail the test run.
+      NativePromise.prototype.then.call(this, undefined, () => {});
+    }
+
+    static get [Symbol.species]() {
+      return NativePromise;
+    }
+  }
+  globalThis.Promise = HandledPromise;
+  return () => {
+    globalThis.Promise = NativePromise;
+  };
+}
+
+function createMockResponse() {
+  return {
+    statusCode: null,
+    headers: null,
+    body: null,
+    ended: false,
+    writeHead(status, headers) {
+      this.statusCode = status;
+      this.headers = headers;
+      return this;
+    },
+    end(payload) {
+      this.body = payload === undefined ? "" : String(payload);
+      this.ended = true;
+      if (this.onEnd) {
+        this.onEnd();
+      }
+    },
+  };
+}
+
+function dispatchSyntheticRequest(server, req) {
+  const res = createMockResponse();
+  const done = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(res), 1000);
+    res.onEnd = () => {
+      clearTimeout(timer);
+      resolve(res);
+    };
+  });
+  server.emit("request", req, res);
+  return done;
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for the controlled bind attempt");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+async function sendOversizedChunkedBody({ port, host, token }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    const timers = [];
+    let response = "";
+    let settled = false;
+    const cleanup = () => {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+    };
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      socket.destroy();
+      resolve(response);
+    };
+
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      response += chunk;
+    });
+    socket.on("error", (err) => {
+      if (response) {
+        finish();
+      } else if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    });
+    socket.on("close", finish);
+    socket.on("connect", () => {
+      const safeWrite = (text) => {
+        if (socket.destroyed) {
+          return;
+        }
+        try {
+          socket.write(text);
+        } catch {
+          // The server may have already closed the connection after a 413.
+        }
+      };
+      safeWrite(
+        `POST /api/config HTTP/1.1\r\nHost: ${host}\r\n` +
+        `${TOKEN_HEADER}: ${token}\r\n` +
+        "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+      );
+      const chunk = "a".repeat(180 * 1024);
+      const frame = (text) => `${text.length.toString(16)}\r\n${text}\r\n`;
+      safeWrite(frame(chunk));
+      timers.push(setTimeout(() => {
+        safeWrite(frame(chunk));
+        timers.push(setTimeout(() => {
+          safeWrite(frame("trailing"));
+          safeWrite("0\r\n\r\n");
+        }, 30));
+      }, 30));
+      timers.push(setTimeout(finish, 3000));
+    });
   });
 }
 
@@ -339,6 +545,613 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       } finally {
         await stopPluginServerForTests();
         resetSharedSyncEngines();
+      }
+    });
+  });
+
+  it("rejects non-loopback, hostless, and metadata-less synthetic clients", async () => {
+    await withTempDir(async (dir) => {
+      const fake = new FakeBindServer({ script: ["listening"], addressValue: { port: 0 } });
+      const restoreHttp = installFakeServerFactory(fake);
+      try {
+        const handle = await startHttpServer({
+          port: 0,
+          dataDir: path.join(dir, "data"),
+          magpieConfigDir: path.join(dir, "magpie"),
+          env: {},
+        });
+        const host = "127.0.0.1:0";
+
+        // No socket at all: the loopback guard treats an empty address as local.
+        const health = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "/api/health",
+          headers: { host },
+        });
+        assert.equal(health.statusCode, 200);
+        assert.equal(JSON.parse(health.body).ok, true);
+
+        // An absent Host header is rejected.
+        const hostless = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "/api/health",
+          headers: {},
+        });
+        assert.equal(hostless.statusCode, 403);
+
+        // IPv4-mapped IPv6 loopback is accepted, others are rejected.
+        const mappedLoopback = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "/api/health",
+          headers: { host },
+          socket: { remoteAddress: "::ffff:127.0.0.1" },
+        });
+        assert.equal(mappedLoopback.statusCode, 200);
+
+        for (const remoteAddress of ["10.1.2.3", "::ffff:10.1.2.3"]) {
+          const forbidden = await dispatchSyntheticRequest(handle.server, {
+            method: "GET",
+            url: "/api/health",
+            headers: { host },
+            socket: { remoteAddress },
+          });
+          assert.equal(forbidden.statusCode, 403);
+          assert.equal(forbidden.body, "Forbidden");
+        }
+
+        // Missing method, URL, and navigation headers fall back safely.
+        const metadataLess = await dispatchSyntheticRequest(handle.server, { headers: { host } });
+        assert.equal(metadataLess.statusCode, 403);
+        assert.equal(metadataLess.body, "Navigation request required");
+
+        // An absolute non-special-scheme target parses with an empty pathname;
+        // the handler must fall back to "/" and still enforce navigation.
+        const emptyPathname = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "sc://h",
+          headers: { host, "sec-fetch-mode": "navigate" },
+          socket: { remoteAddress: "127.0.0.1" },
+        });
+        assert.equal(emptyPathname.statusCode, 200);
+        assert.match(emptyPathname.body, /window\.__MULTI_USAGE_TOKEN__/);
+
+        // An empty presented token never authorizes a mutation.
+        const emptyToken = await dispatchSyntheticRequest(handle.server, {
+          method: "POST",
+          url: "/api/config",
+          headers: { host, [TOKEN_HEADER]: "" },
+        });
+        assert.equal(emptyToken.statusCode, 401);
+
+        await handle.close();
+      } finally {
+        restoreHttp();
+      }
+    });
+  });
+
+  it("accepts string request chunks and surfaces request stream errors", async () => {
+    await withTempDir(async (dir) => {
+      const fake = new FakeBindServer({ script: ["listening"], addressValue: { port: 50001 } });
+      const restoreHttp = installFakeServerFactory(fake);
+      try {
+        const handle = await startHttpServer({
+          port: 0,
+          dataDir: path.join(dir, "data"),
+          magpieConfigDir: path.join(dir, "magpie"),
+          env: {},
+        });
+        const host = "127.0.0.1:50001";
+
+        const chunkedReq = new EventEmitter();
+        chunkedReq.method = "POST";
+        chunkedReq.url = "/api/config";
+        chunkedReq.headers = { host, [TOKEN_HEADER]: handle.token };
+        const chunkedPending = dispatchSyntheticRequest(handle.server, chunkedReq);
+        chunkedReq.emit("data", JSON.stringify({ deviceName: "Chunked Node" }));
+        chunkedReq.emit("end");
+        const chunkedRes = await chunkedPending;
+        assert.equal(chunkedRes.statusCode, 200);
+        assert.equal(JSON.parse(chunkedRes.body).deviceName, "Chunked Node");
+
+        const failedReq = new EventEmitter();
+        failedReq.method = "POST";
+        failedReq.url = "/api/config";
+        failedReq.headers = { host, [TOKEN_HEADER]: handle.token };
+        const failedPending = dispatchSyntheticRequest(handle.server, failedReq);
+        failedReq.emit("error", new Error("socket reset"));
+        const failedRes = await failedPending;
+        assert.equal(failedRes.statusCode, 400);
+        assert.match(failedRes.body, /socket reset/);
+
+        // Events that arrive after the body has been rejected are ignored.
+        const lateReq = new EventEmitter();
+        lateReq.method = "POST";
+        lateReq.url = "/api/config";
+        lateReq.headers = { host, [TOKEN_HEADER]: handle.token };
+        lateReq.resume = () => {};
+        const latePending = dispatchSyntheticRequest(handle.server, lateReq);
+        lateReq.emit("data", "a".repeat(300 * 1024));
+        lateReq.emit("end");
+        lateReq.emit("error", new Error("late reset"));
+        const lateRes = await latePending;
+        assert.equal(lateRes.statusCode, 413);
+
+        await handle.close();
+      } finally {
+        restoreHttp();
+      }
+    });
+  });
+
+  it("defends against an empty generated session token", async () => {
+    await withTempDir(async (dir) => {
+      const fake = new FakeBindServer({ script: ["listening"], addressValue: { port: 50002 } });
+      const restoreHttp = installFakeServerFactory(fake);
+      const realRandomBytes = crypto.randomBytes;
+      // Failpoint: a degenerate RNG yields an empty session token.
+      crypto.randomBytes = (size) => (size === 32 ? Buffer.alloc(0) : realRandomBytes(size));
+      try {
+        const handle = await startHttpServer({
+          port: 0,
+          dataDir: path.join(dir, "data"),
+          magpieConfigDir: path.join(dir, "magpie"),
+          env: {},
+        });
+        assert.equal(handle.token, "");
+
+        const health = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "/api/health",
+          headers: { host: "127.0.0.1:50002" },
+        });
+        assert.equal(health.statusCode, 200);
+
+        const authorized = await dispatchSyntheticRequest(handle.server, {
+          method: "GET",
+          url: "/api/config",
+          headers: { host: "127.0.0.1:50002", [TOKEN_HEADER]: "" },
+        });
+        assert.equal(authorized.statusCode, 200);
+
+        await handle.close();
+      } finally {
+        crypto.randomBytes = realRandomBytes;
+        restoreHttp();
+      }
+    });
+  });
+
+  it("covers bind retries, exhausted retries, deferred retry failures, and close races", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+
+      // 1. A retry that succeeds binds the scripted port.
+      const successFake = new FakeBindServer({
+        script: ["EADDRINUSE", "listening"],
+        addressValue: { port: 50011 },
+      });
+      const restoreSuccess = installFakeServerFactory(successFake);
+      let successHandle;
+      try {
+        successHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          bgInitialDelayMs: 5,
+          bgMaxDelayMs: 10,
+        });
+        assert.equal(await successHandle.ready, 50011);
+        assert.equal(successHandle.listening, true);
+        assert.equal(successHandle.port, 50011);
+      } finally {
+        if (successHandle) {
+          await successHandle.close();
+        }
+        restoreSuccess();
+      }
+
+      // 2. Exhausted retries reject ready with the original bind error.
+      const exhaustedFake = new FakeBindServer({ script: ["EADDRINUSE"] });
+      const restoreExhausted = installFakeServerFactory(exhaustedFake);
+      const restorePromise = installHandledPromise();
+      let exhaustedHandle;
+      try {
+        exhaustedHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          maxBgRetries: 0,
+        });
+        await assert.rejects(exhaustedHandle.ready, (err) => err.code === "EADDRINUSE");
+        assert.equal(exhaustedHandle.listening, false);
+      } finally {
+        if (exhaustedHandle) {
+          await exhaustedHandle.close();
+        }
+        restorePromise();
+        restoreExhausted();
+      }
+
+      // 3. A non-EADDRINUSE retry failure rejects ready.
+      const failingFake = new FakeBindServer({ script: ["EADDRINUSE", "EACCES"] });
+      const restoreFailing = installFakeServerFactory(failingFake);
+      let failingHandle;
+      try {
+        failingHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          bgInitialDelayMs: 5,
+        });
+        await assert.rejects(failingHandle.ready, (err) => err.code === "EACCES");
+      } finally {
+        if (failingHandle) {
+          await failingHandle.close();
+        }
+        restoreFailing();
+      }
+
+      // 4. Closing while a retry bind is pending resolves ready and stops retrying.
+      const pendingFake = new FakeBindServer({ script: ["EADDRINUSE", "deferred"] });
+      const restorePending = installFakeServerFactory(pendingFake);
+      let pendingHandle;
+      try {
+        pendingHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          bgInitialDelayMs: 5,
+        });
+        await waitFor(() => pendingFake.pending !== null);
+        await pendingHandle.close();
+        assert.equal(await pendingHandle.ready, null);
+        pendingFake.pending.fail("EADDRINUSE");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(pendingFake.listenCalls, 2);
+      } finally {
+        if (pendingHandle) {
+          await pendingHandle.close();
+        }
+        restorePending();
+      }
+
+      // 5. A bind that resolves after close is shut down before becoming ready.
+      const lateFake = new FakeBindServer({ script: ["EADDRINUSE", "deferred"] });
+      const restoreLate = installFakeServerFactory(lateFake);
+      let lateHandle;
+      try {
+        lateHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          bgInitialDelayMs: 5,
+        });
+        await waitFor(() => lateFake.pending !== null);
+        await lateHandle.close();
+        lateFake.pending.succeed();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(lateHandle.listening, false);
+        assert.equal(await lateHandle.ready, null);
+      } finally {
+        if (lateHandle) {
+          await lateHandle.close();
+        }
+        restoreLate();
+      }
+
+      // 6. A queued retry that cannot be cancelled still observes close().
+      const uncancellableFake = new FakeBindServer({ script: ["EADDRINUSE"] });
+      const restoreUncancellable = installFakeServerFactory(uncancellableFake);
+      const realSetTimeout = globalThis.setTimeout;
+      let uncancellableHandle;
+      try {
+        globalThis.setTimeout = (fn, delay, ...args) => {
+          realSetTimeout(fn, delay, ...args);
+          return 0;
+        };
+        uncancellableHandle = await startHttpServer({
+          port: 0,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          bgInitialDelayMs: 20,
+          bgMaxDelayMs: 20,
+        });
+        await uncancellableHandle.close();
+        await new Promise((resolve) => realSetTimeout(resolve, 60));
+        assert.equal(await uncancellableHandle.ready, null);
+        assert.equal(uncancellableHandle.listening, false);
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        if (uncancellableHandle) {
+          await uncancellableHandle.close();
+        }
+        restoreUncancellable();
+      }
+    });
+  });
+
+  it("surfaces non-EADDRINUSE initial bind failures", async () => {
+    await withTempDir(async (dir) => {
+      const fake = new FakeBindServer({ script: ["EACCES"] });
+      const restoreHttp = installFakeServerFactory(fake);
+      const restorePromise = installHandledPromise();
+      try {
+        await assert.rejects(
+          () => startHttpServer({
+            port: 0,
+            dataDir: path.join(dir, "data"),
+            magpieConfigDir: path.join(dir, "magpie"),
+            env: {},
+          }),
+          (err) => err.code === "EACCES",
+        );
+        // Allow the internal ready rejection to be observed while marked handled.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } finally {
+        restorePromise();
+        restoreHttp();
+      }
+    });
+  });
+
+  it("falls back to the default port and tolerates sockets without an address", async () => {
+    await withTempDir(async (dir) => {
+      const fake = new FakeBindServer({ script: ["listening"], addressValue: null });
+      const restoreHttp = installFakeServerFactory(fake);
+      try {
+        const handle = await startHttpServer({
+          port: "not-a-port",
+          dataDir: path.join(dir, "data"),
+          magpieConfigDir: path.join(dir, "magpie"),
+          env: {},
+        });
+        assert.equal(await handle.ready, DEFAULT_PORT);
+        assert.equal(handle.port, DEFAULT_PORT);
+        await handle.close();
+      } finally {
+        restoreHttp();
+      }
+    });
+  });
+
+  it("handles empty, invalid, and oversized JSON bodies plus unknown routes", async () => {
+    await withTempDir(async (dir) => {
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir: path.join(dir, "data"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+      });
+      const host = `127.0.0.1:${handle.port}`;
+      const authHeaders = {
+        Host: host,
+        [TOKEN_HEADER]: handle.token,
+        "Content-Type": "application/json",
+      };
+      try {
+        // Empty body resolves to an empty patch and succeeds.
+        const emptyBody = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: authHeaders,
+        });
+        assert.equal(emptyBody.status, 200);
+
+        // Non-object JSON bodies are rejected.
+        for (const body of ["[]", "null", '"text"']) {
+          const nonObject = await rawHttpRequest({
+            port: handle.port,
+            method: "POST",
+            requestPath: "/api/config",
+            headers: authHeaders,
+            body,
+          });
+          assert.equal(nonObject.status, 400, body);
+          assert.match(nonObject.text, /JSON body must be an object/);
+        }
+
+        const invalidJson = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: authHeaders,
+          body: "{not-json",
+        });
+        assert.equal(invalidJson.status, 400);
+        assert.match(invalidJson.text, /Invalid JSON request body/);
+
+        // Default summary range and unknown API/static routes.
+        const defaultSummary = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/api/summary",
+          headers: { Host: host, [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(defaultSummary.status, 200);
+
+        // A validated loopback Origin is echoed back verbatim in CORS headers.
+        const loopbackOrigin = `http://127.0.0.1:${handle.port}`;
+        const withOrigin = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/api/health",
+          headers: { Host: host, Origin: loopbackOrigin },
+        });
+        assert.equal(withOrigin.status, 200);
+        assert.equal(withOrigin.headers["access-control-allow-origin"], loopbackOrigin);
+
+        const unknownApi = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/unknown",
+          headers: authHeaders,
+        });
+        assert.equal(unknownApi.status, 404);
+        assert.equal(JSON.parse(unknownApi.text).error, "Not Found");
+
+        const unknownStatic = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/not-an-asset",
+          headers: { Host: host },
+        });
+        assert.equal(unknownStatic.status, 404);
+        assert.equal(unknownStatic.text, "Not Found");
+
+        // An unconfigured connection probe returns 400 without a body.
+        const emptyProbe = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/test-connection",
+          headers: authHeaders,
+        });
+        assert.equal(emptyProbe.status, 400);
+
+        // Whitespace-only tokens are treated as absent.
+        const blankTokenProbe = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/test-connection",
+          headers: authHeaders,
+          body: JSON.stringify({ githubToken: "   " }),
+        });
+        assert.equal(blankTokenProbe.status, 400);
+
+        // Bodies above the limit are rejected while the stream keeps draining.
+        const oversized = await sendOversizedChunkedBody({
+          port: handle.port,
+          host,
+          token: handle.token,
+        });
+        assert.match(oversized, /^HTTP\/1\.1 413/m);
+        assert.match(oversized, /Request body exceeds maximum allowed size/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("serializes an absent route result without a body", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        engine: { dataDir, getSummary: async () => undefined },
+      });
+      try {
+        const res = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/api/summary",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.text, "");
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("returns 500 for non-validation config write failures", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+      });
+      const realRename = fs.rename;
+      // Failpoint: an OS write failure without an error code must surface as a
+      // generic 500 CONFIG_ERROR rather than a validation error.
+      fs.rename = async () => {
+        throw new Error("simulated disk full");
+      };
+      try {
+        const res = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: {
+            Host: `127.0.0.1:${handle.port}`,
+            [TOKEN_HEADER]: handle.token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ deviceName: "Disk Full Node" }),
+        });
+        assert.equal(res.status, 500);
+        assert.equal(JSON.parse(res.text).code, "CONFIG_ERROR");
+        assert.match(JSON.parse(res.text).error, /disk full/);
+      } finally {
+        fs.rename = realRename;
+        await handle.close();
+      }
+    });
+  });
+
+  it("injects the bootstrap token by fallback head insertion and returns 500 for missing UI files", async () => {
+    await withTempDir(async (dir) => {
+      const uiDir = path.join(dir, "ui");
+      await fs.mkdir(uiDir);
+      await fs.writeFile(
+        path.join(uiDir, "index.html"),
+        "<!doctype html><html><head><title>Custom</title></head><body></body></html>",
+        "utf8",
+      );
+
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir: path.join(dir, "data"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        uiDir,
+      });
+      try {
+        const nav = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/",
+          headers: { Host: `127.0.0.1:${handle.port}`, "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(nav.status, 200);
+        assert.match(nav.text, /<script nonce="[^"]*">window\.__MULTI_USAGE_TOKEN__=/);
+        assert.ok(nav.text.indexOf("window.__MULTI_USAGE_TOKEN__") < nav.text.indexOf("</head>"));
+      } finally {
+        await handle.close();
+      }
+
+      const broken = await startHttpServer({
+        port: 0,
+        dataDir: path.join(dir, "data2"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        uiDir: path.join(dir, "missing-ui"),
+      });
+      const realReadFile = fs.readFile;
+      // Failpoint: an error with no message must fall back to the generic text.
+      fs.readFile = async () => {
+        throw new Error("");
+      };
+      try {
+        const res = await rawHttpRequest({
+          port: broken.port,
+          requestPath: "/index.html",
+          headers: { Host: `127.0.0.1:${broken.port}`, "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(res.status, 500);
+        assert.equal(JSON.parse(res.text).error, "Internal server error");
+      } finally {
+        fs.readFile = realReadFile;
+        await broken.close();
       }
     });
   });
