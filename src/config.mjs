@@ -1,0 +1,368 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { ensureDir, readJsonStrict, writeJsonAtomic } from "./atomic-fs.mjs";
+
+export const PLUGIN_ID = "magpie-multi-usage";
+export const GITHUB_TOKEN_ENV = "MAGPIE_MULTI_USAGE_GITHUB_TOKEN";
+export const DATA_DIR_ENV = "MAGPIE_MULTI_USAGE_DATA_DIR";
+export const MAGPIE_CONFIG_DIR_ENV = "MAGPIE_CONFIG_DIR";
+
+export const DEFAULT_CONFIG = Object.freeze({
+  port: 18792,
+  deviceName: "",
+  repo: "",
+  branch: "",
+  prefix: "devices",
+  pushEnabled: true,
+  pushIntervalSec: 300,
+  filterForwarded: true,
+});
+
+const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,128}$/;
+const PREFIX_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]/g;
+
+export class ConfigError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = "ConfigError";
+    this.code = code;
+  }
+}
+
+/**
+ * Resolve Magpie's configuration directory (read-only by this plugin).
+ */
+export function resolveMagpieConfigDir({ env = process.env, homeDir = os.homedir() } = {}) {
+  const explicit = typeof env[MAGPIE_CONFIG_DIR_ENV] === "string"
+    ? env[MAGPIE_CONFIG_DIR_ENV].trim()
+    : "";
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+
+  const xdg = typeof env.XDG_CONFIG_HOME === "string" ? env.XDG_CONFIG_HOME.trim() : "";
+  if (xdg) {
+    return path.resolve(xdg, "magpie");
+  }
+
+  return path.resolve(homeDir, ".config", "magpie");
+}
+
+/**
+ * Deterministically resolve this plugin's isolated data directory so both
+ * index.mjs (HTTP service) and hooks.mjs (headless hook) share state safely.
+ */
+export function resolveDataDir({
+  inputDirectory = "",
+  optionDataDir = "",
+  env = process.env,
+  homeDir = os.homedir(),
+} = {}) {
+  const candidates = [
+    inputDirectory,
+    env[DATA_DIR_ENV],
+    optionDataDir,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return path.resolve(candidate.trim());
+    }
+  }
+  return path.join(resolveMagpieConfigDir({ env, homeDir }), "plugin-data", PLUGIN_ID);
+}
+
+export function getConfigPaths(dataDir) {
+  const root = path.resolve(dataDir);
+  return {
+    root,
+    configFile: path.join(root, "config.json"),
+    credentialsFile: path.join(root, "credentials.json"),
+    stateFile: path.join(root, "state.json"),
+    localMonthsDir: path.join(root, "local-months"),
+    localRowIndexFile: path.join(root, "local-row-index.json"),
+    remoteCacheDir: path.join(root, "remote-cache"),
+  };
+}
+
+export function normalizeRepo(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_REPO", "Repository must be a string in owner/repo format.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (!REPO_PATTERN.test(trimmed) || trimmed.includes("..")) {
+    throw new ConfigError("INVALID_REPO", "Repository must use owner/repo format without path traversal.");
+  }
+  const [owner, repo] = trimmed.split("/");
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
+    throw new ConfigError("INVALID_REPO", "Repository must use valid owner and repo names.");
+  }
+  return trimmed;
+}
+
+export function normalizeBranch(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_BRANCH", "Branch name must be a string.");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (
+    !BRANCH_PATTERN.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.endsWith(".lock")
+  ) {
+    throw new ConfigError("INVALID_BRANCH", "Branch name contains invalid git ref characters.");
+  }
+  return trimmed;
+}
+
+export function normalizePrefix(value) {
+  if (value === undefined || value === null) {
+    return DEFAULT_CONFIG.prefix;
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_PREFIX", "Folder prefix must be a string.");
+  }
+  const trimmed = value.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) {
+    return DEFAULT_CONFIG.prefix;
+  }
+  if (trimmed.includes("\\")) {
+    throw new ConfigError("INVALID_PREFIX", "Folder prefix must use forward slashes.");
+  }
+  const segments = trimmed.split("/");
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === ".." || !PREFIX_SEGMENT_PATTERN.test(segment)) {
+      throw new ConfigError("INVALID_PREFIX", "Folder prefix contains invalid path segments.");
+    }
+  }
+  return segments.join("/");
+}
+
+export function normalizeDeviceName(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_DEVICE_NAME", "Device name must be a string.");
+  }
+  return value.replace(CONTROL_CHARS_PATTERN, "").trim().slice(0, 80);
+}
+
+export function normalizePort(value, fallback = DEFAULT_CONFIG.port) {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+    throw new ConfigError("INVALID_PORT", "Port must be an integer between 1024 and 65535.");
+  }
+  return parsed;
+}
+
+export function normalizePushIntervalSec(value, fallback = DEFAULT_CONFIG.pushIntervalSec) {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 30 || parsed > 86400) {
+    throw new ConfigError("INVALID_PUSH_INTERVAL", "Push interval must be an integer between 30 and 86400 seconds.");
+  }
+  return parsed;
+}
+
+function normalizeBoolean(value, fieldName, fallback) {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+  if (typeof value !== "boolean") {
+    throw new ConfigError("INVALID_BOOLEAN", `${fieldName} must be a boolean.`);
+  }
+  return value;
+}
+
+/**
+ * Normalize and allowlist configuration fields.
+ * Unknown and secret-bearing fields (e.g., token, githubToken, pat) are dropped.
+ */
+export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ConfigError("INVALID_CONFIG", "Configuration must be a plain object.");
+  }
+  return {
+    port: raw.port !== undefined ? normalizePort(raw.port, base.port) : base.port,
+    deviceName: raw.deviceName !== undefined ? normalizeDeviceName(raw.deviceName) : base.deviceName,
+    repo: raw.repo !== undefined ? normalizeRepo(raw.repo) : base.repo,
+    branch: raw.branch !== undefined ? normalizeBranch(raw.branch) : base.branch,
+    prefix: raw.prefix !== undefined ? normalizePrefix(raw.prefix) : base.prefix,
+    pushEnabled: normalizeBoolean(raw.pushEnabled, "pushEnabled", base.pushEnabled),
+    pushIntervalSec: raw.pushIntervalSec !== undefined
+      ? normalizePushIntervalSec(raw.pushIntervalSec, base.pushIntervalSec)
+      : base.pushIntervalSec,
+    filterForwarded: normalizeBoolean(raw.filterForwarded, "filterForwarded", base.filterForwarded),
+  };
+}
+
+/**
+ * Load non-sensitive plugin configuration from <dataDir>/config.json.
+ * Throws if config.json exists but cannot be read or parsed (never silently resets).
+ */
+export async function loadConfig(dataDir, { defaults = {} } = {}) {
+  const base = sanitizeConfig(defaults, DEFAULT_CONFIG);
+  const { configFile } = getConfigPaths(dataDir);
+  const result = await readJsonStrict(configFile);
+
+  if (result.status === "missing") {
+    return base;
+  }
+  if (result.status === "error") {
+    throw new ConfigError(
+      "CONFIG_READ_ERROR",
+      `Failed to read plugin config at ${configFile}: ${result.code}`,
+      { cause: result.error },
+    );
+  }
+
+  return sanitizeConfig(result.value, base);
+}
+
+/**
+ * Merge and persist non-sensitive configuration atomically to <dataDir>/config.json.
+ */
+export async function saveConfig(dataDir, patch, { defaults = {} } = {}) {
+  const current = await loadConfig(dataDir, { defaults });
+  const next = sanitizeConfig(patch, current);
+  const { root, configFile } = getConfigPaths(dataDir);
+  await ensureDir(root, 0o700);
+  await writeJsonAtomic(configFile, next, { mode: 0o600 });
+  return next;
+}
+
+/**
+ * Return a non-reversible masked hint for UI display.
+ */
+export function maskToken(token) {
+  if (typeof token !== "string") {
+    return "";
+  }
+  const trimmed = token.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed.length <= 8) {
+    return "***";
+  }
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
+/**
+ * Load the GitHub PAT from environment variable or 0600 credentials.json.
+ * Throws on unreadable/corrupt credentials.json rather than silently returning empty.
+ */
+export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
+  const envToken = typeof env[GITHUB_TOKEN_ENV] === "string" ? env[GITHUB_TOKEN_ENV].trim() : "";
+  if (envToken) {
+    return { token: envToken, source: "env" };
+  }
+
+  const { credentialsFile } = getConfigPaths(dataDir);
+  const result = await readJsonStrict(credentialsFile);
+  if (result.status === "missing") {
+    return { token: "", source: "none" };
+  }
+  if (result.status === "error") {
+    throw new ConfigError(
+      "CREDENTIALS_READ_ERROR",
+      `Failed to read credentials file at ${credentialsFile}: ${result.code}`,
+      { cause: result.error },
+    );
+  }
+  if (result.value === null || typeof result.value !== "object" || Array.isArray(result.value)) {
+    throw new ConfigError("CREDENTIALS_INVALID", "Credentials file must contain a JSON object.");
+  }
+
+  const rawToken = result.value.githubToken;
+  if (rawToken !== undefined && typeof rawToken !== "string") {
+    throw new ConfigError("CREDENTIALS_INVALID", "Stored githubToken must be a string.");
+  }
+  const trimmed = typeof rawToken === "string" ? rawToken.trim() : "";
+  return {
+    token: trimmed,
+    source: trimmed ? "file" : "none",
+  };
+}
+
+/**
+ * Persist the GitHub PAT strictly to <dataDir>/credentials.json with mode 0600.
+ */
+export async function saveGitHubToken(dataDir, token) {
+  if (typeof token !== "string" || !token.trim()) {
+    throw new ConfigError("INVALID_TOKEN", "GitHub token must be a non-empty string.");
+  }
+  const trimmed = token.trim();
+  if (CONTROL_CHARS_PATTERN.test(trimmed)) {
+    throw new ConfigError("INVALID_TOKEN", "GitHub token contains invalid control characters.");
+  }
+
+  const { root, credentialsFile } = getConfigPaths(dataDir);
+  await ensureDir(root, 0o700);
+  await writeJsonAtomic(
+    credentialsFile,
+    {
+      githubToken: trimmed,
+      updatedAt: new Date().toISOString(),
+    },
+    { mode: 0o600 },
+  );
+  return {
+    tokenConfigured: true,
+    tokenHint: maskToken(trimmed),
+  };
+}
+
+/**
+ * Remove <dataDir>/credentials.json if present.
+ */
+export async function clearGitHubToken(dataDir) {
+  const { credentialsFile } = getConfigPaths(dataDir);
+  try {
+    await fs.unlink(credentialsFile);
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Build the safe, non-sensitive config payload exposed to GET /api/config.
+ * Never includes the raw GitHub PAT.
+ */
+export async function getPublicConfigView(dataDir, { deviceId = "", defaults = {}, env = process.env } = {}) {
+  const config = await loadConfig(dataDir, { defaults });
+  const cred = await loadGitHubToken(dataDir, { env });
+  return {
+    ...config,
+    deviceId,
+    tokenConfigured: Boolean(cred.token),
+    tokenSource: cred.source,
+    tokenHint: maskToken(cred.token),
+  };
+}
