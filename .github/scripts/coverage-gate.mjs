@@ -8,16 +8,6 @@
 // HTML/CSS/SVG) are not loadable by the Node suite and are therefore
 // outside this gate; they are exercised in the real Magpie host.
 //
-// Threshold rationale: the current suite achieves 100% line and function
-// coverage and >= 98.9% branch coverage on every gated file. The three
-// sub-100 branch spots are two provably dead fallbacks
-// (src/ui/view-model.mjs `|| MESSAGES.en`, src/sync-engine.mjs
-// `config.prefix || "devices"`) and one V8 implicit-completion artifact
-// in src/github-store.mjs `request()` (try always returns, catch always
-// throws, so V8's fall-off-the-end counter is unreachable by any test).
-// Thresholds leave margin for V8 counting variance between Node 22 and
-// Node 24 while still catching any real coverage regression.
-//
 // Reporter compatibility:
 // - Node 22 (TAP): report on stderr, "# "-prefixed lines, lists every
 //   loaded file. A gated file missing from the report fails the gate.
