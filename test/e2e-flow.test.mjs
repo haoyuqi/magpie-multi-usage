@@ -443,6 +443,8 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         assert.equal(initial.tokenConfigured, false);
 
         // 2. zh selection persists to config.json and echoes back without leaking token fields.
+        // Intentional CJK fixture: device names set via the UI must round-trip
+        // non-ASCII data through config.json, so this deliberately uses CJK text.
         const saveZh = await httpCall({
           port: server.port,
           method: "POST",

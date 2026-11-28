@@ -47,6 +47,7 @@
 
 - **Offline and isolated**: Tests must never touch real `HOME`, `~/.config/magpie`, or live external networks. Always create disposable temp directories (`fs.mkdtemp`) and clean them up in `finally`.
 - **i18n catalog coverage**: `MESSAGES.en` and `MESSAGES.zh` in [src/ui/view-model.mjs](../src/ui/view-model.mjs) must define the exact same key set, and every literal `t(lang, "key")` key referenced by [src/ui/app.js](../src/ui/app.js) must exist in both catalogs (enforced by `test/ui-view-model.test.mjs`).
+- **Intentional non-ASCII fixtures**: Keep tests in English, except deliberately non-ASCII data exercising CJK/UTF-8 persistence or asserting the `zh` i18n catalog, each with a brief comment stating that intent (see the `deviceName` round-trip in `test/e2e-flow.test.mjs`).
 - **Resource cleanup**: Close every ephemeral HTTP server and clear every timer created by a test before the test exits.
 - **Dual-runtime verification**: Run both `node --test test/*.test.mjs` and `bun test test/` with an isolated `HOME` (e.g., `HOME=$(mktemp -d)`) inside the development container and in GitHub Actions CI (Node 22, Node 24, and Bun) before merging a PR.
 - **Red-before-fix**: Every new security guard or bug fix must include a test that fails when the guard or fix is removed.
