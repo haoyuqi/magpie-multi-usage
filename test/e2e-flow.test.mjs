@@ -279,4 +279,231 @@ describe("end-to-end HTTP + sync + relay flow", () => {
       }
     });
   });
+
+  it("serves local usage out of the box with no relay configured and zero remote traffic", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "3333333333333333", name: "Laptop" }),
+        "utf8",
+      );
+
+      let gatewayHits = 0;
+      const fakeMagpie = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        res.setHeader("Content-Type", "application/json");
+        gatewayHits += 1;
+        const cursor = url.searchParams.get("cursor");
+        res.end(JSON.stringify({
+          rows: cursor === "start"
+            ? [
+                {
+                  id: "loc_boot_1",
+                  seq: 1,
+                  t: "2026-11-28T02:00:00Z",
+                  agent: "opencode",
+                  provider: "magpie",
+                  model: "glm-4.7",
+                  in: 1000,
+                  out: 300,
+                  cache_read: 2000,
+                  cache_write: 100,
+                  cost: 0.22,
+                  status: 200,
+                  via: "",
+                },
+              ]
+            : [],
+          deleted: [],
+          next_cursor: "c_done",
+          has_more: false,
+        }));
+      });
+      await new Promise((resolve) => fakeMagpie.listen(0, "127.0.0.1", resolve));
+
+      // Guard server: if the plugin contacts any GitHub endpoint while unconfigured, this fails loudly.
+      const guard = createFakeGitHubServer({ expectedToken: "github_pat_NEVER_USED", repos: {} });
+      const apiBaseUrl = await guard.listen();
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: `http://127.0.0.1:${fakeMagpie.address().port}`,
+        apiBaseUrl,
+        timeZone: "UTC",
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        env: {},
+      });
+      const server = await startHttpServer({ port: 0, dataDir, magpieConfigDir: magpieDir, env: {}, engine });
+
+      try {
+        const host = `127.0.0.1:${server.port}`;
+        const pageRes = await httpCall({
+          port: server.port,
+          reqPath: "/",
+          headers: { Host: host, "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(pageRes.status, 200);
+        const token = pageRes.text.match(/window\.__MULTI_USAGE_TOKEN__="([0-9a-f]+)"/)[1];
+        const authHeaders = {
+          Host: host,
+          Origin: "null",
+          [TOKEN_HEADER]: token,
+          "Content-Type": "application/json",
+        };
+
+        // 1. Boot auto-ingest: exactly what app.js syncLocalOnBoot() sends (no push, no pull).
+        const boot = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false }),
+        });
+        assert.equal(boot.status, 200);
+        const bootBody = JSON.parse(boot.text);
+        assert.equal(bootBody.local.ok, true);
+        assert.equal(bootBody.push.skipped, true);
+        assert.equal(bootBody.pull.skipped, true);
+        assert.equal(bootBody.summary.totals.calls, 1);
+        assert.equal(bootBody.summary.totals.totalTokens, 3400);
+        assert.equal(bootBody.summary.totals.excludedForwarded, 0);
+
+        // 2. A default full refresh also stays fully offline while no repo/token is configured.
+        const refresh = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all" }),
+        });
+        assert.equal(refresh.status, 200);
+        const refreshBody = JSON.parse(refresh.text);
+        assert.equal(refreshBody.push.reason, "not_configured");
+        assert.equal(refreshBody.pull.reason, "not_configured");
+        assert.equal(refreshBody.summary.totals.calls, 1);
+
+        // 3. Local-only summary reflects ingested usage with the local device healthy.
+        const summary = await httpCall({
+          port: server.port,
+          reqPath: "/api/summary?range=7d&device=all",
+          headers: authHeaders,
+        });
+        assert.equal(summary.status, 200);
+        const summaryBody = JSON.parse(summary.text);
+        const local = summaryBody.devices.find((d) => d.deviceId === "3333333333333333");
+        assert.ok(local, "local device must appear in the zero-config summary");
+        assert.equal(local.status, "ok");
+        assert.equal(local.totals.totalTokens, 3400);
+
+        assert.ok(gatewayHits >= 1, "local gateway feed must have been ingested");
+        assert.equal(guard.operations.length, 0, "no GitHub API traffic may occur while unconfigured");
+        assert.deepEqual(await fs.readdir(magpieDir), ["usage-computer.json"]);
+      } finally {
+        await server.close();
+        await guard.close();
+        await new Promise((resolve) => fakeMagpie.close(resolve));
+      }
+    });
+  });
+
+  it("persists and validates the language selection across /api/config round-trips", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+
+      const engine = createSyncEngine({ dataDir, magpieConfigDir: magpieDir, timeZone: "UTC", env: {} });
+      const server = await startHttpServer({ port: 0, dataDir, magpieConfigDir: magpieDir, env: {}, engine });
+
+      try {
+        const host = `127.0.0.1:${server.port}`;
+        const pageRes = await httpCall({
+          port: server.port,
+          reqPath: "/",
+          headers: { Host: host, "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(pageRes.status, 200);
+        const token = pageRes.text.match(/window\.__MULTI_USAGE_TOKEN__="([0-9a-f]+)"/)[1];
+        const authHeaders = {
+          Host: host,
+          Origin: "null",
+          [TOKEN_HEADER]: token,
+          "Content-Type": "application/json",
+        };
+
+        // 1. Default view is "auto" before any selection.
+        const initial = JSON.parse(
+          (await httpCall({ port: server.port, reqPath: "/api/config", headers: authHeaders })).text,
+        );
+        assert.equal(initial.lang, "auto");
+        assert.equal(initial.tokenConfigured, false);
+
+        // 2. zh selection persists to config.json and echoes back without leaking token fields.
+        // Intentional CJK fixture: device names set via the UI must round-trip
+        // non-ASCII data through config.json, so this deliberately uses CJK text.
+        const saveZh = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({ lang: "zh", deviceName: "本地工作站" }),
+        });
+        assert.equal(saveZh.status, 200);
+        const savedView = JSON.parse(saveZh.text);
+        assert.equal(savedView.lang, "zh");
+        assert.equal(savedView.deviceName, "本地工作站");
+        assert.equal(Object.hasOwn(savedView, "githubToken"), false);
+
+        const diskCfg = JSON.parse(await fs.readFile(path.join(dataDir, "config.json"), "utf8"));
+        assert.equal(diskCfg.lang, "zh");
+        assert.equal(diskCfg.deviceName, "本地工作站");
+        assert.equal(Object.hasOwn(diskCfg, "githubToken"), false);
+
+        // 3. A partial update without lang keeps the previous selection.
+        const partial = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({ deviceName: "Workstation" }),
+        });
+        assert.equal(partial.status, 200);
+        assert.equal(JSON.parse(partial.text).lang, "zh");
+
+        // 4. Mixed-case input normalizes to lowercase auto.
+        const autoSave = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({ lang: "AUTO" }),
+        });
+        assert.equal(autoSave.status, 200);
+        assert.equal(JSON.parse(autoSave.text).lang, "auto");
+
+        // 5. Unsupported languages are rejected upfront without mutating stored config.
+        const bad = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({ lang: "fr" }),
+        });
+        assert.equal(bad.status, 400);
+        assert.equal(JSON.parse(bad.text).code, "INVALID_LANG");
+        const afterBad = JSON.parse(
+          (await httpCall({ port: server.port, reqPath: "/api/config", headers: authHeaders })).text,
+        );
+        assert.equal(afterBad.lang, "auto");
+
+        assert.deepEqual(await fs.readdir(magpieDir), []);
+      } finally {
+        await server.close();
+      }
+    });
+  });
 });

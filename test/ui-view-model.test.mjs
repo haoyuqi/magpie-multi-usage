@@ -3,12 +3,15 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  MESSAGES,
   buildDailyChartModel,
   buildTokenMix,
   extractDeviceWarnings,
   formatCompactTokens,
   formatCoverageWindow,
+  formatExactNumber,
   formatPercent,
+  formatTimestamp,
   formatUsd,
   resolveLang,
   statusLabel,
@@ -88,6 +91,130 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(warnings.length, 1);
     assert.equal(warnings[0].displayName, "Remote B");
     assert.equal(warnings[0].lastError, "GitHub timeout");
+  });
+
+  it("resolves language with fallbacks and keeps en/zh catalogs aligned", () => {
+    assert.equal(resolveLang(), "en");
+    assert.equal(resolveLang(null), "en");
+    assert.equal(resolveLang(""), "en");
+    assert.equal(resolveLang("  zh-TW "), "zh");
+    assert.equal(resolveLang("ZH"), "zh");
+    assert.equal(resolveLang("fr-FR"), "en");
+    assert.equal(resolveLang(42), "en");
+
+    assert.equal(t("en", "__missing__"), "__missing__");
+    assert.equal(t("zh", "__missing__"), "__missing__");
+
+    const enKeys = Object.keys(MESSAGES.en).sort();
+    const zhKeys = Object.keys(MESSAGES.zh).sort();
+    assert.deepEqual(zhKeys, enKeys, "en and zh catalogs must define the exact same key set");
+    assert.ok(enKeys.length >= 60, "expected the redesigned dashboard catalog to stay non-trivial");
+  });
+
+  it("covers every i18n key referenced by the UI with an entry in both catalogs", async () => {
+    const appJs = await fs.readFile(path.join(path.resolve(import.meta.dirname, "..", "src", "ui"), "app.js"), "utf8");
+    const usedKeys = new Set();
+    for (const match of appJs.matchAll(/\bt\(\s*[A-Za-z0-9_.]+,\s*"([A-Za-z0-9_]+)"\s*\)/g)) {
+      usedKeys.add(match[1]);
+    }
+    assert.ok(usedKeys.size >= 40, "expected a meaningful number of literal t() keys in app.js");
+
+    for (const key of usedKeys) {
+      assert.ok(Object.hasOwn(MESSAGES.en, key), `missing en i18n key used by app.js: ${key}`);
+      assert.ok(Object.hasOwn(MESSAGES.zh, key), `missing zh i18n key used by app.js: ${key}`);
+    }
+  });
+
+  it("formats timestamps, status labels, and exact numbers deterministically", () => {
+    assert.equal(formatTimestamp(null, "en"), "Never");
+    assert.equal(formatTimestamp("", "zh"), "从未");
+    assert.equal(formatTimestamp("not-a-date", "en"), "not-a-date");
+
+    // Build the instant from local clock components so the expected string is timezone-independent.
+    const localInstant = new Date(2026, 10, 28, 9, 5).toISOString();
+    assert.equal(formatTimestamp(localInstant), "2026-11-28 09:05");
+    assert.equal(formatTimestamp(localInstant, "zh"), "2026-11-28 09:05");
+
+    assert.equal(statusLabel("ok", "en"), "Synced");
+    assert.equal(statusLabel("stale", "en"), "Cached");
+    assert.equal(statusLabel("error", "en"), "Error");
+    assert.equal(statusLabel("empty", "en"), "No data");
+    assert.equal(statusLabel("error", "zh"), "异常");
+    assert.equal(statusLabel("unknown", "zh"), "无数据");
+
+    assert.equal(formatExactNumber(1234567.4), "1,234,567");
+    assert.equal(formatExactNumber(null), "0");
+    assert.equal(formatCompactTokens(0), "0");
+    assert.equal(formatCompactTokens(-15400), "-15.4K");
+    assert.equal(formatCompactTokens(Number.NaN), "0");
+  });
+
+  it("keeps token mix and chart geometry zero-safe with stacked invariants", () => {
+    const emptyMix = buildTokenMix({});
+    for (const segment of emptyMix) {
+      assert.equal(segment.value, 0);
+      assert.equal(segment.pct, 0);
+    }
+
+    const fullMix = buildTokenMix({ input: 200, output: 100, cacheRead: 700, cacheWrite: 0 });
+    assert.ok(Math.abs(fullMix.reduce((sum, m) => sum + m.pct, 0) - 100) < 1e-9);
+
+    const emptyChart = buildDailyChartModel([]);
+    assert.equal(emptyChart.bars.length, 0);
+    assert.equal(emptyChart.maxTokens, 0);
+    assert.equal(emptyChart.ticks[2].value, 1);
+
+    const single = buildDailyChartModel([
+      {
+        day: "2026-11-28",
+        calls: 1,
+        input: 1000,
+        output: 500,
+        cacheRead: 2500,
+        cacheWrite: 0,
+        totalTokens: 4000,
+        cost: 0.2,
+      },
+    ]);
+    const bar = single.bars[0];
+    assert.equal(bar.showLabel, true);
+    assert.equal(bar.segments.length, 3);
+    assert.equal(bar.segments[0].key, "input");
+    const stackedHeight = bar.segments.reduce((sum, seg) => sum + seg.height, 0);
+    assert.ok(Math.abs(stackedHeight - single.plotHeight) < 1e-9);
+    assert.ok(Math.abs(bar.segments.at(-1).y - single.padTop) < 1e-9);
+
+    const oddDay = buildDailyChartModel([
+      { day: "20261128", calls: 1, input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: 0 },
+    ]);
+    assert.equal(oddDay.bars[0].shortDay, "20261128");
+
+    const manyDays = Array.from({ length: 12 }, (_, idx) => ({
+      day: `2026-11-${String(idx + 1).padStart(2, "0")}`,
+      calls: 1,
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: 0,
+    }));
+    const many = buildDailyChartModel(manyDays);
+    assert.equal(many.bars.length, 12);
+    assert.equal(many.bars[0].showLabel, true);
+    assert.equal(many.bars[1].showLabel, false);
+  });
+
+  it("filters device warnings strictly by status and lastError with id fallback", () => {
+    const warnings = extractDeviceWarnings([
+      { deviceId: "1111111111111111", displayName: "Healthy", status: "ok", lastError: "ignored on ok" },
+      { deviceId: "2222222222222222", displayName: "Silent Stale", status: "stale", lastError: null },
+      { deviceId: "3333333333333333", status: "error", lastError: "GitHub 502" },
+    ]);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].deviceId, "3333333333333333");
+    assert.equal(warnings[0].displayName, "3333333333333333");
+    assert.equal(warnings[0].lastError, "GitHub 502");
   });
 
   it("enforces relative ./ paths and safe DOM rendering in src/ui/app.js", async () => {
