@@ -5,13 +5,21 @@
 | Path | Layer | Responsibility | Key invariants |
 | --- | --- | --- | --- |
 | [package.json](../package.json) | Manifest | Magpie plugin manifest (`magpie.page`, `magpie.page.service`, `magpie.hooks`, `options`) | Pure ESM, zero runtime npm dependencies, `permissions: []`, zero secret keys in `options` |
+| [index.mjs](../index.mjs) | Service Entrypoint | Magpie OpenCode v1 `server(input, options)` entrypoint | Importing never binds a port; lazily starts local service once using shared `SyncEngine` and isolated `input.directory` |
 | [hooks.mjs](../hooks.mjs) | Hook Entrypoint | Headless async `onResponse` trigger for debounced background publishing | Exports `onResponse` only (never `onRequest`); never throws or blocks; shares `SyncEngine` without requiring HTTP server startup |
+| [page/index.html](../page/index.html) | Launcher | Sandboxed Magpie iframe launcher shell | Zero inline scripts; `connect-src 'none'` compatible; loads `_magpie/bridge.js` and `boot.js` |
+| [page/boot.js](../page/boot.js) | Launcher | Reads `_magpie/bridge.js` metadata and redirects to `magpie.service` or `127.0.0.1:<port>` | Zero `fetch`/`XHR`/`WebSocket`/`localStorage`/`cookie` usage; navigates only via `location.replace` |
+| [page/icon.svg](../page/icon.svg) | Launcher | Monochrome `currentColor` SVG icon for Magpie sidebar | Static `16x16` viewBox SVG |
 | [src/atomic-fs.mjs](../src/atomic-fs.mjs) | Storage | Atomic temp-file + rename writes, strict JSON reads, canonical JSON, and SHA-256 helpers | `readJsonStrict` separates `missing` from `IO_ERROR`/`PARSE_ERROR`; never treats corrupt JSON as empty |
 | [src/config.mjs](../src/config.mjs) | Config & Secrets | Resolves `magpieConfigDir` and isolated `dataDir`, validates settings, manages `0600` `credentials.json` and env PAT | Strips secret keys from `config.json`; `getPublicConfigView` never returns raw PATs; throws on corrupt config/credentials |
 | [src/magpie-client.mjs](../src/magpie-client.mjs) | Local Ingestion | Discovers local loopback gateway, resolves persistent device ID, pulls incremental usage feed into monthly JSON ledgers | Strictly read-only toward Magpie; enforces loopback gateway URL; handles `deleted` tombstones and `410`/`400` cursor rebuilds |
 | [src/aggregator.mjs](../src/aggregator.mjs) | Aggregation | Normalizes rows, applies `via` deduplication, builds `schemaVersion: 1` monthly snapshots and manifests, aggregates multi-device ranges | Strips unapproved row fields; `totalTokens = input + output + cacheRead + cacheWrite`; content hash excludes volatile `revision`/`updatedAt` |
 | [src/github-store.mjs](../src/github-store.mjs) | Remote Relay | Dedicated private GitHub Contents API adapter with repo safety gate, two-phase publish, conflict retry, and ETag/hash incremental pull | Refuses `private !== true` (`PUBLIC_REPO_REFUSED`) before any read/write; restricts writes strictly to `<prefix>/<deviceId>/`; validates remote schemas and content hashes |
 | [src/sync-engine.mjs](../src/sync-engine.mjs) | Orchestration | Single-flight push/pull, debounced background publish, bounded-concurrency remote sync, and read-time aggregation | Zero GitHub writes when unchanged or `pushEnabled: false`; preserves last-good cache on partial/total failures; exposes process-wide shared engine |
+| [src/http-server.mjs](../src/http-server.mjs) | Local HTTP Service | `127.0.0.1` HTTP server, security guards, token bootstrap, `/api/*` routes, static UI serving, and rolling-restart `EADDRINUSE` recovery | Binds strictly to `127.0.0.1`; enforces loopback `Host`/`Origin`/navigation checks and per-process `X-Multi-Usage-Token`; never sets cookies or echoes PATs |
+| [src/ui/index.html](../src/ui/index.html) | UI | Dashboard HTML shell using relative `./` asset URLs | Bootstrap token injected with per-response CSP nonce |
+| [src/ui/app.css](../src/ui/app.css) | UI | Dashboard stylesheet (light/dark) | Pure CSS, zero external assets |
+| [src/ui/app.js](../src/ui/app.js) | UI | Dashboard ES module client | Relative `./api/*` requests only |
 | [test/atomic-fs.test.mjs](../test/atomic-fs.test.mjs) | Tests | Verifies atomic writes, file modes, strict missing vs parse-error semantics, and canonical SHA-256 stability | Temp directories only |
 | [test/config.test.mjs](../test/config.test.mjs) | Tests | Verifies manifest invariants, `dataDir` precedence, input validation, secret stripping, `0600` credentials, and public config masking | Temp directories only, isolated env |
 | [test/magpie-client.test.mjs](../test/magpie-client.test.mjs) | Tests | Verifies gateway discovery, read-only device ID fallback, pagination, sensitive-field stripping, tombstones, `410` rebuild, and cursor stall protection | Ephemeral `127.0.0.1` fake server, temp directories only |
@@ -19,6 +27,16 @@
 | [test/github-store.test.mjs](../test/github-store.test.mjs) | Tests | Verifies `PUBLIC_REPO_REFUSED`, two-phase month-then-manifest order, `409` conflict retry, ETag `304`, read-only token guard, and hash validation | Ephemeral `127.0.0.1` fake GitHub API |
 | [test/sync-engine.test.mjs](../test/sync-engine.test.mjs) | Tests | Verifies idempotent double refresh (0 writes when unchanged), partial device failure cache retention, read-only viewer mode, and debounce cooldown | Ephemeral fake Magpie + fake GitHub API, temp directories only |
 | [test/hooks.test.mjs](../test/hooks.test.mjs) | Tests | Verifies `hooks.mjs` exports only `onResponse` (never `onRequest`) and runs non-blocking standalone | Temp directories only |
+| [test/http-server.test.mjs](../test/http-server.test.mjs) | Tests | Verifies `Host`/`Origin`/navigation/`X-Multi-Usage-Token` security checks, PAT non-disclosure, `EADDRINUSE` recovery, sandboxed launcher invariants, and `index.mjs` lifecycle | Loopback ephemeral ports, temp directories only |
+
+## Local HTTP API routes (`src/http-server.mjs`)
+
+- `GET /api/health` — anonymous health probe returning `{ ok: true, version }`.
+- `GET /api/summary?range=today|7d|30d|all&device=all|<deviceId>` — token-authenticated aggregated multi-device summary.
+- `POST /api/refresh` — token-authenticated immediate local ingest, optional push, and remote pull.
+- `GET /api/config` — token-authenticated non-sensitive config view (`tokenConfigured`, `tokenSource`, masked `tokenHint`).
+- `POST /api/config` — token-authenticated config update; empty `githubToken` preserves existing PAT, `clearToken: true` deletes `credentials.json`.
+- `POST /api/test-connection` — token-authenticated non-mutating private-repo and branch reachability check.
 
 ## Runtime paths (plugin data directory)
 
@@ -38,5 +56,4 @@ Read-only Magpie files (never written by this plugin):
 
 ## Planned layers (upcoming PRs)
 
-- **Phase 3**: `index.mjs`, `page/{index.html,boot.js,icon.svg}`, `src/http-server.mjs`, and security/lifecycle tests.
-- **Phase 4**: `src/ui/*` dashboard UI, `.github/workflows/ci.yml`, and full setup/usage documentation in `README.md`.
+- **Phase 4**: Full dashboard UI (`src/ui/*`), `.github/workflows/ci.yml`, and complete user setup/usage documentation in `README.md`.

@@ -1,0 +1,461 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  clearGitHubToken,
+  ConfigError,
+  DEFAULT_CONFIG,
+  getPublicConfigView,
+  saveConfig,
+  saveGitHubToken,
+} from "./config.mjs";
+import { resolveDeviceIdentity } from "./magpie-client.mjs";
+import { createSyncEngine } from "./sync-engine.mjs";
+
+export const TOKEN_HEADER = "x-multi-usage-token";
+export const DEFAULT_PORT = DEFAULT_CONFIG.port;
+export const PLUGIN_VERSION = "0.1.0";
+
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+const ALLOWED_RANGES = new Set(["today", "7d", "30d", "all"]);
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.join(SERVER_DIR, "ui");
+
+const STATIC_ASSETS = Object.freeze({
+  "/app.css": { file: "app.css", contentType: "text/css; charset=utf-8" },
+  "/app.js": { file: "app.js", contentType: "application/javascript; charset=utf-8" },
+});
+
+const BASE_SECURITY_HEADERS = Object.freeze({
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+});
+
+function isLoopbackAddress(remoteAddress) {
+  const addr = String(remoteAddress || "").trim().toLowerCase();
+  if (!addr) {
+    return true;
+  }
+  if (addr === "::1" || addr === "127.0.0.1") {
+    return true;
+  }
+  const ipv4 = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ipv4);
+}
+
+function timingSafeEqualString(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+
+    req.on("data", (chunk) => {
+      if (done) {
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      total += buf.length;
+      if (total > maxBytes) {
+        done = true;
+        const err = new Error("Request body exceeds maximum allowed size.");
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (done) {
+        return;
+      }
+      done = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("JSON body must be an object.");
+          err.statusCode = 400;
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        const err = new Error("Invalid JSON request body.");
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on("error", (err) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+function sendResponse(res, status, contentType, body, extraHeaders = {}) {
+  const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ""), "utf8");
+  res.writeHead(status, {
+    "Content-Type": contentType,
+    "Content-Length": payload.length,
+    ...BASE_SECURITY_HEADERS,
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function sendJson(res, status, value, extraHeaders = {}) {
+  sendResponse(res, status, "application/json; charset=utf-8", JSON.stringify(value), extraHeaders);
+}
+
+function isNavigationRequest(req) {
+  const secFetchMode = String(req.headers?.["sec-fetch-mode"] || "").trim().toLowerCase();
+  if (secFetchMode === "navigate") {
+    return true;
+  }
+  const hasOrigin = req.headers?.origin !== undefined;
+  const accept = String(req.headers?.accept || "");
+  return secFetchMode === "" && !hasOrigin && /\btext\/html\b/i.test(accept);
+}
+
+/**
+ * Start the local loopback HTTP server for the Magpie plugin page.
+ *
+ * Security invariants:
+ * - Binds strictly to 127.0.0.1.
+ * - Enforces loopback client address, loopback Host, and same-origin/null/absent Origin.
+ * - Requires navigation semantics on token-bearing GET / and GET /index.html.
+ * - Authenticates all /api/* endpoints (except GET /api/health) with a random
+ *   in-memory per-process X-Multi-Usage-Token header (never cookies or URL query tokens).
+ * - Recovers from rolling-restart EADDRINUSE asynchronously without blocking plugin load.
+ */
+export async function startHttpServer({
+  port = DEFAULT_PORT,
+  dataDir,
+  magpieConfigDir,
+  defaults = {},
+  env = process.env,
+  engine = null,
+  uiDir = UI_DIR,
+  bgInitialDelayMs = 200,
+  bgMaxDelayMs = 2000,
+  maxBgRetries = 60,
+} = {}) {
+  const requestedPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : DEFAULT_PORT;
+  const syncEngine = engine || createSyncEngine({
+    dataDir,
+    magpieConfigDir,
+    defaults,
+    env,
+    pluginVersion: PLUGIN_VERSION,
+  });
+  const effectiveDataDir = syncEngine.dataDir;
+
+  const sessionToken = crypto.randomBytes(32).toString("hex");
+  let actualPort = requestedPort;
+  let allowedHosts = new Set();
+  let allowedOrigins = new Set();
+  let closed = false;
+  let retryTimer = null;
+
+  function refreshAllowedEndpoints(boundPort) {
+    actualPort = boundPort;
+    allowedHosts = new Set([
+      `127.0.0.1:${boundPort}`,
+      `localhost:${boundPort}`,
+      `[::1]:${boundPort}`,
+    ]);
+    allowedOrigins = new Set([
+      `http://127.0.0.1:${boundPort}`,
+      `http://localhost:${boundPort}`,
+      `http://[::1]:${boundPort}`,
+    ]);
+  }
+  refreshAllowedEndpoints(requestedPort);
+
+  function isHostAllowed(req) {
+    const host = String(req.headers?.host || "").trim().toLowerCase();
+    return Boolean(host) && allowedHosts.has(host);
+  }
+
+  function isOriginAllowed(req) {
+    const origin = req.headers?.origin;
+    if (origin === undefined || origin === "null") {
+      return true;
+    }
+    return allowedOrigins.has(String(origin).trim().toLowerCase());
+  }
+
+  async function handleApi(req, res, method, pathname, searchParams) {
+    if (method === "GET" && pathname === "/api/health") {
+      sendJson(res, 200, { ok: true, version: PLUGIN_VERSION });
+      return;
+    }
+
+    const presentedToken = req.headers?.[TOKEN_HEADER];
+    if (!timingSafeEqualString(presentedToken, sessionToken)) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    let body = {};
+    if (method === "POST") {
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        sendJson(res, err.statusCode || 400, { error: err.message });
+        return;
+      }
+    }
+
+    if (method === "GET" && pathname === "/api/summary") {
+      const range = searchParams.get("range") || "7d";
+      if (!ALLOWED_RANGES.has(range)) {
+        sendJson(res, 400, { error: `Invalid range "${range}". Expected today, 7d, 30d, or all.` });
+        return;
+      }
+      const deviceFilter = searchParams.get("device") || "all";
+      const summary = await syncEngine.getSummary({ range, deviceFilter });
+      sendJson(res, 200, summary);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/refresh") {
+      const range = typeof body.range === "string" && ALLOWED_RANGES.has(body.range) ? body.range : "7d";
+      const deviceFilter = typeof body.device === "string" && body.device.trim() ? body.device.trim() : "all";
+      const result = await syncEngine.refresh({
+        range,
+        deviceFilter,
+        push: body.push !== false,
+        pull: body.pull !== false,
+        forcePush: true,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/config") {
+      const identity = await resolveDeviceIdentity({
+        dataDir: effectiveDataDir,
+        magpieConfigDir,
+        env,
+      });
+      const view = await getPublicConfigView(effectiveDataDir, {
+        deviceId: identity.deviceId,
+        defaults,
+        env,
+      });
+      sendJson(res, 200, view);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/config") {
+      try {
+        await saveConfig(effectiveDataDir, body, { defaults });
+        if (body.clearToken === true) {
+          await clearGitHubToken(effectiveDataDir);
+        } else if (typeof body.githubToken === "string" && body.githubToken.trim() !== "") {
+          await saveGitHubToken(effectiveDataDir, body.githubToken);
+        }
+
+        const identity = await resolveDeviceIdentity({
+          dataDir: effectiveDataDir,
+          magpieConfigDir,
+          env,
+        });
+        const view = await getPublicConfigView(effectiveDataDir, {
+          deviceId: identity.deviceId,
+          defaults,
+          env,
+        });
+        sendJson(res, 200, view);
+      } catch (err) {
+        const status = err instanceof ConfigError ? 400 : 500;
+        sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" });
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/test-connection") {
+      const result = await syncEngine.testConnection({
+        repo: typeof body.repo === "string" ? body.repo : undefined,
+        branch: typeof body.branch === "string" ? body.branch : undefined,
+        prefix: typeof body.prefix === "string" ? body.prefix : undefined,
+        token: typeof body.githubToken === "string" && body.githubToken.trim()
+          ? body.githubToken.trim()
+          : undefined,
+      });
+      sendJson(res, result.ok ? 200 : 400, result);
+      return;
+    }
+
+    sendJson(res, 404, { error: "Not Found" });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+        sendResponse(res, 403, "text/plain; charset=utf-8", "Forbidden");
+        return;
+      }
+      if (!isHostAllowed(req) || !isOriginAllowed(req)) {
+        sendResponse(res, 403, "text/plain; charset=utf-8", "Forbidden host or origin");
+        return;
+      }
+
+      const method = String(req.method || "GET").toUpperCase();
+      const parsedUrl = new URL(String(req.url || "/"), `http://127.0.0.1:${actualPort || 80}`);
+      const pathname = parsedUrl.pathname || "/";
+
+      if (pathname.startsWith("/api/")) {
+        await handleApi(req, res, method, pathname, parsedUrl.searchParams);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        if (!isNavigationRequest(req)) {
+          sendResponse(res, 403, "text/plain; charset=utf-8", "Navigation request required");
+          return;
+        }
+        const nonce = crypto.randomBytes(16).toString("base64");
+        const template = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+        const bootstrapTag = `<script nonce="${nonce}">window.__MULTI_USAGE_TOKEN__=${JSON.stringify(sessionToken)};</script>`;
+        const html = template.includes("<!--MULTI_USAGE_BOOTSTRAP-->")
+          ? template.replace("<!--MULTI_USAGE_BOOTSTRAP-->", bootstrapTag)
+          : template.replace("</head>", `${bootstrapTag}\n</head>`);
+
+        sendResponse(res, 200, "text/html; charset=utf-8", html, {
+          "Content-Security-Policy": `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`,
+        });
+        return;
+      }
+
+      if (method === "GET" && Object.prototype.hasOwnProperty.call(STATIC_ASSETS, pathname)) {
+        const asset = STATIC_ASSETS[pathname];
+        const content = await fs.readFile(path.join(uiDir, asset.file));
+        sendResponse(res, 200, asset.contentType, content);
+        return;
+      }
+
+      sendResponse(res, 404, "text/plain; charset=utf-8", "Not Found");
+    } catch (error) {
+      sendJson(res, 500, { error: error?.message || "Internal server error" });
+    }
+  });
+
+  function tryBindOnce() {
+    return new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        const addr = server.address();
+        const boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+        refreshAllowedEndpoints(boundPort);
+        resolve(boundPort);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(requestedPort, "127.0.0.1");
+    });
+  }
+
+  let resolveReady;
+  let rejectReady;
+  const ready = new Promise((res, rej) => {
+    resolveReady = res;
+    rejectReady = rej;
+  });
+
+  async function close() {
+    closed = true;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (server.listening) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  let listening = false;
+  try {
+    const boundPort = await tryBindOnce();
+    listening = true;
+    resolveReady(boundPort);
+  } catch (err) {
+    if (err?.code !== "EADDRINUSE") {
+      rejectReady(err);
+      throw err;
+    }
+
+    let attempt = 0;
+    const scheduleRetry = () => {
+      if (closed) {
+        resolveReady(null);
+        return;
+      }
+      if (attempt >= maxBgRetries) {
+        rejectReady(err);
+        return;
+      }
+      const delayMs = Math.min(bgMaxDelayMs, bgInitialDelayMs * (2 ** Math.min(attempt, 6)));
+      attempt += 1;
+      retryTimer = setTimeout(async () => {
+        retryTimer = null;
+        if (closed) {
+          resolveReady(null);
+          return;
+        }
+        try {
+          const boundPort = await tryBindOnce();
+          listening = true;
+          resolveReady(boundPort);
+        } catch (retryErr) {
+          if (retryErr?.code === "EADDRINUSE") {
+            scheduleRetry();
+          } else {
+            rejectReady(retryErr);
+          }
+        }
+      }, delayMs);
+      if (typeof retryTimer.unref === "function") {
+        retryTimer.unref();
+      }
+    };
+    scheduleRetry();
+  }
+
+  return {
+    get listening() {
+      return listening;
+    },
+    get port() {
+      return actualPort;
+    },
+    token: sessionToken,
+    server,
+    ready,
+    close,
+  };
+}
