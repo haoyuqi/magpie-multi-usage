@@ -743,7 +743,16 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           bgInitialDelayMs: 5,
           bgMaxDelayMs: 10,
         });
-        assert.equal(await successHandle.ready, 50011);
+        // The retry timer is unref()ed in src/http-server.mjs, so an
+        // otherwise-idle process can drain its loop before the retry fires.
+        // Hold a ref'd keepalive while awaiting the settle (same pattern as
+        // the EADDRINUSE recovery test above).
+        const keepAlive1 = setTimeout(() => {}, 5000);
+        try {
+          assert.equal(await successHandle.ready, 50011);
+        } finally {
+          clearTimeout(keepAlive1);
+        }
         assert.equal(successHandle.listening, true);
         assert.equal(successHandle.port, 50011);
       } finally {
@@ -788,7 +797,13 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           env: {},
           bgInitialDelayMs: 5,
         });
-        await assert.rejects(failingHandle.ready, (err) => err.code === "EACCES");
+        // Keepalive for the same unref()ed-retry-timer reason as above.
+        const keepAlive3 = setTimeout(() => {}, 5000);
+        try {
+          await assert.rejects(failingHandle.ready, (err) => err.code === "EACCES");
+        } finally {
+          clearTimeout(keepAlive3);
+        }
       } finally {
         if (failingHandle) {
           await failingHandle.close();
