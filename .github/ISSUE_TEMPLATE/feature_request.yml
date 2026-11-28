@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose an improvement for magpie-multi-usage
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This plugin stays read-only toward Magpie and never reads or decrypts Magpie backup passphrases or config sync repositories.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the use case and what is missing.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: Describe how the plugin should behave.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope confirmation
+      options:
+        - label: This proposal does not require Magpie backup decryption keys or writing to Magpie's config/usage files.
+          required: true

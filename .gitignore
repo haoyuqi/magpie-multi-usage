@@ -1,0 +1,19 @@
+# Dependencies and build outputs
+node_modules/
+coverage/
+*.tgz
+
+# Runtime secrets, state, and local plugin data
+.env
+.env.*
+credentials.json
+state.json
+local-months/
+remote-cache/
+.sandbox/
+
+# Temporary files, logs, and OS metadata
+tmp/
+*.log
+.DS_Store
+Thumbs.db
