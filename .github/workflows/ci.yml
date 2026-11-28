@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -18,6 +20,8 @@ jobs:
         node-version: [22, 24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
@@ -25,19 +29,22 @@ jobs:
         run: |
           FAKE_HOME=$(mktemp -d)
           trap 'rm -rf "$FAKE_HOME"' EXIT
-          HOME="$FAKE_HOME" node --test test/*.test.mjs
+          HOME="$FAKE_HOME" node --test test/*.test.mjs .github/scripts/release-notes.test.mjs
 
   test-bun:
     name: Test (Bun)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
       - name: Run Bun offline test suite
         run: |
           FAKE_HOME=$(mktemp -d)
           trap 'rm -rf "$FAKE_HOME"' EXIT
           HOME="$FAKE_HOME" bun test test/
+          HOME="$FAKE_HOME" bun test ./.github/scripts/release-notes.test.mjs
 
   ci-result:
     name: CI result
