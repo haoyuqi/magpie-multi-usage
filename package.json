@@ -5,6 +5,14 @@
   "type": "module",
   "main": "./index.mjs",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/haoyuqi/magpie-multi-usage.git"
+  },
+  "homepage": "https://github.com/haoyuqi/magpie-multi-usage#readme",
+  "bugs": {
+    "url": "https://github.com/haoyuqi/magpie-multi-usage/issues"
+  },
   "keywords": [
     "magpie",
     "magpie-plugin",
