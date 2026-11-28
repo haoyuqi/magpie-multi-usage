@@ -46,19 +46,19 @@ magpie plugin add /path/to/magpie-multi-usage
 ### 4. Configure each machine
 
 - **Desktop / `magpie web`**: Open **Multi-Device Usage** in the Magpie sidebar, click **Settings**, enter your `owner/repo` and Fine-grained PAT, click **Test Connection**, then **Save & Sync**.
-- **Headless `magpie serve` node**: Configure non-sensitive options (`repo`, `deviceName`, `pushEnabled`, `pushIntervalSec`) in Magpie's plugin options, and provide the GitHub PAT via the environment variable `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` (or write `{"githubToken":"..."}` to `<plugin-data-dir>/credentials.json` with mode `0600`). Never place a PAT in plaintext `plugins.json`.
+- **Headless `magpie serve` node**: Configure non-sensitive options (`repo`, `deviceName`, `pushEnabled`, `pushIntervalSec`) in Magpie's plugin options, and provide the GitHub PAT via the environment variable `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` (or write `{"githubToken":"..."}` to `<plugin-data-dir>/credentials.json` with strict mode `0600`, defaulting to `~/.local/share/magpie-multi-usage` on Linux/macOS or `%LOCALAPPDATA%\magpie-multi-usage` on Windows). Never place a PAT in plaintext `plugins.json`.
 
 > [!NOTE]
-> Automatic background publishing on headless servers is triggered by Magpie's gateway `onResponse` hook. If a headless machine routes zero traffic through Magpie's gateway (100% direct native agent sessions only), open the plugin page or trigger a refresh to publish those sessions.
+> Automatic background publishing on headless servers is triggered after completed gateway requests. If a headless machine routes zero traffic through Magpie's gateway (100% direct native agent sessions only), open the plugin page or trigger a refresh to publish those sessions.
 
 ## Privacy and security guarantees
 
 - Never asks for or reads Magpie's backup decryption passphrase, `.magpie-backup`, `.magpie-usage`, `providers.json`, `logins.json`, `sync.json`, or `plugin-auth.json`.
-- Never writes to `~/.config/magpie/*`.
+- Never writes to `~/.config/magpie/*`; all plugin state, caches, and credentials live in a dedicated data directory outside Magpie's configuration folder.
 - Never uploads prompts, model responses, provider keys, account emails, or client IPs.
-- Refuses public GitHub repositories before any read or write.
-- Stores GitHub PATs only in `0600` `<dataDir>/credentials.json` or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, never in `plugins.json`, logs, or API responses.
-- Binds the local page service strictly to `127.0.0.1` with loopback `Host`/`Origin`/navigation checks and a random per-process `X-Multi-Usage-Token` header.
+- Re-verifies that the target GitHub repository is private (`private === true`) before reads and ref updates, refusing public repositories (`PUBLIC_REPO_REFUSED`).
+- Stores GitHub PATs only in `0600` `<dataDir>/credentials.json` (refusing group/world-readable files on POSIX) or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, never in `plugins.json`, logs, or API responses.
+- Binds the local page service strictly to `127.0.0.1` with loopback `Host`/`Origin`/navigation checks and a random per-process `X-Multi-Usage-Token` header (consistent with Magpie's own loopback gateway, this assumes a trusted single-user OS account on localhost; avoid sending PATs over unencrypted LAN links).
 
 ## Development and testing
 

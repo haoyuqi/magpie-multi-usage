@@ -15,7 +15,7 @@ Read the owning reference and verify it against the source before changing code.
 - Never read or decrypt Magpie backup passphrases, backups, or credential/config files (`providers.json`, `logins.json`, `sync.json`, `plugin-auth.json`), and never write to `~/.config/magpie/*`.
 - Write only to a dedicated private GitHub repository (`private === true` verified before writes); refuse public repositories and never upload prompts, responses, or secrets.
 - Never store GitHub PATs in `plugins.json` (`magpie.options`), logs, or API responses.
-- Keep `hooks.mjs` strictly read-only and non-blocking (`onResponse` only; never `onRequest`).
+- Keep `hooks.mjs` strictly read-only and non-blocking: export a pure no-op pass-through `onRequest()` returning `undefined` (required by Magpie's Bun host loader to invoke `onResponse`) and an async debounced `onResponse()`.
 - A read, parse, hash, or remote failure means unknown, never empty; preserve the last good cache.
 - Automated tests never call live GitHub or touch real `HOME` or `~/.config/magpie`.
 
