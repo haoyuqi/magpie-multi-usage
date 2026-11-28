@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个面向 [Magpie](https://github.com/yetone/magpie) 的开源、零依赖多端 Token 用量仪表盘插件，以专用私有 GitHub 仓库作为仅承载脱敏统计数据的"中继"——全程不持有 Magpie 备份解密密钥、不写入 `~/.config/magpie`、也不依赖任何外部定时任务。
+一个面向 [Magpie](https://github.com/yetone/magpie) 的开源、零依赖多端 Token 用量仪表盘插件，以专用私有 GitHub 仓库作为仅承载脱敏统计数据的「中继」——全程不持有 Magpie 备份解密密钥、不写入 `~/.config/magpie`、也不依赖任何外部定时任务。
 
 ## 特性亮点
 
@@ -60,14 +60,14 @@ magpie plugin add /path/to/magpie-multi-usage
 创建一个 GitHub **Fine-grained personal access token**，并将其作用域严格限定为 **Only select repositories → 你的专用统计仓库**：
 
 - **发布端机器**（工作站或无头服务器）：`Contents: Read and write`（GitHub 会自动附带 `Metadata: Read-only`）。
-- **只读机器**（可选的只读仪表盘）：`Contents: Read-only`（并在设置中取消勾选 **Publish this machine's usage**）。
+- **只读机器**（可选的只读仪表盘）：`Contents: Read-only`（并在设置中取消勾选 **上报本机用量**）。
 
 ### 3. 配置每台机器
 
 - **Magpie Desktop / `magpie web`**：
-  1. 在 Magpie 侧边栏打开 **Multi-Device Usage**，点击 **Settings**（设置）齿轮图标。
-  2. 填写 **Device display name**（设备显示名，可选）、**Private GitHub repository**（`owner/repo`）与 **GitHub Fine-grained PAT**。
-  3. 点击 **Test connection**（测试连接），再点击 **Save and sync**（保存并同步）。
+  1. 在 Magpie 侧边栏打开 **Multi-Device Usage**，点击 **设置**（Settings）齿轮图标。
+  2. 填写 **本机名称**（Device display name，可选）、**专用私有 GitHub 仓库**（`owner/repo`）与 **GitHub Fine-grained PAT**。
+  3. 点击 **测试连接**（Test connection），再点击 **保存并同步**（Save and sync）。
 - **无头 `magpie serve` 节点**：
   1. 通过 `magpie plugin options` 设置非敏感选项（`repo`、`deviceName`、`pushEnabled`、`pushIntervalSec`）。
   2. 通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供 GitHub PAT（或将 `{"githubToken":"..."}` 以严格权限 `0600` 存入 `<dataDir>/credentials.json`）。切勿将 PAT 以明文形式写入 `plugins.json`。
@@ -133,8 +133,8 @@ devices/
 ## 故障排查
 
 - **`PUBLIC_REPO_REFUSED`**：配置的仓库为公共仓库。请改用专用私有仓库。
-- **Test connection 时报 `BRANCH_NOT_FOUND`**：请先在 GitHub 上初始化目标分支（例如建仓库时附带初始 README）。
-- **设备名显示为主机名（如 `dev`）**：在 **Settings → Device display name** 中设置友好名称，然后点击 **Save and sync**。
+- **测试连接（Test connection）时报 `BRANCH_NOT_FOUND`**：请先在 GitHub 上初始化目标分支（例如建仓库时附带初始 README）。
+- **设备名显示为主机名（如 `dev`）**：在 **设置 → 本机名称**（Settings → Device display name）中设置友好名称，然后点击 **保存并同步**（Save and sync）。
 - **重置本地插件状态**：删除 `<dataDir>`（默认为 `~/.local/share/magpie-multi-usage`）；`~/.config/magpie` 中的 Magpie 历史记录不受影响，下次打开时会干净地重新导入。
 
 ## 文档与开发
