@@ -11,6 +11,7 @@ export const MAGPIE_CONFIG_DIR_ENV = "MAGPIE_CONFIG_DIR";
 export const DEFAULT_CONFIG = Object.freeze({
   port: 18792,
   deviceName: "",
+  lang: "auto",
   repo: "",
   branch: "",
   prefix: "devices",
@@ -18,6 +19,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   pushIntervalSec: 300,
   filterForwarded: true,
 });
+
+const ALLOWED_LANGS = new Set(["auto", "en", "zh"]);
 
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,128}$/;
@@ -187,6 +190,20 @@ export function normalizeDeviceName(value) {
   return value.replace(CONTROL_CHARS_STRIP_PATTERN, "").trim().slice(0, 80);
 }
 
+export function normalizeLang(value, fallback = DEFAULT_CONFIG.lang) {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_LANG", "Language must be auto, en, or zh.");
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!ALLOWED_LANGS.has(normalized)) {
+    throw new ConfigError("INVALID_LANG", "Language must be auto, en, or zh.");
+  }
+  return normalized;
+}
+
 export function normalizePort(value, fallback = DEFAULT_CONFIG.port) {
   if (value === undefined || value === null || value === "") {
     return fallback;
@@ -244,6 +261,7 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   return {
     port: raw.port !== undefined ? normalizePort(raw.port, base.port) : base.port,
     deviceName: raw.deviceName !== undefined ? normalizeDeviceName(raw.deviceName) : base.deviceName,
+    lang: raw.lang !== undefined ? normalizeLang(raw.lang, base.lang) : (base.lang ?? DEFAULT_CONFIG.lang),
     repo: raw.repo !== undefined ? normalizeRepo(raw.repo) : base.repo,
     branch: raw.branch !== undefined ? normalizeBranch(raw.branch) : base.branch,
     prefix: raw.prefix !== undefined ? normalizePrefix(raw.prefix) : base.prefix,

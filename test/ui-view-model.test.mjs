@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   buildDailyChartModel,
+  buildTokenMix,
   extractDeviceWarnings,
   formatCompactTokens,
   formatCoverageWindow,
@@ -37,7 +38,11 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(resolveLang("en-US"), "en");
     assert.equal(t("en", "title"), "Multi-Device Usage");
     assert.equal(t("zh", "title"), "多端用量");
-    assert.equal(statusLabel("stale", "en"), "Stale");
+    assert.equal(statusLabel("stale", "en"), "Cached");
+
+    const mix = buildTokenMix({ input: 200, output: 100, cacheRead: 700, cacheWrite: 0 });
+    assert.equal(mix.find((m) => m.key === "cacheRead").pct, 70);
+    assert.equal(mix.find((m) => m.key === "input").pct, 20);
   });
 
   it("computes stacked daily chart segments and extracts device warnings", () => {
