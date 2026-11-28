@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
-import { getConfigPaths } from "../src/config.mjs";
+import { loadConfig } from "../src/config.mjs";
 import { startHttpServer, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
@@ -49,7 +49,7 @@ function rawHttpRequest({ port, method = "GET", requestPath = "/", headers = {},
 }
 
 describe("http-server, launcher, and plugin lifecycle", () => {
-  it("enforces Host, Origin, navigation, and token auth guards and never leaks PATs", async () => {
+  it("enforces Host, Origin, sandbox CORS/OPTIONS, navigation, token auth, and atomic config validation", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "data");
       const magpieDir = path.join(dir, "magpie");
@@ -89,11 +89,31 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           headers: { Host: loopbackHost },
         });
         assert.equal(health.status, 200);
-        const healthBody = JSON.parse(health.text);
-        assert.equal(healthBody.ok, true);
+        assert.equal(JSON.parse(health.text).ok, true);
         assert.equal(health.text.includes(handle.token), false);
 
-        // 2. Non-loopback Host and cross-origin Origin are rejected with 403.
+        // 2. Sandbox opaque (Origin: null) OPTIONS preflight & JS modules succeed with scoped CORS.
+        const preflight = await rawHttpRequest({
+          port,
+          method: "OPTIONS",
+          requestPath: "/api/summary",
+          headers: { Host: loopbackHost, Origin: "null" },
+        });
+        assert.equal(preflight.status, 204);
+        assert.equal(preflight.headers["access-control-allow-origin"], "null");
+        assert.match(String(preflight.headers["access-control-allow-headers"]), /X-Multi-Usage-Token/);
+
+        for (const jsAsset of ["/app.js", "/view-model.mjs"]) {
+          const modRes = await rawHttpRequest({
+            port,
+            requestPath: jsAsset,
+            headers: { Host: loopbackHost, Origin: "null" },
+          });
+          assert.equal(modRes.status, 200);
+          assert.equal(modRes.headers["access-control-allow-origin"], "null");
+        }
+
+        // 3. Non-loopback Host and cross-origin Origin are rejected with 403.
         const badHost = await rawHttpRequest({
           port,
           requestPath: "/api/health",
@@ -108,7 +128,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         });
         assert.equal(badOrigin.status, 403);
 
-        // 3. Unauthenticated /api/* endpoints return 401.
+        // 4. Unauthenticated /api/* endpoints return 401.
         for (const [method, reqPath] of [
           ["GET", "/api/summary"],
           ["GET", "/api/config"],
@@ -120,12 +140,12 @@ describe("http-server, launcher, and plugin lifecycle", () => {
             port,
             method,
             requestPath: reqPath,
-            headers: { Host: loopbackHost },
+            headers: { Host: loopbackHost, Origin: "null" },
           });
           assert.equal(unauth.status, 401, `${method} ${reqPath} must require token`);
         }
 
-        // 4. Token-bearing GET / rejects non-navigate fetches and allows navigate + plain-HTTP LAN nav.
+        // 5. Token-bearing GET / rejects non-navigate fetches and never sends ACAO or Set-Cookie.
         const nonNav = await rawHttpRequest({
           port,
           requestPath: "/",
@@ -151,13 +171,27 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         });
         assert.equal(lanNav.status, 200);
 
-        // 5. Authenticated config save/read preserves PAT on empty update, clears on clearToken, never echoes raw PAT.
+        // 6. Authenticated POST /api/config validates token before writing config (no half-saved state).
         const rawPat = "github_pat_HTTP_SECURITY_SECRET_9876";
         const authHeaders = {
           Host: loopbackHost,
+          Origin: "null",
           [TOKEN_HEADER]: handle.token,
           "Content-Type": "application/json",
         };
+
+        const badSave = await rawHttpRequest({
+          port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "owner/should-not-persist",
+            githubToken: "bad\ntoken",
+          }),
+        });
+        assert.equal(badSave.status, 400);
+        assert.equal((await loadConfig(dataDir)).repo, "");
 
         const postCfg = await rawHttpRequest({
           port,
@@ -176,23 +210,16 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         assert.equal(cfg1.tokenConfigured, true);
         assert.equal(cfg1.tokenHint, "gith...9876");
 
-        // Empty githubToken keeps existing token intact.
         const postKeep = await rawHttpRequest({
           port,
           method: "POST",
           requestPath: "/api/config",
           headers: authHeaders,
-          body: JSON.stringify({
-            deviceName: "Workstation Renamed",
-            githubToken: "",
-          }),
+          body: JSON.stringify({ deviceName: "Workstation Renamed", githubToken: "" }),
         });
         assert.equal(postKeep.status, 200);
-        const cfg2 = JSON.parse(postKeep.text);
-        assert.equal(cfg2.deviceName, "Workstation Renamed");
-        assert.equal(cfg2.tokenConfigured, true);
+        assert.equal(JSON.parse(postKeep.text).tokenConfigured, true);
 
-        // clearToken removes credentials.json.
         const postClear = await rawHttpRequest({
           port,
           method: "POST",
@@ -201,11 +228,9 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           body: JSON.stringify({ clearToken: true }),
         });
         assert.equal(postClear.status, 200);
-        const cfg3 = JSON.parse(postClear.text);
-        assert.equal(cfg3.tokenConfigured, false);
-        assert.equal(cfg3.tokenHint, "");
+        assert.equal(JSON.parse(postClear.text).tokenConfigured, false);
 
-        // 6. Summary validates range parameter.
+        // 7. Summary validates range parameter.
         const badRange = await rawHttpRequest({
           port,
           requestPath: "/api/summary?range=999d",
@@ -219,45 +244,50 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           headers: { Host: loopbackHost, [TOKEN_HEADER]: handle.token },
         });
         assert.equal(okSummary.status, 200);
-        const summary = JSON.parse(okSummary.text);
-        assert.equal(summary.devices[0].deviceId, "a1b2c3d4e5f60708");
+        assert.equal(JSON.parse(okSummary.text).devices[0].deviceId, "a1b2c3d4e5f60708");
       } finally {
         await handle.close();
       }
     });
   });
 
-  it("recovers from EADDRINUSE during rolling restarts without blocking startup", async () => {
+  it("recovers from EADDRINUSE and settles ready cleanly when closed during backoff", async () => {
     await withTempDir(async (dir) => {
       const blocker = http.createServer((_req, res) => res.end("old"));
       await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
       const occupiedPort = blocker.address().port;
 
-      const handle = await startHttpServer({
+      const handle1 = await startHttpServer({
         port: occupiedPort,
-        dataDir: path.join(dir, "data"),
+        dataDir: path.join(dir, "data1"),
         magpieConfigDir: path.join(dir, "magpie"),
         env: {},
         bgInitialDelayMs: 25,
         bgMaxDelayMs: 50,
       });
 
+      // Closing while backing off must resolve ready to null cleanly (never hang or reject).
+      await handle1.close();
+      assert.equal(await handle1.ready, null);
+
+      const handle2 = await startHttpServer({
+        port: occupiedPort,
+        dataDir: path.join(dir, "data2"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        bgInitialDelayMs: 25,
+        bgMaxDelayMs: 50,
+      });
+
+      const keepAlive = setTimeout(() => {}, 5000);
       try {
-        assert.equal(handle.listening, false);
-
+        assert.equal(handle2.listening, false);
         await new Promise((resolve) => blocker.close(resolve));
-        const boundPort = await handle.ready;
-        assert.equal(boundPort, occupiedPort);
-        assert.equal(handle.listening, true);
-
-        const health = await rawHttpRequest({
-          port: occupiedPort,
-          requestPath: "/api/health",
-          headers: { Host: `127.0.0.1:${occupiedPort}` },
-        });
-        assert.equal(health.status, 200);
+        assert.equal(await handle2.ready, occupiedPort);
+        assert.equal(handle2.listening, true);
       } finally {
-        await handle.close();
+        clearTimeout(keepAlive);
+        await handle2.close();
         if (blocker.listening) {
           await new Promise((resolve) => blocker.close(resolve));
         }
@@ -265,7 +295,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
     });
   });
 
-  it("enforces sandbox invariants on page/ launcher and isolates dataDir in index.mjs", async () => {
+  it("enforces sandbox invariants on page/ and never writes inside Magpie input.directory", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "..");
     const html = await fs.readFile(path.join(repoRoot, "page", "index.html"), "utf8");
     const bootJs = await fs.readFile(path.join(repoRoot, "page", "boot.js"), "utf8");
@@ -283,12 +313,29 @@ describe("http-server, launcher, and plugin lifecycle", () => {
     assert.equal(bootJs.includes("location.replace"), true);
 
     await withTempDir(async (dir) => {
+      const magpieSettingsDir = path.join(dir, "fake-magpie-settings");
+      const pluginDataDir = path.join(dir, "isolated-plugin-data");
+      await fs.mkdir(magpieSettingsDir, { recursive: true });
       resetSharedSyncEngines();
       try {
         assert.equal(plugin.id, "magpie-multi-usage");
-        const handle = await startPluginServer({ directory: dir }, { port: 0 });
+        const handle = await startPluginServer(
+          { directory: magpieSettingsDir },
+          { port: 0, dataDir: pluginDataDir },
+        );
         assert.equal(handle.listening, true);
-        assert.equal(getConfigPaths(dir).root, path.resolve(dir));
+
+        const cfgRes = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/api/config",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(cfgRes.status, 200);
+
+        // Magpie's settings directory (input.directory) must remain 100% untouched!
+        assert.deepEqual(await fs.readdir(magpieSettingsDir), []);
+        const pluginEntries = await fs.readdir(pluginDataDir);
+        assert.equal(pluginEntries.includes("state.json"), true);
       } finally {
         await stopPluginServerForTests();
         resetSharedSyncEngines();

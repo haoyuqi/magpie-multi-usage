@@ -2,12 +2,19 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ensureDir, readJsonStrict, writeJsonAtomic } from "./atomic-fs.mjs";
+import { isValidCalendarMonth, normalizeFeedRow } from "./aggregator.mjs";
+import {
+  assertContainedPath,
+  ensureDir,
+  readJsonStrict,
+  withFileLock,
+  writeJsonAtomic,
+} from "./atomic-fs.mjs";
 import { getConfigPaths, normalizeDeviceName, resolveMagpieConfigDir } from "./config.mjs";
-import { normalizeFeedRow } from "./aggregator.mjs";
 
 export const DEFAULT_MAGPIE_PORT = 3425;
 export const DEVICE_ID_PATTERN = /^[0-9a-f]{8,64}$/;
+const MAX_FEED_RESPONSE_BYTES = 32 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]", "*"]);
 const CURSOR_RESET_CODES = new Set([
@@ -27,11 +34,6 @@ export class MagpieClientError extends Error {
 
 /**
  * Resolve Magpie's local loopback gateway base URL.
- *
- * Precedence:
- * 1. env.MAGPIE_ADDR (wildcard bind host rewritten to 127.0.0.1; non-loopback rejected)
- * 2. <magpieConfigDir>/settings.json port (strictly read-only)
- * 3. http://127.0.0.1:3425
  */
 export async function resolveGatewayBaseUrl({
   env = process.env,
@@ -139,24 +141,26 @@ export async function resolveDeviceIdentity({
   }
 
   if (!deviceId) {
-    const { root, stateFile } = getConfigPaths(dataDir);
-    const state = await readPluginStateStrict(stateFile);
-    const existing = typeof state.fallbackDeviceId === "string" ? state.fallbackDeviceId.trim().toLowerCase() : "";
+    const paths = getConfigPaths(dataDir);
+    await withFileLock(paths.syncLockFile, async () => {
+      const state = await readPluginStateStrict(paths.stateFile);
+      const existing = typeof state.fallbackDeviceId === "string" ? state.fallbackDeviceId.trim().toLowerCase() : "";
 
-    if (DEVICE_ID_PATTERN.test(existing)) {
-      deviceId = existing;
-    } else {
-      deviceId = crypto.randomBytes(8).toString("hex");
-      await ensureDir(root, 0o700);
-      await writeJsonAtomic(
-        stateFile,
-        {
-          ...state,
-          fallbackDeviceId: deviceId,
-        },
-        { mode: 0o600 },
-      );
-    }
+      if (DEVICE_ID_PATTERN.test(existing)) {
+        deviceId = existing;
+      } else {
+        deviceId = crypto.randomBytes(8).toString("hex");
+        await ensureDir(paths.root, 0o700);
+        await writeJsonAtomic(
+          paths.stateFile,
+          {
+            ...state,
+            fallbackDeviceId: deviceId,
+          },
+          { mode: 0o600 },
+        );
+      }
+    });
   }
 
   const cleanHost = typeof hostname === "string" ? hostname.replace(/\.local$/i, "") : "";
@@ -204,9 +208,25 @@ function shouldResetCursor(status, errorCode) {
   return false;
 }
 
+async function readBoundedText(response, maxBytes = MAX_FEED_RESPONSE_BYTES) {
+  const contentLength = Number(response.headers?.get?.("content-length") || 0);
+  if (contentLength > maxBytes) {
+    throw new MagpieClientError("MAGPIE_FEED_TOO_LARGE", `Feed response exceeded ${maxBytes} bytes.`);
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new MagpieClientError("MAGPIE_FEED_TOO_LARGE", `Feed response exceeded ${maxBytes} bytes.`);
+  }
+  return text;
+}
+
 /**
  * Pull pages from Magpie's local incremental usage feed:
  * GET /v1/magpie/usage/requests?computer=this&cursor=<cursor>&limit=<limit>
+ *
+ * Rejects redirects (redirect: "error") so requests can never leave loopback,
+ * and returns hasMore: true when a non-reset incremental pull hits maxPages so
+ * progress can be checkpointed across runs.
  */
 export async function pullLocalUsageFeed({
   baseUrl,
@@ -228,15 +248,23 @@ export async function pullLocalUsageFeed({
   let resetRequired = false;
   let didReset = false;
   let pagesFetched = 0;
-  let rows = [];
-  let deleted = [];
+  let events = [];
 
   while (true) {
     if (pagesFetched >= maxPages) {
-      throw new MagpieClientError(
-        "FEED_PAGE_LIMIT_EXCEEDED",
-        `Exceeded maximum feed page count (${maxPages}).`,
-      );
+      if (resetRequired) {
+        throw new MagpieClientError(
+          "FEED_PAGE_LIMIT_EXCEEDED",
+          `Exceeded maximum feed page count (${maxPages}) during full reset.`,
+        );
+      }
+      return {
+        events,
+        nextCursor: currentCursor,
+        resetRequired,
+        pagesFetched,
+        hasMore: true,
+      };
     }
 
     const url = `${normalizedBase}/v1/magpie/usage/requests?computer=this&cursor=${encodeURIComponent(currentCursor)}&limit=${encodeURIComponent(String(limit))}`;
@@ -249,10 +277,14 @@ export async function pullLocalUsageFeed({
       response = await fetchImpl(url, {
         method: "GET",
         headers: { Accept: "application/json" },
+        redirect: "error",
         signal: controller.signal,
       });
-      bodyText = await response.text();
+      bodyText = await readBoundedText(response);
     } catch (error) {
+      if (error instanceof MagpieClientError) {
+        throw error;
+      }
       throw new MagpieClientError(
         error?.name === "AbortError" ? "MAGPIE_FEED_TIMEOUT" : "MAGPIE_FEED_NETWORK_ERROR",
         `Failed to query Magpie usage feed: ${error?.message || String(error)}`,
@@ -269,8 +301,7 @@ export async function pullLocalUsageFeed({
         resetRequired = true;
         currentCursor = "start";
         pagesFetched = 0;
-        rows = [];
-        deleted = [];
+        events = [];
         continue;
       }
       throw new MagpieClientError(
@@ -300,19 +331,43 @@ export async function pullLocalUsageFeed({
     }
 
     pagesFetched += 1;
-    rows.push(...payload.rows);
-    if (Array.isArray(payload.deleted)) {
-      deleted.push(...payload.deleted);
+
+    // Interleave page rows and tombstones in seq order when seq is present so a
+    // delete followed by a re-insert at a higher seq never loses the newer row.
+    const pageEvents = [];
+    let order = 0;
+    for (const row of payload.rows) {
+      pageEvents.push({
+        type: "upsert",
+        seq: Number.isInteger(row?.seq) ? row.seq : null,
+        order: order++,
+        row,
+      });
     }
+    for (const tombstone of payload.deleted || []) {
+      pageEvents.push({
+        type: "delete",
+        seq: Number.isInteger(tombstone?.seq) ? tombstone.seq : null,
+        order: order++,
+        tombstone,
+      });
+    }
+    pageEvents.sort((a, b) => {
+      if (a.seq !== null && b.seq !== null && a.seq !== b.seq) {
+        return a.seq - b.seq;
+      }
+      return a.order - b.order;
+    });
+    events.push(...pageEvents);
 
     const nextCursor = payload.next_cursor;
     if (!payload.has_more) {
       return {
-        rows,
-        deleted,
+        events,
         nextCursor,
         resetRequired,
         pagesFetched,
+        hasMore: false,
       };
     }
 
@@ -323,10 +378,18 @@ export async function pullLocalUsageFeed({
   }
 }
 
-async function readLocalMonthRows(monthFile) {
+function resolveContainedMonthFile(localMonthsDir, month) {
+  if (!isValidCalendarMonth(month)) {
+    throw new MagpieClientError("INVALID_MONTH_KEY", `Invalid ledger month key: ${String(month)}`);
+  }
+  return assertContainedPath(localMonthsDir, path.join(localMonthsDir, `${month}.json`));
+}
+
+async function readLocalMonthRows(localMonthsDir, month) {
+  const monthFile = resolveContainedMonthFile(localMonthsDir, month);
   const result = await readJsonStrict(monthFile);
   if (result.status === "missing") {
-    return {};
+    return Object.create(null);
   }
   if (result.status === "error") {
     throw new MagpieClientError(
@@ -344,13 +407,43 @@ async function readLocalMonthRows(monthFile) {
   ) {
     throw new MagpieClientError("LOCAL_LEDGER_INVALID", `Local monthly ledger at ${monthFile} has an invalid structure.`);
   }
-  return { ...result.value.rows };
+  const out = Object.create(null);
+  for (const key of Object.keys(result.value.rows)) {
+    Object.defineProperty(out, key, {
+      value: result.value.rows[key],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
 }
 
-async function readRowIndex(indexFile) {
+async function rebuildRowIndexFromMonths(localMonthsDir, months) {
+  const rebuilt = Object.create(null);
+  for (const month of months) {
+    const rows = await readLocalMonthRows(localMonthsDir, month);
+    for (const id of Object.keys(rows)) {
+      Object.defineProperty(rebuilt, id, {
+        value: month,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  return rebuilt;
+}
+
+async function readRowIndex(indexFile, { localMonthsDir, existingMonths, cursorStarted }) {
   const result = await readJsonStrict(indexFile);
   if (result.status === "missing") {
-    return {};
+    // If local months exist while index was lost, rebuild the index from ledger
+    // files rather than silently disabling tombstone deletions.
+    if (cursorStarted && existingMonths.length > 0) {
+      return rebuildRowIndexFromMonths(localMonthsDir, existingMonths);
+    }
+    return Object.create(null);
   }
   if (result.status === "error") {
     throw new MagpieClientError(
@@ -362,7 +455,21 @@ async function readRowIndex(indexFile) {
   if (result.value === null || typeof result.value !== "object" || Array.isArray(result.value)) {
     throw new MagpieClientError("ROW_INDEX_INVALID", `Local row index at ${indexFile} must be a JSON object.`);
   }
-  return { ...result.value };
+
+  const out = Object.create(null);
+  for (const id of Object.keys(result.value)) {
+    const month = result.value[id];
+    if (!isValidCalendarMonth(month)) {
+      throw new MagpieClientError("ROW_INDEX_INVALID", `Invalid month "${String(month)}" in row index for ${id}.`);
+    }
+    Object.defineProperty(out, id, {
+      value: month,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
 }
 
 /**
@@ -370,8 +477,7 @@ async function readRowIndex(indexFile) {
  */
 export async function loadLocalMonthRows(dataDir, month) {
   const { localMonthsDir } = getConfigPaths(dataDir);
-  const monthFile = path.join(localMonthsDir, `${month}.json`);
-  const rowsById = await readLocalMonthRows(monthFile);
+  const rowsById = await readLocalMonthRows(localMonthsDir, month);
   return Object.values(rowsById);
 }
 
@@ -391,14 +497,15 @@ export async function listLocalMonths(dataDir) {
   }
 
   return entries
-    .filter((name) => /^\d{4}-\d{2}\.json$/.test(name))
+    .filter((name) => /^\d{4}-\d{2}\.json$/.test(name) && isValidCalendarMonth(name.slice(0, 7)))
     .map((name) => name.slice(0, 7))
     .sort();
 }
 
 /**
  * Incrementally sync Magpie's local usage feed into partitioned JSON monthly
- * ledgers under <dataDir>/local-months/<YYYY-MM>.json.
+ * ledgers under <dataDir>/local-months/<YYYY-MM>.json, serialized across
+ * processes via <dataDir>/.sync.lock.
  */
 export async function syncLocalLedger({
   dataDir,
@@ -414,84 +521,124 @@ export async function syncLocalLedger({
   }
 
   const paths = getConfigPaths(dataDir);
-  const state = await readPluginStateStrict(paths.stateFile);
-  const startCursor = typeof state.feedCursor === "string" && state.feedCursor.trim()
-    ? state.feedCursor.trim()
-    : "start";
 
-  const feed = await pullLocalUsageFeed({
-    baseUrl,
-    cursor: startCursor,
-    limit,
-    maxPages,
-    fetchImpl,
-    timeoutMs,
-  });
+  return withFileLock(paths.syncLockFile, async () => {
+    const state = await readPluginStateStrict(paths.stateFile);
+    const startCursor = typeof state.feedCursor === "string" && state.feedCursor.trim()
+      ? state.feedCursor.trim()
+      : "start";
 
-  const existingMonths = await listLocalMonths(dataDir);
-  let rowIndex = feed.resetRequired ? {} : await readRowIndex(paths.localRowIndexFile);
-  const loadedMonths = new Map();
-  const dirtyMonths = new Set();
+    const feed = await pullLocalUsageFeed({
+      baseUrl,
+      cursor: startCursor,
+      limit,
+      maxPages,
+      fetchImpl,
+      timeoutMs,
+    });
 
-  if (feed.resetRequired) {
-    for (const month of existingMonths) {
-      loadedMonths.set(month, {});
-      dirtyMonths.add(month);
-    }
-  }
+    const existingMonths = await listLocalMonths(dataDir);
+    const rowIndex = feed.resetRequired
+      ? Object.create(null)
+      : await readRowIndex(paths.localRowIndexFile, {
+          localMonthsDir: paths.localMonthsDir,
+          existingMonths,
+          cursorStarted: startCursor !== "start",
+        });
 
-  async function getMonthMap(month) {
-    if (!loadedMonths.has(month)) {
-      const monthFile = path.join(paths.localMonthsDir, `${month}.json`);
-      loadedMonths.set(month, await readLocalMonthRows(monthFile));
-    }
-    return loadedMonths.get(month);
-  }
+    const loadedMonths = new Map();
+    const dirtyMonths = new Set();
 
-  let rowsIngested = 0;
-  for (const rawRow of feed.rows) {
-    const normalized = normalizeFeedRow(rawRow, { timeZone });
-    const previousMonth = rowIndex[normalized.id];
-    if (previousMonth && previousMonth !== normalized.month) {
-      const oldMap = await getMonthMap(previousMonth);
-      if (Object.prototype.hasOwnProperty.call(oldMap, normalized.id)) {
-        delete oldMap[normalized.id];
-        dirtyMonths.add(previousMonth);
+    if (feed.resetRequired) {
+      for (const month of existingMonths) {
+        loadedMonths.set(month, Object.create(null));
+        dirtyMonths.add(month);
       }
     }
 
-    const monthMap = await getMonthMap(normalized.month);
-    monthMap[normalized.id] = normalized;
-    rowIndex[normalized.id] = normalized.month;
-    dirtyMonths.add(normalized.month);
-    rowsIngested += 1;
-  }
-
-  let rowsDeleted = 0;
-  for (const tombstone of feed.deleted) {
-    const id = typeof tombstone?.id === "string" ? tombstone.id.trim() : "";
-    if (!id) {
-      continue;
-    }
-    const targetMonth = rowIndex[id];
-    if (targetMonth) {
-      const monthMap = await getMonthMap(targetMonth);
-      if (Object.prototype.hasOwnProperty.call(monthMap, id)) {
-        delete monthMap[id];
-        dirtyMonths.add(targetMonth);
-        rowsDeleted += 1;
+    async function getMonthMap(month) {
+      if (!loadedMonths.has(month)) {
+        loadedMonths.set(month, await readLocalMonthRows(paths.localMonthsDir, month));
       }
-      delete rowIndex[id];
+      return loadedMonths.get(month);
     }
-  }
 
-  await ensureDir(paths.localMonthsDir, 0o700);
+    let rowsIngested = 0;
+    let rowsDeleted = 0;
 
-  const sortedDirtyMonths = Array.from(dirtyMonths).sort();
-  for (const month of sortedDirtyMonths) {
-    const monthFile = path.join(paths.localMonthsDir, `${month}.json`);
-    const rowsMap = loadedMonths.get(month) || {};
-    if (Object.keys(rowsMap).length === 0) {
+    for (const event of feed.events) {
+      if (event.type === "upsert") {
+        const normalized = normalizeFeedRow(event.row, { timeZone });
+        const previousMonth = Object.prototype.hasOwnProperty.call(rowIndex, normalized.id)
+          ? rowIndex[normalized.id]
+          : null;
+        if (previousMonth && previousMonth !== normalized.month) {
+          const oldMap = await getMonthMap(previousMonth);
+          if (Object.prototype.hasOwnProperty.call(oldMap, normalized.id)) {
+            delete oldMap[normalized.id];
+            dirtyMonths.add(previousMonth);
+          }
+        }
+
+        const monthMap = await getMonthMap(normalized.month);
+        Object.defineProperty(monthMap, normalized.id, {
+          value: normalized,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        Object.defineProperty(rowIndex, normalized.id, {
+          value: normalized.month,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        dirtyMonths.add(normalized.month);
+        rowsIngested += 1;
+      } else if (event.type === "delete") {
+        const id = typeof event.tombstone?.id === "string" ? event.tombstone.id.trim() : "";
+        if (!id) {
+          continue;
+        }
+        const targetMonth = Object.prototype.hasOwnProperty.call(rowIndex, id) ? rowIndex[id] : null;
+        if (targetMonth) {
+          const monthMap = await getMonthMap(targetMonth);
+          if (Object.prototype.hasOwnProperty.call(monthMap, id)) {
+            delete monthMap[id];
+            dirtyMonths.add(targetMonth);
+            rowsDeleted += 1;
+          }
+          delete rowIndex[id];
+        }
+      }
+    }
+
+    await ensureDir(paths.localMonthsDir, 0o700);
+
+    const sortedDirtyMonths = Array.from(dirtyMonths).sort();
+    const monthsToDelete = [];
+
+    // Write all populated months first before removing empty/obsolete months so
+    // an interrupted 410 rebuild never leaves populated data deleted early.
+    for (const month of sortedDirtyMonths) {
+      const monthFile = resolveContainedMonthFile(paths.localMonthsDir, month);
+      const rowsMap = loadedMonths.get(month) || Object.create(null);
+      if (Object.keys(rowsMap).length === 0) {
+        monthsToDelete.push(monthFile);
+      } else {
+        await writeJsonAtomic(
+          monthFile,
+          {
+            schemaVersion: 1,
+            month,
+            rows: rowsMap,
+          },
+          { mode: 0o600 },
+        );
+      }
+    }
+
+    for (const monthFile of monthsToDelete) {
       try {
         await fs.unlink(monthFile);
       } catch (error) {
@@ -499,34 +646,25 @@ export async function syncLocalLedger({
           throw error;
         }
       }
-    } else {
-      await writeJsonAtomic(
-        monthFile,
-        {
-          schemaVersion: 1,
-          month,
-          rows: rowsMap,
-        },
-        { mode: 0o600 },
-      );
     }
-  }
 
-  await writeJsonAtomic(paths.localRowIndexFile, rowIndex, { mode: 0o600, pretty: false });
+    await writeJsonAtomic(paths.localRowIndexFile, rowIndex, { mode: 0o600, pretty: false });
 
-  const nextState = {
-    ...state,
-    feedCursor: feed.nextCursor,
-    lastLocalSyncAt: new Date().toISOString(),
-  };
-  await writeJsonAtomic(paths.stateFile, nextState, { mode: 0o600 });
+    const nextState = {
+      ...state,
+      feedCursor: feed.nextCursor,
+      lastLocalSyncAt: new Date().toISOString(),
+    };
+    await writeJsonAtomic(paths.stateFile, nextState, { mode: 0o600 });
 
-  return {
-    resetRequired: feed.resetRequired,
-    rowsIngested,
-    rowsDeleted,
-    dirtyMonths: sortedDirtyMonths,
-    nextCursor: feed.nextCursor,
-    pagesFetched: feed.pagesFetched,
-  };
+    return {
+      resetRequired: feed.resetRequired,
+      rowsIngested,
+      rowsDeleted,
+      dirtyMonths: sortedDirtyMonths,
+      nextCursor: feed.nextCursor,
+      pagesFetched: feed.pagesFetched,
+      hasMore: feed.hasMore,
+    };
+  });
 }

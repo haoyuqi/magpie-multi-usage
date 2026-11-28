@@ -1,157 +1,29 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
-import http from "node:http";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { createGitHubRelayStore, GitHubStoreError } from "../src/github-store.mjs";
+import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
-function makeFakeGitHubServer({ isPrivate = true, defaultBranch = "main", canPush = true, conflictOnce = false } = {}) {
-  const files = new Map();
-  const operations = [];
-  let conflictTriggered = false;
-
-  function computeBlobSha(utf8Content) {
-    return crypto.createHash("sha1").update(utf8Content, "utf8").digest("hex");
-  }
-
-  function putFixtureFile(repoPath, obj) {
-    const text = `${JSON.stringify(obj, null, 2)}\n`;
-    const sha = computeBlobSha(text);
-    const etag = `"etag-${sha.slice(0, 12)}"`;
-    files.set(repoPath, { text, sha, etag });
-    return { sha, etag };
-  }
-
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, "http://127.0.0.1");
-    let rawBody = "";
-    for await (const chunk of req) {
-      rawBody += chunk;
-    }
-    operations.push({ method: req.method, path: url.pathname, query: url.search });
-
-    res.setHeader("Content-Type", "application/json");
-
-    if (req.headers.authorization !== "Bearer ghp_test_secret_token_9999") {
-      res.statusCode = 401;
-      res.end(JSON.stringify({ message: "Bad credentials" }));
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/repos/owner/stats") {
-      res.end(JSON.stringify({
-        full_name: "owner/stats",
-        private: isPrivate,
-        default_branch: defaultBranch,
-        permissions: { pull: true, push: canPush },
-      }));
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === `/repos/owner/stats/branches/${defaultBranch}`) {
-      res.end(JSON.stringify({ name: defaultBranch }));
-      return;
-    }
-
-    const contentsPrefix = "/repos/owner/stats/contents/";
-    if (url.pathname.startsWith(contentsPrefix)) {
-      const repoPath = decodeURIComponent(url.pathname.slice(contentsPrefix.length));
-
-      if (req.method === "GET") {
-        if (files.has(repoPath)) {
-          const entry = files.get(repoPath);
-          if (req.headers["if-none-match"] && req.headers["if-none-match"] === entry.etag) {
-            res.statusCode = 304;
-            res.end();
-            return;
-          }
-          res.setHeader("ETag", entry.etag);
-          res.end(JSON.stringify({
-            type: "file",
-            path: repoPath,
-            sha: entry.sha,
-            content: Buffer.from(entry.text, "utf8").toString("base64"),
-            encoding: "base64",
-          }));
-          return;
-        }
-
-        const dirPrefix = `${repoPath}/`;
-        const childDirs = new Set();
-        for (const key of files.keys()) {
-          if (key.startsWith(dirPrefix)) {
-            const rest = key.slice(dirPrefix.length);
-            const firstSegment = rest.split("/")[0];
-            if (firstSegment) {
-              childDirs.add(firstSegment);
-            }
-          }
-        }
-        if (childDirs.size > 0) {
-          res.end(JSON.stringify(Array.from(childDirs).sort().map((name) => ({ type: "dir", name }))));
-          return;
-        }
-
-        res.statusCode = 404;
-        res.end(JSON.stringify({ message: "Not Found" }));
-        return;
-      }
-
-      if (req.method === "PUT") {
-        if (conflictOnce && !conflictTriggered) {
-          conflictTriggered = true;
-          res.statusCode = 409;
-          res.end(JSON.stringify({ message: "SHA conflict" }));
-          return;
-        }
-        const body = JSON.parse(rawBody);
-        const decoded = Buffer.from(body.content, "base64").toString("utf8");
-        const sha = computeBlobSha(decoded);
-        const etag = `"etag-${sha.slice(0, 12)}"`;
-        files.set(repoPath, { text: decoded, sha, etag });
-        res.statusCode = 200;
-        res.end(JSON.stringify({ content: { path: repoPath, sha } }));
-        return;
-      }
-    }
-
-    res.statusCode = 404;
-    res.end(JSON.stringify({ message: "Not Found" }));
-  });
-
-  return {
-    server,
-    files,
-    operations,
-    putFixtureFile,
-    async listen() {
-      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-      return `http://127.0.0.1:${server.address().port}`;
-    },
-    async close() {
-      await new Promise((resolve) => server.close(resolve));
-    },
-  };
-}
+const TOKEN = "ghp_test_secret_token_9999";
 
 describe("github-store", () => {
-  it("refuses public repositories before any write or read", async () => {
-    const fake = makeFakeGitHubServer({ isPrivate: false });
+  it("refuses public repositories before any write, read, or mid-publish visibility flip", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/public-stats": { private: false },
+        "owner/flipped-stats": { private: true, flipPublicBeforeRefPatch: true },
+      },
+    });
     const apiBaseUrl = await fake.listen();
     try {
-      const store = createGitHubRelayStore({
-        repo: "owner/stats",
-        token: "ghp_test_secret_token_9999",
-        apiBaseUrl,
-      });
-
+      const pubStore = createGitHubRelayStore({ repo: "owner/public-stats", token: TOKEN, apiBaseUrl });
       await assert.rejects(
-        () => store.testConnection(),
+        () => pubStore.testConnection(),
         (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
       );
-
       await assert.rejects(
-        () => store.publishDevice({
+        () => pubStore.publishDevice({
           deviceId: "1111111111111111",
           manifest: { schemaVersion: 1, deviceId: "1111111111111111", revision: 1, months: {} },
           changedMonths: [],
@@ -159,26 +31,46 @@ describe("github-store", () => {
         (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
       );
 
-      assert.equal(fake.operations.some((op) => op.method === "PUT"), false);
+      // Mid-publish flip to public must abort right before PATCH /git/refs/heads/main.
+      const flipStore = createGitHubRelayStore({ repo: "owner/flipped-stats", token: TOKEN, apiBaseUrl });
+      await assert.rejects(
+        () => flipStore.publishDevice({
+          deviceId: "1111111111111111",
+          manifest: { schemaVersion: 1, deviceId: "1111111111111111", revision: 1, months: {} },
+          changedMonths: [],
+        }),
+        (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
+      );
+      assert.equal(fake.operations.some((op) => op.method === "PATCH"), false);
     } finally {
       await fake.close();
     }
   });
 
-  it("publishes changed months before manifest, retries 409 conflicts, and supports ETag 304 pulls", async () => {
-    const fake = makeFakeGitHubServer({ isPrivate: true, conflictOnce: true });
+  it("publishes atomically in one Git commit, retries 422 CAS conflicts, supports ETag 304 and >1MB blob fallback", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/stats": {
+          private: true,
+          conflictOnce: true,
+          omitInlineContentForPaths: ["devices/aaaaaaaaaaaaaaaa/2026-10.json"],
+        },
+        "owner/uninit": { private: true, branchExists: false },
+      },
+    });
     const apiBaseUrl = await fake.listen();
     try {
-      const store = createGitHubRelayStore({
-        repo: "owner/stats",
-        token: "ghp_test_secret_token_9999",
-        apiBaseUrl,
-      });
+      // Missing branch must fail testConnection clearly rather than returning ok: true.
+      const uninitStore = createGitHubRelayStore({ repo: "owner/uninit", token: TOKEN, apiBaseUrl });
+      const uninitRes = await uninitStore.testConnection();
+      assert.equal(uninitRes.ok, false);
+      assert.equal(uninitRes.code, "BRANCH_NOT_FOUND");
 
+      const store = createGitHubRelayStore({ repo: "owner/stats", token: TOKEN, apiBaseUrl });
       const conn = await store.testConnection();
       assert.equal(conn.ok, true);
       assert.equal(conn.private, true);
-      assert.equal(conn.branch, "main");
       assert.equal(conn.branchExists, true);
 
       const oct = buildMonthlySnapshot({
@@ -212,12 +104,13 @@ describe("github-store", () => {
         changedMonths: [{ month: "2026-10", snapshot: oct.snapshot }],
       });
       assert.deepEqual(published.publishedMonths, ["2026-10"]);
+      assert.ok(published.commitSha);
 
-      const putPaths = fake.operations.filter((op) => op.method === "PUT").map((op) => op.path);
-      assert.equal(putPaths[0].endsWith("/devices/aaaaaaaaaaaaaaaa/2026-10.json"), true);
-      assert.equal(putPaths[putPaths.length - 1].endsWith("/devices/aaaaaaaaaaaaaaaa/manifest.json"), true);
+      const patchCalls = fake.operations.filter((op) => op.method === "PATCH");
+      assert.equal(patchCalls.length, 2, "Should retry once after 422 CAS conflict");
 
-      assert.deepEqual(await store.listDeviceIds(), ["aaaaaaaaaaaaaaaa"]);
+      const { deviceIds } = await store.listDeviceIds();
+      assert.deepEqual(deviceIds, ["aaaaaaaaaaaaaaaa"]);
 
       const firstManifest = await store.fetchDeviceManifest("aaaaaaaaaaaaaaaa");
       assert.equal(firstManifest.status, "ok");
@@ -226,27 +119,30 @@ describe("github-store", () => {
       const secondManifest = await store.fetchDeviceManifest("aaaaaaaaaaaaaaaa", { etag: firstManifest.etag });
       assert.equal(secondManifest.status, "not_modified");
 
+      // Month file has omitInlineContentForPaths set -> must transparently use Git Blobs API.
       const monthRes = await store.fetchDeviceMonth("aaaaaaaaaaaaaaaa", "2026-10", {
         expectedSha256: manifest.months["2026-10"].sha256,
       });
       assert.equal(monthRes.status, "ok");
       assert.equal(monthRes.snapshot.days["2026-10-20"].input, 100);
+      assert.equal(fake.operations.some((op) => op.path.includes("/git/blobs/")), true);
     } finally {
       await fake.close();
     }
   });
 
-  it("blocks writes with read-only tokens and rejects tampered month hashes", async () => {
-    const fake = makeFakeGitHubServer({ isPrivate: true, canPush: false });
+  it("blocks writes with read-only tokens, rejects file prefix targets, and rejects tampered month hashes", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/ro-stats": { private: true, canPush: false },
+      },
+    });
     const apiBaseUrl = await fake.listen();
     try {
-      const store = createGitHubRelayStore({
-        repo: "owner/stats",
-        token: "ghp_test_secret_token_9999",
-        apiBaseUrl,
-      });
+      const store = createGitHubRelayStore({ repo: "owner/ro-stats", token: TOKEN, apiBaseUrl });
 
-      assert.deepEqual(await store.listDeviceIds(), []);
+      assert.deepEqual((await store.listDeviceIds()).deviceIds, []);
 
       await assert.rejects(
         () => store.publishDevice({
@@ -257,7 +153,14 @@ describe("github-store", () => {
         (err) => err instanceof GitHubStoreError && err.code === "GITHUB_READ_ONLY_TOKEN",
       );
 
-      fake.putFixtureFile("devices/bbbbbbbbbbbbbbbb/2026-11.json", {
+      // Prefix resolving to a file instead of directory must fail explicitly rather than return empty.
+      fake.seedFile("owner/ro-stats", "devices", { not: "a directory" });
+      await assert.rejects(
+        () => store.listDeviceIds(),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_INVALID_PREFIX_TARGET",
+      );
+
+      fake.seedFile("owner/ro-stats", "devices/bbbbbbbbbbbbbbbb/2026-11.json", {
         schemaVersion: 1,
         deviceId: "bbbbbbbbbbbbbbbb",
         month: "2026-11",

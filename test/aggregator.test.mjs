@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   aggregateDevices,
+  AggregatorError,
   buildDeviceManifest,
   buildMonthlySnapshot,
+  computeCacheHitRatio,
   computeMonthContentHash,
   isErrorRow,
+  isValidCalendarDay,
   normalizeFeedRow,
 } from "../src/aggregator.mjs";
 
@@ -107,6 +110,9 @@ describe("aggregator", () => {
     assert.equal(day.cacheWrite, 500);
     assert.equal(day.cost, 0.3);
 
+    // Matches Magpie Totals.HitRate(): cacheRead / (input + cacheRead + cacheWrite).
+    assert.equal(computeCacheHitRatio({ input: 1000, cacheRead: 3000, cacheWrite: 1000 }), 0.6);
+
     const unfiltered = buildMonthlySnapshot({
       deviceId: "aaaaaaaaaaaaaaaa",
       month: "2026-11",
@@ -115,6 +121,52 @@ describe("aggregator", () => {
     });
     assert.equal(unfiltered.snapshot.days["2026-11-27"].calls, 4);
     assert.equal(unfiltered.snapshot.days["2026-11-27"].excludedForwarded, 0);
+  });
+
+  it("rejects impossible calendar dates, inconsistent day/month pairs, and safely handles __proto__ labels", () => {
+    assert.equal(isValidCalendarDay("2026-02-28"), true);
+    assert.equal(isValidCalendarDay("2026-02-31"), false);
+    assert.equal(isValidCalendarDay("2026-13-01"), false);
+
+    assert.throws(
+      () => normalizeFeedRow({ id: "bad_day", t: "2026-02-28T00:00:00Z", day: "2026-02-31" }),
+      (err) => err instanceof AggregatorError && err.code === "INVALID_ROW",
+    );
+    assert.throws(
+      () => normalizeFeedRow({ id: "mismatch", t: "2026-10-01T00:00:00Z", day: "2026-10-01", month: "2026-11" }),
+      (err) => err instanceof AggregatorError && err.code === "INVALID_ROW",
+    );
+
+    const protoRow = normalizeFeedRow({
+      id: "p_1",
+      t: "2026-11-28T00:00:00Z",
+      agent: "__proto__",
+      provider: "__proto__",
+      model: "__proto__",
+      in: 100,
+      out: 50,
+      cache_read: 0,
+      cache_write: 0,
+      cost: 0.01,
+      status: 200,
+    }, { timeZone: "UTC" });
+
+    const { snapshot } = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-11",
+      rows: [protoRow],
+    });
+    const summary = aggregateDevices({
+      devices: [{ deviceId: "aaaaaaaaaaaaaaaa", displayName: "Local", isLocal: true, status: "ok", months: [snapshot] }],
+      range: "all",
+      todayDay: "2026-11-28",
+    });
+
+    assert.equal(summary.totals.totalTokens, 150);
+    assert.equal(summary.topAgents.length, 1);
+    assert.equal(summary.topAgents[0].name, "__proto__");
+    assert.equal(summary.topAgents[0].totalTokens, 150);
+    assert.equal(summary.topProviders[0].name, "__proto__");
   });
 
   it("builds device manifests with accurate coverage and aggregates multiple devices across ranges", () => {

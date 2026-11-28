@@ -22,7 +22,8 @@ export const DEFAULT_CONFIG = Object.freeze({
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,128}$/;
 const PREFIX_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]/g;
+const CONTROL_CHARS_STRIP_PATTERN = /[\u0000-\u001f\u007f]/g;
+const CONTROL_CHARS_TEST_PATTERN = /[\u0000-\u001f\u007f]/;
 
 export class ConfigError extends Error {
   constructor(code, message, options) {
@@ -33,7 +34,7 @@ export class ConfigError extends Error {
 }
 
 /**
- * Resolve Magpie's configuration directory (read-only by this plugin).
+ * Resolve Magpie's configuration directory (strictly read-only by this plugin).
  */
 export function resolveMagpieConfigDir({ env = process.env, homeDir = os.homedir() } = {}) {
   const explicit = typeof env[MAGPIE_CONFIG_DIR_ENV] === "string"
@@ -52,26 +53,45 @@ export function resolveMagpieConfigDir({ env = process.env, homeDir = os.homedir
 }
 
 /**
- * Deterministically resolve this plugin's isolated data directory so both
- * index.mjs (HTTP service) and hooks.mjs (headless hook) share state safely.
+ * Deterministically resolve this plugin's dedicated data directory outside
+ * ~/.config/magpie so index.mjs and hooks.mjs always share the exact same
+ * storage without writing into Magpie's settings directory.
+ *
+ * Precedence:
+ * 1. env.MAGPIE_MULTI_USAGE_DATA_DIR
+ * 2. options.dataDir
+ * 3. OS user data directory ($XDG_DATA_HOME/magpie-multi-usage,
+ *    ~/.local/share/magpie-multi-usage, or %LOCALAPPDATA%\magpie-multi-usage)
  */
 export function resolveDataDir({
-  inputDirectory = "",
   optionDataDir = "",
   env = process.env,
   homeDir = os.homedir(),
+  platform = process.platform,
 } = {}) {
-  const candidates = [
-    inputDirectory,
-    env[DATA_DIR_ENV],
-    optionDataDir,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return path.resolve(candidate.trim());
-    }
+  const envDir = typeof env[DATA_DIR_ENV] === "string" ? env[DATA_DIR_ENV].trim() : "";
+  if (envDir) {
+    return path.resolve(envDir);
   }
-  return path.join(resolveMagpieConfigDir({ env, homeDir }), "plugin-data", PLUGIN_ID);
+
+  if (typeof optionDataDir === "string" && optionDataDir.trim()) {
+    return path.resolve(optionDataDir.trim());
+  }
+
+  if (platform === "win32") {
+    const localAppData = typeof env.LOCALAPPDATA === "string" ? env.LOCALAPPDATA.trim() : "";
+    if (localAppData) {
+      return path.resolve(localAppData, PLUGIN_ID);
+    }
+    return path.resolve(homeDir, "AppData", "Local", PLUGIN_ID);
+  }
+
+  const xdgData = typeof env.XDG_DATA_HOME === "string" ? env.XDG_DATA_HOME.trim() : "";
+  if (xdgData) {
+    return path.resolve(xdgData, PLUGIN_ID);
+  }
+
+  return path.resolve(homeDir, ".local", "share", PLUGIN_ID);
 }
 
 export function getConfigPaths(dataDir) {
@@ -81,6 +101,7 @@ export function getConfigPaths(dataDir) {
     configFile: path.join(root, "config.json"),
     credentialsFile: path.join(root, "credentials.json"),
     stateFile: path.join(root, "state.json"),
+    syncLockFile: path.join(root, ".sync.lock"),
     localMonthsDir: path.join(root, "local-months"),
     localRowIndexFile: path.join(root, "local-row-index.json"),
     remoteCacheDir: path.join(root, "remote-cache"),
@@ -163,7 +184,7 @@ export function normalizeDeviceName(value) {
   if (typeof value !== "string") {
     throw new ConfigError("INVALID_DEVICE_NAME", "Device name must be a string.");
   }
-  return value.replace(CONTROL_CHARS_PATTERN, "").trim().slice(0, 80);
+  return value.replace(CONTROL_CHARS_STRIP_PATTERN, "").trim().slice(0, 80);
 }
 
 export function normalizePort(value, fallback = DEFAULT_CONFIG.port) {
@@ -196,6 +217,20 @@ function normalizeBoolean(value, fieldName, fallback) {
     throw new ConfigError("INVALID_BOOLEAN", `${fieldName} must be a boolean.`);
   }
   return value;
+}
+
+/**
+ * Validate a GitHub PAT before persistence so malformed values fail upfront.
+ */
+export function validateGitHubToken(token) {
+  if (typeof token !== "string" || !token.trim()) {
+    throw new ConfigError("INVALID_TOKEN", "GitHub token must be a non-empty string.");
+  }
+  const trimmed = token.trim();
+  if (CONTROL_CHARS_TEST_PATTERN.test(trimmed) || /\s/.test(trimmed)) {
+    throw new ConfigError("INVALID_TOKEN", "GitHub token contains invalid whitespace or control characters.");
+  }
+  return trimmed;
 }
 
 /**
@@ -274,15 +309,35 @@ export function maskToken(token) {
 
 /**
  * Load the GitHub PAT from environment variable or 0600 credentials.json.
- * Throws on unreadable/corrupt credentials.json rather than silently returning empty.
+ * Rejects group/world-accessible credential files on POSIX and throws on
+ * unreadable/corrupt credentials.json rather than silently returning empty.
  */
 export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
   const envToken = typeof env[GITHUB_TOKEN_ENV] === "string" ? env[GITHUB_TOKEN_ENV].trim() : "";
   if (envToken) {
-    return { token: envToken, source: "env" };
+    return { token: validateGitHubToken(envToken), source: "env" };
   }
 
   const { credentialsFile } = getConfigPaths(dataDir);
+  if (process.platform !== "win32") {
+    try {
+      const stat = await fs.stat(credentialsFile);
+      if ((stat.mode & 0o077) !== 0) {
+        throw new ConfigError(
+          "CREDENTIALS_INSECURE_PERMISSIONS",
+          `Refusing to read ${credentialsFile} with mode ${(stat.mode & 0o777).toString(8)}; expected 0600.`,
+        );
+      }
+    } catch (error) {
+      if (error instanceof ConfigError) {
+        throw error;
+      }
+      if (error && error.code !== "ENOENT") {
+        throw new ConfigError("CREDENTIALS_READ_ERROR", `Failed to stat ${credentialsFile}.`, { cause: error });
+      }
+    }
+  }
+
   const result = await readJsonStrict(credentialsFile);
   if (result.status === "missing") {
     return { token: "", source: "none" };
@@ -304,7 +359,7 @@ export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
   }
   const trimmed = typeof rawToken === "string" ? rawToken.trim() : "";
   return {
-    token: trimmed,
+    token: trimmed ? validateGitHubToken(trimmed) : "",
     source: trimmed ? "file" : "none",
   };
 }
@@ -313,13 +368,7 @@ export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
  * Persist the GitHub PAT strictly to <dataDir>/credentials.json with mode 0600.
  */
 export async function saveGitHubToken(dataDir, token) {
-  if (typeof token !== "string" || !token.trim()) {
-    throw new ConfigError("INVALID_TOKEN", "GitHub token must be a non-empty string.");
-  }
-  const trimmed = token.trim();
-  if (CONTROL_CHARS_PATTERN.test(trimmed)) {
-    throw new ConfigError("INVALID_TOKEN", "GitHub token contains invalid control characters.");
-  }
+  const trimmed = validateGitHubToken(token);
 
   const { root, credentialsFile } = getConfigPaths(dataDir);
   await ensureDir(root, 0o700);

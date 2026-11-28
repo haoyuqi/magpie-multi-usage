@@ -16,28 +16,61 @@ function resolveServicePort(options) {
 /**
  * Lazily start the local loopback HTTP service once when invoked by Magpie's
  * plugin host. Importing this module never opens a listening socket.
+ *
+ * Note: Magpie passes settings.Dir() (e.g. ~/.config/magpie) as input.directory.
+ * We treat input.directory strictly as read-only magpieConfigDir and keep all
+ * plugin writes inside the dedicated isolated dataDir shared with hooks.mjs.
  */
 export function startPluginServer(input = {}, options = {}) {
   if (!startedPromise) {
     startedPromise = (async () => {
+      const magpieConfigDir = typeof input?.directory === "string" && input.directory.trim()
+        ? input.directory.trim()
+        : undefined;
       const dataDir = resolveDataDir({
-        inputDirectory: input?.directory || "",
         optionDataDir: options?.dataDir || "",
       });
+      const port = resolveServicePort(options);
+      const { port: _optPort, dataDir: _optDataDir, ...nonServiceOptions } = options || {};
+      const mergedDefaults = {
+        ...DEFAULT_CONFIG,
+        ...nonServiceOptions,
+        ...(port >= 1024 && port <= 65535 ? { port } : {}),
+      };
       const engine = getSharedSyncEngine({
         dataDir,
-        defaults: { ...DEFAULT_CONFIG, ...(options || {}) },
+        magpieConfigDir,
+        defaults: mergedDefaults,
       });
-      const port = resolveServicePort(options);
       const handle = await startHttpServer({
         port,
         dataDir,
-        defaults: { ...DEFAULT_CONFIG, ...(options || {}) },
+        magpieConfigDir,
+        defaults: mergedDefaults,
         engine,
       });
       activeHandle = handle;
+
+      // Observe terminal background bind failures so they never become
+      // unhandled rejections and never leave a dead singleton handle cached.
+      handle.ready.then(
+        (boundPort) => {
+          if (boundPort === null && activeHandle === handle) {
+            activeHandle = null;
+            startedPromise = null;
+          }
+        },
+        () => {
+          if (activeHandle === handle) {
+            activeHandle = null;
+            startedPromise = null;
+          }
+        },
+      );
+
       return handle;
     })().catch((err) => {
+      activeHandle = null;
       startedPromise = null;
       throw err;
     });

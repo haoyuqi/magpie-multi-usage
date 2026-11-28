@@ -1,11 +1,13 @@
-import { computeMonthContentHash, SCHEMA_VERSION } from "./aggregator.mjs";
-import { sha256Hex } from "./atomic-fs.mjs";
+import {
+  computeMonthContentHash,
+  isValidCalendarDay,
+  isValidCalendarMonth,
+  SCHEMA_VERSION,
+} from "./aggregator.mjs";
 import { normalizeBranch, normalizePrefix, normalizeRepo } from "./config.mjs";
 import { DEVICE_ID_PATTERN } from "./magpie-client.mjs";
 
 const DEFAULT_API_BASE_URL = "https://api.github.com";
-const MONTH_PATTERN = /^\d{4}-\d{2}$/;
-const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_NUMERIC_FIELDS = [
   "calls",
   "errors",
@@ -63,7 +65,8 @@ function validateBreakdownMap(map, label) {
   if (map === null || typeof map !== "object" || Array.isArray(map)) {
     throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `${label} must be an object.`);
   }
-  for (const [key, bucket] of Object.entries(map)) {
+  for (const key of Object.keys(map)) {
+    const bucket = map[key];
     if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) {
       throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `${label}.${key} must be an object.`);
     }
@@ -94,11 +97,15 @@ export function validateRemoteManifest(manifest, expectedDeviceId) {
       `Remote manifest deviceId (${String(manifest.deviceId)}) does not match directory (${expectedDeviceId}).`,
     );
   }
+  if (manifest.displayName !== undefined && typeof manifest.displayName !== "string") {
+    throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Remote manifest displayName must be a string.");
+  }
   if (manifest.months === null || typeof manifest.months !== "object" || Array.isArray(manifest.months)) {
     throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Remote manifest months must be an object.");
   }
-  for (const [monthKey, entry] of Object.entries(manifest.months)) {
-    if (!MONTH_PATTERN.test(monthKey)) {
+  for (const monthKey of Object.keys(manifest.months)) {
+    const entry = manifest.months[monthKey];
+    if (!isValidCalendarMonth(monthKey)) {
       throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid month key in manifest: ${monthKey}.`);
     }
     if (
@@ -129,7 +136,7 @@ export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expected
       `Remote snapshot deviceId (${String(snapshot.deviceId)}) does not match ${expectedDeviceId}.`,
     );
   }
-  if (snapshot.month !== expectedMonth) {
+  if (snapshot.month !== expectedMonth || !isValidCalendarMonth(snapshot.month)) {
     throw new GitHubStoreError(
       "GITHUB_MONTH_MISMATCH",
       `Remote snapshot month (${String(snapshot.month)}) does not match ${expectedMonth}.`,
@@ -138,8 +145,9 @@ export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expected
   if (snapshot.days === null || typeof snapshot.days !== "object" || Array.isArray(snapshot.days)) {
     throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Remote snapshot days must be an object.");
   }
-  for (const [dayKey, bucket] of Object.entries(snapshot.days)) {
-    if (!DAY_PATTERN.test(dayKey)) {
+  for (const dayKey of Object.keys(snapshot.days)) {
+    const bucket = snapshot.days[dayKey];
+    if (!isValidCalendarDay(dayKey) || dayKey.slice(0, 7) !== expectedMonth) {
       throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid day key in snapshot: ${dayKey}.`);
     }
     if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) {
@@ -201,8 +209,12 @@ function sanitizeGitHubErrorMessage(status, bodyText) {
 }
 
 /**
- * Create a pluggable GitHub Contents API relay store for a single dedicated
- * private repository.
+ * Create a pluggable GitHub relay store for a single dedicated private repo.
+ *
+ * Uses Git Data API single-commit atomic publishing with compare-and-swap
+ * (force: false) branch ref updates so multi-month publishes never leave
+ * manifest/month hash mismatches, and re-verifies repo.private === true +
+ * immutable repo ID immediately before every write/ref-update.
  */
 export function createGitHubRelayStore({
   repo,
@@ -230,9 +242,8 @@ export function createGitHubRelayStore({
   const normalizedPrefix = normalizePrefix(prefix);
   const cleanToken = token.trim();
   const baseUrl = apiBaseUrl.replace(/\/+$/, "");
-  const verificationKey = `${baseUrl}|${normalizedRepo}|${sha256Hex(cleanToken)}`;
 
-  let cachedVerification = null;
+  let verifiedRepoId = null;
 
   async function request(method, apiPath, { body, etag } = {}) {
     const url = `${baseUrl}${apiPath}`;
@@ -278,18 +289,11 @@ export function createGitHubRelayStore({
     }
   }
 
-  async function verifyPrivateRepo({ requirePush = false, force = false } = {}) {
-    if (!force && cachedVerification && cachedVerification.key === verificationKey) {
-      if (requirePush && cachedVerification.canPush === false) {
-        throw new GitHubStoreError(
-          "GITHUB_READ_ONLY_TOKEN",
-          "GitHub token does not have write permission for this repository.",
-          { status: 403 },
-        );
-      }
-      return cachedVerification;
-    }
-
+  /**
+   * Always verify repo.private === true and immutable repo ID directly against
+   * GitHub metadata before reads and immediately before every write/ref update.
+   */
+  async function verifyPrivateRepo({ requirePush = false } = {}) {
     const res = await request("GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`);
     if (!res.ok) {
       throw new GitHubStoreError(
@@ -316,16 +320,18 @@ export function createGitHubRelayStore({
       );
     }
 
+    const repoId = meta?.id !== undefined && meta?.id !== null ? String(meta.id) : normalizedRepo;
+    if (verifiedRepoId !== null && verifiedRepoId !== repoId) {
+      throw new GitHubStoreError(
+        "GITHUB_REPO_IDENTITY_CHANGED",
+        `Repository identity changed mid-session for "${normalizedRepo}".`,
+        { status: 409 },
+      );
+    }
+    verifiedRepoId = repoId;
+
     const resolvedBranch = configuredBranch || (typeof meta.default_branch === "string" && meta.default_branch.trim()) || "main";
     const canPush = typeof meta?.permissions?.push === "boolean" ? meta.permissions.push : null;
-
-    cachedVerification = {
-      key: verificationKey,
-      repo: normalizedRepo,
-      private: true,
-      branch: resolvedBranch,
-      canPush,
-    };
 
     if (requirePush && canPush === false) {
       throw new GitHubStoreError(
@@ -335,78 +341,14 @@ export function createGitHubRelayStore({
       );
     }
 
-    return cachedVerification;
-  }
-
-  async function getFileSha(relativePath, resolvedBranch) {
-    const res = await request(
-      "GET",
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(relativePath)}?ref=${encodeURIComponent(resolvedBranch)}`,
-    );
-    if (res.status === 404) {
-      return null;
-    }
-    if (!res.ok) {
-      throw new GitHubStoreError("GITHUB_HTTP_ERROR", sanitizeGitHubErrorMessage(res.status, res.text), {
-        status: res.status,
-      });
-    }
-    try {
-      const parsed = JSON.parse(res.text);
-      return typeof parsed?.sha === "string" ? parsed.sha : null;
-    } catch (error) {
-      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid contents response for ${relativePath}.`, {
-        cause: error,
-      });
-    }
-  }
-
-  async function putJsonFile(relativePath, payloadObj, { message, knownSha = null, resolvedBranch }) {
-    const encodedContent = Buffer.from(`${JSON.stringify(payloadObj, null, 2)}\n`, "utf8").toString("base64");
-    const apiPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(relativePath)}`;
-
-    let sha = knownSha;
-    if (!sha) {
-      sha = await getFileSha(relativePath, resolvedBranch);
-    }
-
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const body = {
-        message,
-        content: encodedContent,
-        branch: resolvedBranch,
-        ...(sha ? { sha } : {}),
-      };
-      const res = await request("PUT", apiPath, { body });
-
-      if (res.ok) {
-        let parsed;
-        try {
-          parsed = JSON.parse(res.text);
-        } catch (error) {
-          throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid PUT response for ${relativePath}.`, {
-            cause: error,
-          });
-        }
-        return {
-          path: relativePath,
-          sha: typeof parsed?.content?.sha === "string" ? parsed.content.sha : null,
-        };
-      }
-
-      if ((res.status === 409 || res.status === 422) && attempt === 0) {
-        sha = await getFileSha(relativePath, resolvedBranch);
-        continue;
-      }
-
-      throw new GitHubStoreError(
-        res.status === 409 ? "GITHUB_CONFLICT" : res.status === 403 ? "GITHUB_FORBIDDEN" : "GITHUB_HTTP_ERROR",
-        sanitizeGitHubErrorMessage(res.status, res.text),
-        { status: res.status },
-      );
-    }
-
-    throw new GitHubStoreError("GITHUB_CONFLICT", `Conflict writing ${relativePath}.`, { status: 409 });
+    return {
+      repo: normalizedRepo,
+      repoId,
+      private: true,
+      branch: resolvedBranch,
+      prefix: normalizedPrefix,
+      canPush,
+    };
   }
 
   function assertOwnDevicePath(deviceId, relativePath) {
@@ -419,6 +361,44 @@ export function createGitHubRelayStore({
     }
   }
 
+  async function requestJsonOrThrow(method, apiPath, { body, label }) {
+    const res = await request(method, apiPath, { body });
+    if (!res.ok) {
+      throw new GitHubStoreError(
+        res.status === 409 || res.status === 422 ? "GITHUB_CONFLICT" : res.status === 403 ? "GITHUB_FORBIDDEN" : "GITHUB_HTTP_ERROR",
+        sanitizeGitHubErrorMessage(res.status, res.text),
+        { status: res.status },
+      );
+    }
+    try {
+      return JSON.parse(res.text);
+    } catch (error) {
+      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid JSON response for ${label}.`, {
+        cause: error,
+      });
+    }
+  }
+
+  async function fetchBlobJson(sha, label) {
+    const blob = await requestJsonOrThrow(
+      "GET",
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/git/blobs/${encodeURIComponent(sha)}`,
+      { label },
+    );
+    return decodeBase64Json(blob?.content, label);
+  }
+
+  async function decodeContentsEnvelope(envelope, label) {
+    if (typeof envelope?.content === "string" && envelope.content.trim() !== "") {
+      return decodeBase64Json(envelope.content, label);
+    }
+    // GitHub Contents API omits inline content for files > 1 MB; fall back to Git Blobs API.
+    if (typeof envelope?.sha === "string" && envelope.sha.trim() !== "") {
+      return fetchBlobJson(envelope.sha, label);
+    }
+    throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `${label} is missing content and blob SHA.`);
+  }
+
   return {
     type: "github",
     repo: normalizedRepo,
@@ -427,15 +407,25 @@ export function createGitHubRelayStore({
     verifyPrivateRepo,
 
     async testConnection() {
-      const verified = await verifyPrivateRepo({ requirePush: false, force: true });
+      const verified = await verifyPrivateRepo({ requirePush: false });
       const branchRes = await request(
         "GET",
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/branches/${encodeURIComponent(verified.branch)}`,
       );
-      let branchExists = false;
-      if (branchRes.ok) {
-        branchExists = true;
-      } else if (branchRes.status !== 404) {
+      if (branchRes.status === 404) {
+        return {
+          ok: false,
+          code: "BRANCH_NOT_FOUND",
+          error: `Branch "${verified.branch}" does not exist yet in ${verified.repo}. Initialize the repository with a commit first.`,
+          repo: verified.repo,
+          repoId: verified.repoId,
+          private: true,
+          branch: verified.branch,
+          branchExists: false,
+          canPush: verified.canPush,
+        };
+      }
+      if (!branchRes.ok) {
         throw new GitHubStoreError(
           "GITHUB_HTTP_ERROR",
           sanitizeGitHubErrorMessage(branchRes.status, branchRes.text),
@@ -446,69 +436,165 @@ export function createGitHubRelayStore({
       return {
         ok: true,
         repo: verified.repo,
+        repoId: verified.repoId,
         private: true,
         branch: verified.branch,
-        branchExists,
+        branchExists: true,
         canPush: verified.canPush,
       };
     },
 
     /**
-     * Two-phase atomic publish scoped strictly to <prefix>/<deviceId>/:
-     * 1. Upload every changed <YYYY-MM>.json snapshot first.
-     * 2. Upload manifest.json last so readers never observe dangling hashes.
+     * Atomic single-commit publish scoped strictly to <prefix>/<deviceId>/:
+     * creates blobs for every changed month and manifest, builds a tree on the
+     * current branch head, re-verifies repo.private === true, and advances the
+     * branch ref with force: false (CAS), retrying once on fast-forward conflict.
      */
-    async publishDevice({ deviceId, manifest, changedMonths = [], fileShaCache = {} }) {
-      const verified = await verifyPrivateRepo({ requirePush: true });
-      const nextShaCache = { ...fileShaCache };
-      const publishedMonths = [];
-
+    async publishDevice({ deviceId, manifest, changedMonths = [], removedMonths = [] }) {
+      const repoApiBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
       const sortedMonths = [...changedMonths].sort((a, b) => a.month.localeCompare(b.month));
+      const sortedRemoved = [...removedMonths].sort();
+
+      // Validate all target paths before making any Git object calls.
+      const filesToWrite = [];
       for (const item of sortedMonths) {
-        if (!MONTH_PATTERN.test(item.month)) {
+        if (!isValidCalendarMonth(item.month)) {
           throw new GitHubStoreError("INVALID_MONTH", `Invalid month key: ${item.month}`);
         }
         const monthPath = `${normalizedPrefix}/${deviceId}/${item.month}.json`;
         assertOwnDevicePath(deviceId, monthPath);
-
-        const result = await putJsonFile(monthPath, item.snapshot, {
-          message: `chore(usage): update ${deviceId} ${item.month}`,
-          knownSha: nextShaCache[monthPath] || null,
-          resolvedBranch: verified.branch,
+        filesToWrite.push({
+          month: item.month,
+          path: monthPath,
+          text: `${JSON.stringify(item.snapshot, null, 2)}\n`,
         });
-        if (result.sha) {
-          nextShaCache[monthPath] = result.sha;
+      }
+
+      const pathsToDelete = [];
+      for (const month of sortedRemoved) {
+        if (!isValidCalendarMonth(month)) {
+          throw new GitHubStoreError("INVALID_MONTH", `Invalid removed month key: ${month}`);
         }
-        publishedMonths.push(item.month);
+        const monthPath = `${normalizedPrefix}/${deviceId}/${month}.json`;
+        assertOwnDevicePath(deviceId, monthPath);
+        pathsToDelete.push(monthPath);
       }
 
       const manifestPath = `${normalizedPrefix}/${deviceId}/manifest.json`;
       assertOwnDevicePath(deviceId, manifestPath);
-      const manifestResult = await putJsonFile(manifestPath, manifest, {
-        message: `chore(usage): update ${deviceId} manifest r${manifest.revision}`,
-        knownSha: nextShaCache[manifestPath] || null,
-        resolvedBranch: verified.branch,
+      filesToWrite.push({
+        month: null,
+        path: manifestPath,
+        text: `${JSON.stringify(manifest, null, 2)}\n`,
       });
-      if (manifestResult.sha) {
-        nextShaCache[manifestPath] = manifestResult.sha;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const verified = await verifyPrivateRepo({ requirePush: true });
+        const refPath = `${repoApiBase}/git/ref/heads/${encodeRepoPath(verified.branch)}`;
+        const refObj = await requestJsonOrThrow("GET", refPath, { label: `ref heads/${verified.branch}` });
+        const headSha = refObj?.object?.sha;
+        if (typeof headSha !== "string" || !headSha) {
+          throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Branch reference response is missing head SHA.");
+        }
+
+        const headCommit = await requestJsonOrThrow("GET", `${repoApiBase}/git/commits/${encodeURIComponent(headSha)}`, {
+          label: `commit ${headSha}`,
+        });
+        const baseTreeSha = headCommit?.tree?.sha;
+        if (typeof baseTreeSha !== "string" || !baseTreeSha) {
+          throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Head commit response is missing tree SHA.");
+        }
+
+        const treeEntries = [];
+        for (const file of filesToWrite) {
+          const blob = await requestJsonOrThrow("POST", `${repoApiBase}/git/blobs`, {
+            body: {
+              content: Buffer.from(file.text, "utf8").toString("base64"),
+              encoding: "base64",
+            },
+            label: `blob ${file.path}`,
+          });
+          if (typeof blob?.sha !== "string" || !blob.sha) {
+            throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Blob creation returned no SHA for ${file.path}.`);
+          }
+          treeEntries.push({
+            path: file.path,
+            mode: "100644",
+            type: "blob",
+            sha: blob.sha,
+          });
+        }
+
+        for (const delPath of pathsToDelete) {
+          treeEntries.push({
+            path: delPath,
+            mode: "100644",
+            type: "blob",
+            sha: null,
+          });
+        }
+
+        const tree = await requestJsonOrThrow("POST", `${repoApiBase}/git/trees`, {
+          body: {
+            base_tree: baseTreeSha,
+            tree: treeEntries,
+          },
+          label: "create git tree",
+        });
+
+        const commit = await requestJsonOrThrow("POST", `${repoApiBase}/git/commits`, {
+          body: {
+            message: `chore(usage): publish ${deviceId} r${manifest.revision}`,
+            tree: tree.sha,
+            parents: [headSha],
+          },
+          label: "create git commit",
+        });
+
+        // Re-verify private visibility and repo identity right before advancing the ref.
+        await verifyPrivateRepo({ requirePush: true });
+
+        const patchRes = await request("PATCH", `${repoApiBase}/git/refs/heads/${encodeRepoPath(verified.branch)}`, {
+          body: {
+            sha: commit.sha,
+            force: false,
+          },
+        });
+
+        if (patchRes.ok) {
+          return {
+            repoId: verified.repoId,
+            branch: verified.branch,
+            commitSha: commit.sha,
+            publishedMonths: sortedMonths.map((m) => m.month),
+            removedMonths: sortedRemoved,
+          };
+        }
+
+        if ((patchRes.status === 409 || patchRes.status === 422) && attempt === 0) {
+          continue;
+        }
+
+        throw new GitHubStoreError(
+          patchRes.status === 409 || patchRes.status === 422 ? "GITHUB_CONFLICT" : "GITHUB_HTTP_ERROR",
+          sanitizeGitHubErrorMessage(patchRes.status, patchRes.text),
+          { status: patchRes.status },
+        );
       }
 
-      return {
-        branch: verified.branch,
-        publishedMonths,
-        manifestSha: manifestResult.sha,
-        fileShaCache: nextShaCache,
-      };
+      throw new GitHubStoreError("GITHUB_CONFLICT", "Failed to advance branch ref due to concurrent writes.", {
+        status: 422,
+      });
     },
 
-    async listDeviceIds() {
-      const verified = await verifyPrivateRepo({ requirePush: false });
+    async listDeviceIds({ verified } = {}) {
+      const target = verified || await verifyPrivateRepo({ requirePush: false });
       const res = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(normalizedPrefix)}?ref=${encodeURIComponent(verified.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(normalizedPrefix)}?ref=${encodeURIComponent(target.branch)}`,
       );
       if (res.status === 404) {
-        return [];
+        return { deviceIds: [], target };
       }
       if (!res.ok) {
         throw new GitHubStoreError(
@@ -527,24 +613,29 @@ export function createGitHubRelayStore({
         });
       }
       if (!Array.isArray(entries)) {
-        return [];
+        throw new GitHubStoreError(
+          "GITHUB_INVALID_PREFIX_TARGET",
+          `Configured prefix "${normalizedPrefix}" resolved to a file rather than a directory.`,
+        );
       }
 
-      return entries
+      const deviceIds = entries
         .filter((entry) => entry && entry.type === "dir" && typeof entry.name === "string" && DEVICE_ID_PATTERN.test(entry.name))
         .map((entry) => entry.name)
         .sort();
+
+      return { deviceIds, target };
     },
 
-    async fetchDeviceManifest(deviceId, { etag = null } = {}) {
+    async fetchDeviceManifest(deviceId, { etag = null, verified } = {}) {
       if (!DEVICE_ID_PATTERN.test(deviceId)) {
         throw new GitHubStoreError("INVALID_DEVICE_ID", `Invalid deviceId: ${String(deviceId)}`);
       }
-      const verified = await verifyPrivateRepo({ requirePush: false });
+      const target = verified || await verifyPrivateRepo({ requirePush: false });
       const manifestPath = `${normalizedPrefix}/${deviceId}/manifest.json`;
       const res = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(manifestPath)}?ref=${encodeURIComponent(verified.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(manifestPath)}?ref=${encodeURIComponent(target.branch)}`,
         { etag },
       );
 
@@ -571,10 +662,8 @@ export function createGitHubRelayStore({
         });
       }
 
-      const manifest = validateRemoteManifest(
-        decodeBase64Json(envelope?.content, `${deviceId}/manifest.json`),
-        deviceId,
-      );
+      const rawManifest = await decodeContentsEnvelope(envelope, `${deviceId}/manifest.json`);
+      const manifest = validateRemoteManifest(rawManifest, deviceId);
 
       return {
         status: "ok",
@@ -584,18 +673,18 @@ export function createGitHubRelayStore({
       };
     },
 
-    async fetchDeviceMonth(deviceId, month, { etag = null, expectedSha256 = "" } = {}) {
+    async fetchDeviceMonth(deviceId, month, { etag = null, expectedSha256 = "", verified } = {}) {
       if (!DEVICE_ID_PATTERN.test(deviceId)) {
         throw new GitHubStoreError("INVALID_DEVICE_ID", `Invalid deviceId: ${String(deviceId)}`);
       }
-      if (!MONTH_PATTERN.test(month)) {
+      if (!isValidCalendarMonth(month)) {
         throw new GitHubStoreError("INVALID_MONTH", `Invalid month key: ${String(month)}`);
       }
-      const verified = await verifyPrivateRepo({ requirePush: false });
+      const target = verified || await verifyPrivateRepo({ requirePush: false });
       const monthPath = `${normalizedPrefix}/${deviceId}/${month}.json`;
       const res = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(monthPath)}?ref=${encodeURIComponent(verified.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(monthPath)}?ref=${encodeURIComponent(target.branch)}`,
         { etag },
       );
 
@@ -619,12 +708,8 @@ export function createGitHubRelayStore({
         });
       }
 
-      const snapshot = validateRemoteMonthSnapshot(
-        decodeBase64Json(envelope?.content, `${deviceId}/${month}.json`),
-        deviceId,
-        month,
-        expectedSha256,
-      );
+      const rawSnapshot = await decodeContentsEnvelope(envelope, `${deviceId}/${month}.json`);
+      const snapshot = validateRemoteMonthSnapshot(rawSnapshot, deviceId, month, expectedSha256);
 
       return {
         status: "ok",

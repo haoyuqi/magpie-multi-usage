@@ -16,6 +16,53 @@ function roundCost(value) {
   return Math.round(value * 1e8) / 1e8;
 }
 
+function defineProp(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function sortNullMap(map) {
+  const out = Object.create(null);
+  for (const key of Object.keys(map).sort()) {
+    defineProp(out, key, map[key]);
+  }
+  return out;
+}
+
+/**
+ * Verify that a YYYY-MM-DD string represents an actual Gregorian calendar date.
+ */
+export function isValidCalendarDay(dayString) {
+  if (typeof dayString !== "string" || !DAY_PATTERN.test(dayString)) {
+    return false;
+  }
+  const [y, m, d] = dayString.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() + 1 === m &&
+    dt.getUTCDate() === d
+  );
+}
+
+/**
+ * Verify that a YYYY-MM string represents a valid calendar month (01..12).
+ */
+export function isValidCalendarMonth(monthString) {
+  if (typeof monthString !== "string" || !MONTH_PATTERN.test(monthString)) {
+    return false;
+  }
+  const month = Number(monthString.slice(5, 7));
+  return month >= 1 && month <= 12;
+}
+
 function assertNonNegativeNumber(value, fieldName, fallback = 0) {
   if (value === undefined || value === null || value === "") {
     return fallback;
@@ -51,7 +98,8 @@ function formatModelKey(provider, model) {
 }
 
 /**
- * Format an ISO timestamp (or Date / epoch ms) into local YYYY-MM-DD and YYYY-MM.
+ * Format an ISO timestamp (or Date / epoch ms) into YYYY-MM-DD and YYYY-MM in
+ * the requested timezone (defaults to the local runtime timezone).
  */
 export function formatLocalDateParts(timestamp, timeZone) {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
@@ -83,7 +131,7 @@ export function formatLocalDateParts(timestamp, timeZone) {
 
 /**
  * Normalize a raw Magpie feed row into a strictly non-sensitive ledger record.
- * Strips all unapproved fields so prompts, responses, or account details are never stored.
+ * Strips all unapproved fields and validates calendar date/month consistency.
  */
 export function normalizeFeedRow(rawRow, { timeZone } = {}) {
   if (rawRow === null || typeof rawRow !== "object" || Array.isArray(rawRow)) {
@@ -101,12 +149,24 @@ export function normalizeFeedRow(rawRow, { timeZone } = {}) {
   }
   const dateParts = formatLocalDateParts(rawTime, timeZone);
 
-  const day = typeof rawRow.day === "string" && DAY_PATTERN.test(rawRow.day)
-    ? rawRow.day
-    : dateParts.day;
-  const month = typeof rawRow.month === "string" && MONTH_PATTERN.test(rawRow.month)
-    ? rawRow.month
-    : day.slice(0, 7);
+  let day = dateParts.day;
+  if (rawRow.day !== undefined && rawRow.day !== null && rawRow.day !== "") {
+    if (!isValidCalendarDay(rawRow.day)) {
+      throw new AggregatorError("INVALID_ROW", `Feed row ${id} has an invalid calendar day: ${String(rawRow.day)}`);
+    }
+    day = rawRow.day;
+  }
+
+  let month = day.slice(0, 7);
+  if (rawRow.month !== undefined && rawRow.month !== null && rawRow.month !== "") {
+    if (!isValidCalendarMonth(rawRow.month) || rawRow.month !== day.slice(0, 7)) {
+      throw new AggregatorError(
+        "INVALID_ROW",
+        `Feed row ${id} has month ${String(rawRow.month)} inconsistent with day ${day}.`,
+      );
+    }
+    month = rawRow.month;
+  }
 
   const input = assertNonNegativeNumber(rawRow.in ?? rawRow.input, "in");
   const output = assertNonNegativeNumber(rawRow.out ?? rawRow.output, "out");
@@ -119,7 +179,9 @@ export function normalizeFeedRow(rawRow, { timeZone } = {}) {
     throw new AggregatorError("INVALID_ROW", `Feed row ${id} has an invalid status.`);
   }
 
-  return {
+  const seq = Number.isInteger(rawRow.seq) && rawRow.seq >= 0 ? rawRow.seq : null;
+
+  const record = {
     id,
     t: dateParts.iso,
     day,
@@ -136,6 +198,10 @@ export function normalizeFeedRow(rawRow, { timeZone } = {}) {
     canceled: Boolean(rawRow.canceled),
     via: typeof rawRow.via === "string" ? rawRow.via.trim() : "",
   };
+  if (seq !== null) {
+    record.seq = seq;
+  }
+  return record;
 }
 
 /**
@@ -168,9 +234,9 @@ function createEmptyDayBucket() {
     cacheRead: 0,
     cacheWrite: 0,
     cost: 0,
-    byModel: {},
-    byAgent: {},
-    byProvider: {},
+    byModel: Object.create(null),
+    byAgent: Object.create(null),
+    byProvider: Object.create(null),
   };
 }
 
@@ -186,7 +252,7 @@ function addMetrics(target, delta) {
 
 function addRowToBreakdown(map, key, row, errored) {
   if (!Object.prototype.hasOwnProperty.call(map, key)) {
-    map[key] = createEmptyBucket();
+    defineProp(map, key, createEmptyBucket());
   }
   addMetrics(map[key], {
     calls: 1,
@@ -227,17 +293,17 @@ export function buildMonthlySnapshot({
   if (!deviceId || typeof deviceId !== "string") {
     throw new AggregatorError("INVALID_DEVICE_ID", "deviceId is required.");
   }
-  if (!MONTH_PATTERN.test(month)) {
+  if (!isValidCalendarMonth(month)) {
     throw new AggregatorError("INVALID_MONTH", `Invalid month format: ${month}`);
   }
 
-  const days = {};
+  const days = Object.create(null);
   for (const row of rows) {
     if (row.month !== month) {
       continue;
     }
     if (!Object.prototype.hasOwnProperty.call(days, row.day)) {
-      days[row.day] = createEmptyDayBucket();
+      defineProp(days, row.day, createEmptyDayBucket());
     }
     const dayBucket = days[row.day];
 
@@ -262,16 +328,15 @@ export function buildMonthlySnapshot({
     addRowToBreakdown(dayBucket.byProvider, row.provider || "unknown", row, errored);
   }
 
-  const sortedDays = {};
+  const sortedDays = Object.create(null);
   for (const dayKey of Object.keys(days).sort()) {
     const bucket = days[dayKey];
-    const sortMap = (m) => Object.fromEntries(Object.keys(m).sort().map((k) => [k, m[k]]));
-    sortedDays[dayKey] = {
+    defineProp(sortedDays, dayKey, {
       ...bucket,
-      byModel: sortMap(bucket.byModel),
-      byAgent: sortMap(bucket.byAgent),
-      byProvider: sortMap(bucket.byProvider),
-    };
+      byModel: sortNullMap(bucket.byModel),
+      byAgent: sortNullMap(bucket.byAgent),
+      byProvider: sortNullMap(bucket.byProvider),
+    });
   }
 
   const snapshot = {
@@ -305,7 +370,7 @@ export function buildDeviceManifest({
     throw new AggregatorError("INVALID_DEVICE_ID", "deviceId is required.");
   }
 
-  const months = {};
+  const months = Object.create(null);
   let firstDay = null;
   let lastDay = null;
 
@@ -325,17 +390,17 @@ export function buildDeviceManifest({
         lastDay = dayKey;
       }
     }
-    months[snap.month] = {
+    defineProp(months, snap.month, {
       sha256: computeMonthContentHash(snap),
       days: dayKeys.length,
       calls,
-    };
+    });
   }
 
   return {
     schemaVersion: SCHEMA_VERSION,
     deviceId,
-    displayName: displayName || deviceId,
+    displayName: typeof displayName === "string" && displayName.trim() ? displayName.trim() : deviceId,
     platform,
     pluginVersion,
     revision,
@@ -349,7 +414,7 @@ export function buildDeviceManifest({
 }
 
 function shiftCalendarDay(dayString, offsetDays) {
-  if (!DAY_PATTERN.test(dayString)) {
+  if (!isValidCalendarDay(dayString)) {
     throw new AggregatorError("INVALID_DAY", `Invalid YYYY-MM-DD date: ${dayString}`);
   }
   const [y, m, d] = dayString.split("-").map(Number);
@@ -367,8 +432,8 @@ export function getDateRangeBounds(range, todayDay) {
   if (range === "all") {
     return { startDay: null, endDay: null };
   }
-  if (!DAY_PATTERN.test(todayDay)) {
-    throw new AggregatorError("INVALID_DAY", `todayDay must be YYYY-MM-DD, got: ${todayDay}`);
+  if (!isValidCalendarDay(todayDay)) {
+    throw new AggregatorError("INVALID_DAY", `todayDay must be a valid YYYY-MM-DD date, got: ${todayDay}`);
   }
   if (range === "today") {
     return { startDay: todayDay, endDay: todayDay };
@@ -386,8 +451,12 @@ function computeTotalTokens(metrics) {
   return metrics.input + metrics.output + metrics.cacheRead + metrics.cacheWrite;
 }
 
-function computeCacheHitRatio(metrics) {
-  const denom = metrics.input + metrics.cacheRead;
+/**
+ * Matches Magpie's Totals.HitRate() formula (internal/usage/usage.go):
+ * cacheRead / (input + cacheRead + cacheWrite).
+ */
+export function computeCacheHitRatio(metrics) {
+  const denom = metrics.input + metrics.cacheRead + metrics.cacheWrite;
   if (denom <= 0) {
     return 0;
   }
@@ -398,9 +467,13 @@ function mergeBreakdownMap(targetMap, sourceMap) {
   if (!sourceMap || typeof sourceMap !== "object") {
     return;
   }
-  for (const [key, bucket] of Object.entries(sourceMap)) {
+  for (const key of Object.keys(sourceMap)) {
+    const bucket = sourceMap[key];
+    if (!bucket || typeof bucket !== "object") {
+      continue;
+    }
     if (!Object.prototype.hasOwnProperty.call(targetMap, key)) {
-      targetMap[key] = createEmptyBucket();
+      defineProp(targetMap, key, createEmptyBucket());
     }
     addMetrics(targetMap[key], {
       calls: bucket.calls || 0,
@@ -415,23 +488,21 @@ function mergeBreakdownMap(targetMap, sourceMap) {
 }
 
 function sortBreakdownEntries(map) {
-  return Object.entries(map)
-    .map(([name, metrics]) => ({
-      name,
-      ...metrics,
-      totalTokens: computeTotalTokens(metrics),
-    }))
+  return Object.keys(map)
+    .map((name) => {
+      const metrics = map[name];
+      return {
+        name,
+        ...metrics,
+        totalTokens: computeTotalTokens(metrics),
+      };
+    })
     .sort((a, b) => b.totalTokens - a.totalTokens || b.cost - a.cost || a.name.localeCompare(b.name));
 }
 
 /**
  * Aggregate local and cached remote device snapshots across a date range and
  * optional device filter.
- *
- * Guarantees:
- * - totalTokens = input + output + cacheRead + cacheWrite (no double-counting).
- * - Combined totals equal the exact sum of included devices.
- * - Stale/errored devices preserve their last-good cached data while surfacing status.
  */
 export function aggregateDevices({
   devices = [],
@@ -445,10 +516,10 @@ export function aggregateDevices({
     ...createEmptyBucket(),
     excludedForwarded: 0,
   };
-  const dailyMap = {};
-  const modelMap = {};
-  const agentMap = {};
-  const providerMap = {};
+  const dailyMap = Object.create(null);
+  const modelMap = Object.create(null);
+  const agentMap = Object.create(null);
+  const providerMap = Object.create(null);
   const deviceSummaries = [];
 
   for (const device of devices) {
@@ -463,8 +534,12 @@ export function aggregateDevices({
 
     for (const snapshot of device.months || []) {
       const days = snapshot?.days || {};
-      for (const [dayKey, dayBucket] of Object.entries(days)) {
-        if (!DAY_PATTERN.test(dayKey)) {
+      for (const dayKey of Object.keys(days)) {
+        if (!isValidCalendarDay(dayKey)) {
+          continue;
+        }
+        const dayBucket = days[dayKey];
+        if (!dayBucket || typeof dayBucket !== "object") {
           continue;
         }
         if (coverageFirstDay === null || dayKey < coverageFirstDay) {
@@ -500,7 +575,7 @@ export function aggregateDevices({
           combinedTotals.excludedForwarded += excluded;
 
           if (!Object.prototype.hasOwnProperty.call(dailyMap, dayKey)) {
-            dailyMap[dayKey] = { ...createEmptyBucket(), excludedForwarded: 0 };
+            defineProp(dailyMap, dayKey, { ...createEmptyBucket(), excludedForwarded: 0 });
           }
           addMetrics(dailyMap[dayKey], delta);
           dailyMap[dayKey].excludedForwarded += excluded;
@@ -512,9 +587,13 @@ export function aggregateDevices({
       }
     }
 
+    const safeName = typeof device.displayName === "string" && device.displayName.trim()
+      ? device.displayName.trim()
+      : String(device.deviceId || "unknown");
+
     deviceSummaries.push({
-      deviceId: device.deviceId,
-      displayName: device.displayName || device.deviceId,
+      deviceId: String(device.deviceId || ""),
+      displayName: safeName,
       isLocal: Boolean(device.isLocal),
       status: device.status || (coverageFirstDay ? "ok" : "empty"),
       lastSyncedAt: device.lastSyncedAt || null,

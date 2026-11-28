@@ -24,6 +24,7 @@ const state = {
   summary: null,
   config: null,
   clearTokenRequested: false,
+  requestGen: 0,
 };
 
 function applyThemeAndTokensFromQuery() {
@@ -544,11 +545,21 @@ function closeSettingsDrawer() {
 }
 
 async function loadSummary() {
+  const gen = ++state.requestGen;
+  const reqRange = state.range;
+  const reqDevice = state.device;
   try {
-    const qs = new URLSearchParams({ range: state.range, device: state.device });
-    state.summary = await apiFetch(`./api/summary?${qs.toString()}`);
+    const qs = new URLSearchParams({ range: reqRange, device: reqDevice });
+    const result = await apiFetch(`./api/summary?${qs.toString()}`);
+    if (gen !== state.requestGen || state.range !== reqRange || state.device !== reqDevice) {
+      return;
+    }
+    state.summary = result;
     renderDashboard();
   } catch (err) {
+    if (gen !== state.requestGen) {
+      return;
+    }
     const banners = document.getElementById("banners");
     banners.replaceChildren(el("div", "banner banner-warn", err.message));
   }
@@ -560,16 +571,25 @@ async function triggerRefresh() {
   }
   state.loading = true;
   renderRefreshButton();
+  const gen = ++state.requestGen;
+  const reqRange = state.range;
+  const reqDevice = state.device;
   try {
     const result = await apiFetch("./api/refresh", {
       method: "POST",
-      body: { range: state.range, device: state.device },
+      body: { range: reqRange, device: reqDevice },
     });
-    state.summary = result.summary;
-    renderDashboard();
+    if (gen === state.requestGen && state.range === reqRange && state.device === reqDevice) {
+      state.summary = result.summary;
+      renderDashboard();
+    } else {
+      await loadSummary();
+    }
   } catch (err) {
-    const banners = document.getElementById("banners");
-    banners.replaceChildren(el("div", "banner banner-warn", err.message));
+    if (gen === state.requestGen) {
+      const banners = document.getElementById("banners");
+      banners.replaceChildren(el("div", "banner banner-warn", err.message));
+    }
   } finally {
     state.loading = false;
     renderRefreshButton();
@@ -651,13 +671,36 @@ function wireEvents() {
 
       const updatedCfg = await apiFetch("./api/config", { method: "POST", body });
       populateSettingsForm(updatedCfg);
+      const gen = ++state.requestGen;
+      const reqRange = state.range;
+      const reqDevice = state.device;
       const refreshed = await apiFetch("./api/refresh", {
         method: "POST",
-        body: { range: state.range, device: state.device },
+        body: { range: reqRange, device: reqDevice },
       });
-      state.summary = refreshed.summary;
-      renderDashboard();
-      setFeedback(t(state.lang, "savedSuccess"), "ok");
+      if (gen === state.requestGen && state.range === reqRange && state.device === reqDevice) {
+        state.summary = refreshed.summary;
+        renderDashboard();
+      } else {
+        await loadSummary();
+      }
+
+      const syncErrors = [];
+      if (refreshed.local && refreshed.local.ok === false && refreshed.local.error) {
+        syncErrors.push(`local: ${refreshed.local.error}`);
+      }
+      if (refreshed.push && refreshed.push.ok === false && refreshed.push.error) {
+        syncErrors.push(`push: ${refreshed.push.error}`);
+      }
+      if (refreshed.pull && refreshed.pull.ok === false && refreshed.pull.error) {
+        syncErrors.push(`pull: ${refreshed.pull.error}`);
+      }
+
+      if (syncErrors.length > 0) {
+        setFeedback(`Settings saved, but sync reported errors: ${syncErrors.join(" | ")}`, "err");
+      } else {
+        setFeedback(t(state.lang, "savedSuccess"), "ok");
+      }
     } catch (err) {
       setFeedback(err.message, "err");
     } finally {
