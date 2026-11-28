@@ -9,16 +9,19 @@
 ## Data integrity and error handling
 
 - **Failed read, parse, or hash means unknown, never empty**: Always use `readJsonStrict()` from [src/atomic-fs.mjs](../src/atomic-fs.mjs). Treat `status: "missing"` as absent, and treat `status: "error"` as an explicit failure so corrupted `config.json`, `credentials.json`, `state.json`, ledgers, or Magpie `settings.json` are never silently overwritten with defaults or empty data.
-- **Atomic writes only**: Persist all plugin JSON state via `writeJsonAtomic()` (unique sibling temp file, `sync()`, explicit POSIX mode, atomic `rename()`). Never write directly over live state files.
+- **Atomic writes only**: Persist all plugin JSON state and remote cache files via `writeJsonAtomic()` (unique sibling temp file, `sync()`, explicit POSIX mode, atomic `rename()`). Never write directly over live state files.
 - **Deterministic hashing**: Use `sha256CanonicalJson()` over content-only snapshot fields (excluding volatile `revision` and `updatedAt`) so unchanged monthly aggregates produce identical hashes and trigger zero writes.
+- **Per-device fault isolation**: Remote sync in [src/sync-engine.mjs](../src/sync-engine.mjs) runs per device with bounded concurrency and `Promise.allSettled`-style isolation. When one device fails (timeout, bad payload, hash mismatch, or HTTP error), preserve its last-good cached manifest and monthly snapshots untouched and mark it `stale` or `error`.
 - **Change scope**: Follow every behavior change across its full call path and fix sibling cases of the same bug pattern in the same PR.
 
 ## Security and Magpie boundaries
 
 - **Zero Magpie decryption keys and zero writes to Magpie**: Never read `.magpie-backup`, `.magpie-usage`, `providers.json`, `logins.json`, `sync.json`, or `plugin-auth.json`, and never write inside `~/.config/magpie/*`.
+- **Dedicated private GitHub repository gate**: [src/github-store.mjs](../src/github-store.mjs) must verify `repo.private === true` before reading or writing, rejecting public repositories with `PUBLIC_REPO_REFUSED`. Writes are restricted strictly to `<prefix>/<selfDeviceId>/`, follow two-phase publish (changed `<YYYY-MM>.json` files before `manifest.json`), and never delete other devices' files.
+- **Read-only headless hook**: [hooks.mjs](../hooks.mjs) exports only async `onResponse` (never `onRequest`), must never throw or delay inference, and must work without `index.mjs` having been started.
 - **Loopback-only Magpie ingestion**: `resolveGatewayBaseUrl()` accepts only loopback origins (`127.0.0.1`, `localhost`, `::1`, after rewriting wildcard bind addresses `0.0.0.0`/`::` to `127.0.0.1`).
 - **Allowlisted ledger fields**: `normalizeFeedRow()` in [src/aggregator.mjs](../src/aggregator.mjs) keeps only non-sensitive usage counters and labels (`id`, `t`, `day`, `month`, `agent`, `provider`, `model`, `in`, `out`, `cacheRead`, `cacheWrite`, `cost`, `status`, `canceled`, `via`), dropping prompts, responses, headers, and account metadata.
-- **Secret isolation**: `sanitizeConfig()` drops unknown and secret keys so PATs never enter `config.json` or `plugins.json`. Store PATs only in `0600` `<dataDir>/credentials.json` or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, and expose only masked hints (`maskToken()`) in public config views.
+- **Secret isolation**: `sanitizeConfig()` drops unknown and secret keys so PATs never enter `config.json` or `plugins.json`. Store PATs only in `0600` `<dataDir>/credentials.json` or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, redact PATs from sanitized error strings, and expose only masked hints (`maskToken()`) in public config views.
 
 ## Token accounting and deduplication
 
