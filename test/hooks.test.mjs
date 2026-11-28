@@ -33,4 +33,43 @@ describe("hooks", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("swallows host option access failures so a response hook can never throw", async () => {
+    resetSharedSyncEngines();
+    try {
+      const hostileOptions = Object.defineProperty({}, "dataDir", {
+        enumerable: true,
+        get() {
+          throw new Error("host option getter failed");
+        },
+      });
+      const result = await hooks.onResponse({ status: 200 }, { options: hostileOptions });
+      assert.equal(result, undefined);
+    } finally {
+      resetSharedSyncEngines();
+    }
+  });
+
+  it("tolerates a missing context and a missing options object", async () => {
+    resetSharedSyncEngines();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
+    try {
+      const previousDataDir = process.env.MAGPIE_MULTI_USAGE_DATA_DIR;
+      process.env.MAGPIE_MULTI_USAGE_DATA_DIR = dir;
+      try {
+        assert.equal(await hooks.onResponse({ status: 200 }), undefined);
+        assert.equal(await hooks.onResponse({ status: 200 }, {}), undefined);
+        assert.equal(await hooks.onResponse(), undefined);
+      } finally {
+        if (previousDataDir === undefined) {
+          delete process.env.MAGPIE_MULTI_USAGE_DATA_DIR;
+        } else {
+          process.env.MAGPIE_MULTI_USAGE_DATA_DIR = previousDataDir;
+        }
+      }
+    } finally {
+      resetSharedSyncEngines();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
