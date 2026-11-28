@@ -7,7 +7,140 @@
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <div id="app">Loading Multi-Device Usage...</div>
+  <div class="shell">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h1 id="page-title">Multi-Device Usage</h1>
+        <p id="page-subtitle" class="muted"></p>
+      </div>
+      <div class="topbar-actions">
+        <div id="range-group" class="segmented" role="group" aria-label="Time range"></div>
+        <button id="lang-btn" type="button" class="btn btn-ghost" aria-label="Switch language">EN</button>
+        <button id="refresh-btn" type="button" class="btn btn-primary">Refresh</button>
+        <button id="settings-btn" type="button" class="btn">Settings</button>
+      </div>
+    </header>
+
+    <section class="toolbar">
+      <div id="device-pills" class="pill-row"></div>
+      <div id="sync-meta" class="sync-meta muted"></div>
+    </section>
+
+    <section id="banners" class="banners" aria-live="polite"></section>
+
+    <section id="kpi-grid" class="kpi-grid"></section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 id="devices-heading">Devices</h2>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr id="devices-thead-row"></tr>
+          </thead>
+          <tbody id="devices-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 id="trend-heading">Daily Token Trend</h2>
+        <div id="chart-legend" class="legend"></div>
+      </div>
+      <div id="trend-container" class="trend-container"></div>
+    </section>
+
+    <section class="split-grid">
+      <div class="card">
+        <div class="card-header">
+          <h2 id="models-heading">Top Models</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr id="models-thead-row"></tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 id="agents-heading">Top Agents</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr id="agents-thead-row"></tr>
+            </thead>
+            <tbody id="agents-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="settings-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <h2 id="drawer-title">Relay Settings</h2>
+      <button id="drawer-close" type="button" class="btn btn-ghost">Close</button>
+    </div>
+    <form id="settings-form" class="drawer-body">
+      <div class="field">
+        <label id="lbl-device-id" for="cfg-device-id"></label>
+        <input id="cfg-device-id" type="text" readonly class="mono">
+      </div>
+      <div class="field">
+        <label id="lbl-device-name" for="cfg-device-name"></label>
+        <input id="cfg-device-name" name="deviceName" type="text" maxlength="80">
+      </div>
+      <div class="field">
+        <label id="lbl-repo" for="cfg-repo"></label>
+        <input id="cfg-repo" name="repo" type="text" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label id="lbl-branch" for="cfg-branch"></label>
+          <input id="cfg-branch" name="branch" type="text" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label id="lbl-prefix" for="cfg-prefix"></label>
+          <input id="cfg-prefix" name="prefix" type="text" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="field">
+        <label id="lbl-token" for="cfg-token"></label>
+        <input id="cfg-token" name="githubToken" type="password" autocomplete="new-password">
+        <div id="token-status-row" class="token-status-row">
+          <span id="token-hint" class="muted"></span>
+          <button id="clear-token-btn" type="button" class="btn-link hidden"></button>
+        </div>
+        <p id="lbl-token-help" class="field-help muted"></p>
+      </div>
+      <label class="checkbox-row">
+        <input id="cfg-push-enabled" name="pushEnabled" type="checkbox">
+        <span id="lbl-push-enabled"></span>
+      </label>
+      <label class="checkbox-row">
+        <input id="cfg-filter-forwarded" name="filterForwarded" type="checkbox">
+        <span id="lbl-filter-forwarded"></span>
+      </label>
+      <div class="field">
+        <label id="lbl-push-interval" for="cfg-push-interval"></label>
+        <input id="cfg-push-interval" name="pushIntervalSec" type="number" min="30" max="86400" step="10">
+      </div>
+      <div id="drawer-feedback" class="feedback hidden" aria-live="polite"></div>
+      <div class="drawer-footer">
+        <button id="test-conn-btn" type="button" class="btn"></button>
+        <button id="save-cfg-btn" type="submit" class="btn btn-primary"></button>
+      </div>
+    </form>
+  </aside>
+
   <!--MULTI_USAGE_BOOTSTRAP-->
   <script type="module" src="./app.js"></script>
 </body>

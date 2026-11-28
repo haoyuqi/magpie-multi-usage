@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-node:
+    name: Test (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run Node offline test suite
+        run: |
+          FAKE_HOME=$(mktemp -d)
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          HOME="$FAKE_HOME" node --test test/*.test.mjs
+
+  test-bun:
+    name: Test (Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Run Bun offline test suite
+        run: |
+          FAKE_HOME=$(mktemp -d)
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          HOME="$FAKE_HOME" bun test test/
+
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [test-node, test-bun]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required checks passed
+        run: |
+          if [ "${{ needs.test-node.result }}" != "success" ] || [ "${{ needs.test-bun.result }}" != "success" ]; then
+            echo "One or more required test jobs failed."
+            exit 1
+          fi
