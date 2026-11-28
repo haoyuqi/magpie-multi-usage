@@ -1,5 +1,7 @@
 # magpie-multi-usage
 
+**English** | [简体中文](README.zh-CN.md)
+
 An open-source, zero-dependency multi-device token usage dashboard plugin for [Magpie](https://github.com/yetone/magpie), using a dedicated private GitHub repository as a sanitized stats-only relay — with zero Magpie backup decryption keys, zero writes to `~/.config/magpie`, and zero external cron jobs.
 
 ## Highlights
