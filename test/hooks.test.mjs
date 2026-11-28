@@ -7,19 +7,25 @@ import * as hooks from "../hooks.mjs";
 import { resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
 describe("hooks", () => {
-  it("exports read-only onResponse only and never exports onRequest", () => {
+  it("satisfies Magpie Bun host loader contract with strict no-op onRequest and async onResponse", () => {
+    assert.equal(typeof hooks.onRequest, "function");
     assert.equal(typeof hooks.onResponse, "function");
-    assert.equal("onRequest" in hooks, false);
-    assert.deepEqual(Object.keys(hooks), ["onResponse"]);
+    assert.deepEqual(Object.keys(hooks).sort(), ["onRequest", "onResponse"]);
+
+    const sampleBody = { model: "claude-sonnet-4", messages: [{ role: "user", content: "hello" }] };
+    const snapshot = JSON.stringify(sampleBody);
+    const result = hooks.onRequest(sampleBody, { options: {} });
+    assert.equal(result, undefined);
+    assert.equal(JSON.stringify(sampleBody), snapshot);
   });
 
-  it("never throws or blocks even when invoked standalone without an HTTP server", async () => {
+  it("never throws or blocks when invoked standalone without an HTTP server", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
     try {
       resetSharedSyncEngines();
       const result = await hooks.onResponse(
         { status: 200, model: "claude-sonnet-4" },
-        { directory: dir, options: { pushEnabled: false } },
+        { options: { dataDir: dir, pushEnabled: false } },
       );
       assert.equal(result, undefined);
     } finally {

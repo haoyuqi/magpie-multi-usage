@@ -17,6 +17,7 @@ import {
   sanitizeConfig,
   saveConfig,
   saveGitHubToken,
+  validateGitHubToken,
 } from "../src/config.mjs";
 
 async function withTempDir(fn) {
@@ -44,18 +45,8 @@ describe("package manifest and config", () => {
     }
   });
 
-  it("resolves dataDir deterministically with expected precedence", () => {
+  it("resolves isolated dataDir outside ~/.config/magpie with consistent precedence", () => {
     const fakeHome = "/tmp/fake-home";
-    assert.equal(
-      resolveDataDir({
-        inputDirectory: "/tmp/input-dir",
-        optionDataDir: "/tmp/opt-dir",
-        env: { MAGPIE_MULTI_USAGE_DATA_DIR: "/tmp/env-dir" },
-        homeDir: fakeHome,
-      }),
-      path.resolve("/tmp/input-dir"),
-    );
-
     assert.equal(
       resolveDataDir({
         optionDataDir: "/tmp/opt-dir",
@@ -76,14 +67,19 @@ describe("package manifest and config", () => {
 
     assert.equal(
       resolveDataDir({
-        env: { XDG_CONFIG_HOME: "/tmp/xdg" },
+        env: { XDG_DATA_HOME: "/tmp/xdg-data" },
         homeDir: fakeHome,
+        platform: "linux",
       }),
-      path.resolve("/tmp/xdg/magpie/plugin-data/magpie-multi-usage"),
+      path.resolve("/tmp/xdg-data/magpie-multi-usage"),
     );
+
+    const defaultPosix = resolveDataDir({ env: {}, homeDir: fakeHome, platform: "linux" });
+    assert.equal(defaultPosix, path.resolve("/tmp/fake-home/.local/share/magpie-multi-usage"));
+    assert.equal(defaultPosix.includes(".config/magpie"), false);
   });
 
-  it("validates config fields and drops secret keys from config persistence", async () => {
+  it("validates config fields, drops secret keys, and rejects invalid tokens deterministically", async () => {
     await withTempDir(async (dir) => {
       assert.throws(() => sanitizeConfig({ repo: "https://github.com/a/b" }), (err) => {
         assert.ok(err instanceof ConfigError);
@@ -105,6 +101,15 @@ describe("package manifest and config", () => {
         assert.equal(err.code, "INVALID_PUSH_INTERVAL");
         return true;
       });
+
+      // Repeated control-character checks must never suffer from stateful /g regex lastIndex.
+      for (let i = 0; i < 4; i += 1) {
+        assert.throws(() => validateGitHubToken("bad\u0007token"), (err) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, "INVALID_TOKEN");
+          return true;
+        });
+      }
 
       const saved = await saveConfig(dir, {
         repo: "haoyuqi/private-usage-stats",
@@ -141,7 +146,7 @@ describe("package manifest and config", () => {
     });
   });
 
-  it("stores GitHub PAT only in 0600 credentials.json and never echoes raw token in public view", async () => {
+  it("enforces 0600 credentials.json permissions and never echoes raw token in public view", async () => {
     await withTempDir(async (dir) => {
       const empty = await loadGitHubToken(dir, { env: {} });
       assert.deepEqual(empty, { token: "", source: "none" });
@@ -152,13 +157,24 @@ describe("package manifest and config", () => {
       assert.equal(result.tokenHint, "gith...XYZ9");
       assert.equal(maskToken("short"), "***");
 
+      const { credentialsFile } = getConfigPaths(dir);
       if (process.platform !== "win32") {
-        const stat = await fs.stat(getConfigPaths(dir).credentialsFile);
+        const stat = await fs.stat(credentialsFile);
         assert.equal(stat.mode & 0o777, 0o600);
       }
 
       const fromFile = await loadGitHubToken(dir, { env: {} });
       assert.deepEqual(fromFile, { token: rawToken, source: "file" });
+
+      if (process.platform !== "win32") {
+        await fs.chmod(credentialsFile, 0o644);
+        await assert.rejects(() => loadGitHubToken(dir, { env: {} }), (err) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, "CREDENTIALS_INSECURE_PERMISSIONS");
+          return true;
+        });
+        await fs.chmod(credentialsFile, 0o600);
+      }
 
       const envToken = "github_pat_ENV_OVERRIDE_9876";
       const fromEnv = await loadGitHubToken(dir, { env: { [GITHUB_TOKEN_ENV]: envToken } });
@@ -178,7 +194,7 @@ describe("package manifest and config", () => {
       const afterClear = await loadGitHubToken(dir, { env: {} });
       assert.deepEqual(afterClear, { token: "", source: "none" });
 
-      await fs.writeFile(getConfigPaths(dir).credentialsFile, "{bad", "utf8");
+      await fs.writeFile(credentialsFile, "{bad", { encoding: "utf8", mode: 0o600 });
       await assert.rejects(() => loadGitHubToken(dir, { env: {} }), (err) => {
         assert.ok(err instanceof ConfigError);
         assert.equal(err.code, "CREDENTIALS_READ_ERROR");

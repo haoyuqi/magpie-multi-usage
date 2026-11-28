@@ -8,8 +8,11 @@ import {
   ConfigError,
   DEFAULT_CONFIG,
   getPublicConfigView,
+  loadConfig,
+  sanitizeConfig,
   saveConfig,
   saveGitHubToken,
+  validateGitHubToken,
 } from "./config.mjs";
 import { resolveDeviceIdentity } from "./magpie-client.mjs";
 import { createSyncEngine } from "./sync-engine.mjs";
@@ -24,9 +27,9 @@ const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(SERVER_DIR, "ui");
 
 const STATIC_ASSETS = Object.freeze({
-  "/app.css": { file: "app.css", contentType: "text/css; charset=utf-8" },
-  "/app.js": { file: "app.js", contentType: "application/javascript; charset=utf-8" },
-  "/view-model.mjs": { file: "view-model.mjs", contentType: "application/javascript; charset=utf-8" },
+  "/app.css": { file: "app.css", contentType: "text/css; charset=utf-8", cors: false },
+  "/app.js": { file: "app.js", contentType: "application/javascript; charset=utf-8", cors: true },
+  "/view-model.mjs": { file: "view-model.mjs", contentType: "application/javascript; charset=utf-8", cors: true },
 });
 
 const BASE_SECURITY_HEADERS = Object.freeze({
@@ -140,13 +143,16 @@ function isNavigationRequest(req) {
 /**
  * Start the local loopback HTTP server for the Magpie plugin page.
  *
- * Security invariants:
+ * Security & sandbox invariants:
  * - Binds strictly to 127.0.0.1.
- * - Enforces loopback client address, loopback Host, and same-origin/null/absent Origin.
- * - Requires navigation semantics on token-bearing GET / and GET /index.html.
- * - Authenticates all /api/* endpoints (except GET /api/health) with a random
- *   in-memory per-process X-Multi-Usage-Token header (never cookies or URL query tokens).
- * - Recovers from rolling-restart EADDRINUSE asynchronously without blocking plugin load.
+ * - Enforces loopback client address, loopback Host, and absent/null/same-origin Origin.
+ * - Requires navigation semantics on token-bearing GET / and GET /index.html
+ *   (never sending Access-Control-Allow-Origin or Set-Cookie on HTML).
+ * - Supports Magpie's sandboxed opaque (null) origin by handling OPTIONS /api/*
+ *   preflight and returning narrowly scoped CORS headers on JS modules & /api/*.
+ * - Authenticates /api/* (except GET /api/health and OPTIONS preflight) via
+ *   random in-memory X-Multi-Usage-Token header (timingSafeEqual).
+ * - Recovers from rolling-restart EADDRINUSE asynchronously without blocking.
  */
 export async function startHttpServer({
   port = DEFAULT_PORT,
@@ -176,6 +182,7 @@ export async function startHttpServer({
   let allowedOrigins = new Set();
   let closed = false;
   let retryTimer = null;
+  let readySettled = false;
 
   function refreshAllowedEndpoints(boundPort) {
     actualPort = boundPort;
@@ -205,15 +212,41 @@ export async function startHttpServer({
     return allowedOrigins.has(String(origin).trim().toLowerCase());
   }
 
+  function buildScopedCorsHeaders(req) {
+    const origin = req.headers?.origin;
+    const allowOrigin = origin === "null"
+      ? "null"
+      : origin && allowedOrigins.has(String(origin).trim().toLowerCase())
+        ? String(origin).trim()
+        : "null";
+    return {
+      "Access-Control-Allow-Origin": allowOrigin,
+      "Access-Control-Allow-Headers": "Content-Type, X-Multi-Usage-Token",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      Vary: "Origin",
+    };
+  }
+
   async function handleApi(req, res, method, pathname, searchParams) {
+    const corsHeaders = buildScopedCorsHeaders(req);
+
+    if (method === "OPTIONS") {
+      res.writeHead(204, {
+        ...BASE_SECURITY_HEADERS,
+        ...corsHeaders,
+      });
+      res.end();
+      return;
+    }
+
     if (method === "GET" && pathname === "/api/health") {
-      sendJson(res, 200, { ok: true, version: PLUGIN_VERSION });
+      sendJson(res, 200, { ok: true, version: PLUGIN_VERSION }, corsHeaders);
       return;
     }
 
     const presentedToken = req.headers?.[TOKEN_HEADER];
     if (!timingSafeEqualString(presentedToken, sessionToken)) {
-      sendJson(res, 401, { error: "Unauthorized" });
+      sendJson(res, 401, { error: "Unauthorized" }, corsHeaders);
       return;
     }
 
@@ -222,7 +255,7 @@ export async function startHttpServer({
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        sendJson(res, err.statusCode || 400, { error: err.message });
+        sendJson(res, err.statusCode || 400, { error: err.message }, corsHeaders);
         return;
       }
     }
@@ -230,12 +263,12 @@ export async function startHttpServer({
     if (method === "GET" && pathname === "/api/summary") {
       const range = searchParams.get("range") || "7d";
       if (!ALLOWED_RANGES.has(range)) {
-        sendJson(res, 400, { error: `Invalid range "${range}". Expected today, 7d, 30d, or all.` });
+        sendJson(res, 400, { error: `Invalid range "${range}". Expected today, 7d, 30d, or all.` }, corsHeaders);
         return;
       }
       const deviceFilter = searchParams.get("device") || "all";
       const summary = await syncEngine.getSummary({ range, deviceFilter });
-      sendJson(res, 200, summary);
+      sendJson(res, 200, summary, corsHeaders);
       return;
     }
 
@@ -249,7 +282,7 @@ export async function startHttpServer({
         pull: body.pull !== false,
         forcePush: true,
       });
-      sendJson(res, 200, result);
+      sendJson(res, 200, result, corsHeaders);
       return;
     }
 
@@ -264,18 +297,27 @@ export async function startHttpServer({
         defaults,
         env,
       });
-      sendJson(res, 200, view);
+      sendJson(res, 200, view, corsHeaders);
       return;
     }
 
     if (method === "POST" && pathname === "/api/config") {
       try {
-        await saveConfig(effectiveDataDir, body, { defaults });
-        if (body.clearToken === true) {
+        // Validate both config fields and optional token upfront before writing either file.
+        const currentCfg = await loadConfig(effectiveDataDir, { defaults });
+        sanitizeConfig(body, currentCfg);
+        const wantsClear = body.clearToken === true;
+        const hasNewToken = typeof body.githubToken === "string" && body.githubToken.trim() !== "";
+        if (!wantsClear && hasNewToken) {
+          validateGitHubToken(body.githubToken);
+        }
+
+        if (wantsClear) {
           await clearGitHubToken(effectiveDataDir);
-        } else if (typeof body.githubToken === "string" && body.githubToken.trim() !== "") {
+        } else if (hasNewToken) {
           await saveGitHubToken(effectiveDataDir, body.githubToken);
         }
+        await saveConfig(effectiveDataDir, body, { defaults });
 
         const identity = await resolveDeviceIdentity({
           dataDir: effectiveDataDir,
@@ -287,10 +329,10 @@ export async function startHttpServer({
           defaults,
           env,
         });
-        sendJson(res, 200, view);
+        sendJson(res, 200, view, corsHeaders);
       } catch (err) {
         const status = err instanceof ConfigError ? 400 : 500;
-        sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" });
+        sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" }, corsHeaders);
       }
       return;
     }
@@ -304,11 +346,11 @@ export async function startHttpServer({
           ? body.githubToken.trim()
           : undefined,
       });
-      sendJson(res, result.ok ? 200 : 400, result);
+      sendJson(res, result.ok ? 200 : 400, result, corsHeaders);
       return;
     }
 
-    sendJson(res, 404, { error: "Not Found" });
+    sendJson(res, 404, { error: "Not Found" }, corsHeaders);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -352,7 +394,13 @@ export async function startHttpServer({
       if (method === "GET" && Object.prototype.hasOwnProperty.call(STATIC_ASSETS, pathname)) {
         const asset = STATIC_ASSETS[pathname];
         const content = await fs.readFile(path.join(uiDir, asset.file));
-        sendResponse(res, 200, asset.contentType, content);
+        const extraHeaders = asset.cors
+          ? {
+              "Access-Control-Allow-Origin": buildScopedCorsHeaders(req)["Access-Control-Allow-Origin"],
+              Vary: "Origin",
+            }
+          : {};
+        sendResponse(res, 200, asset.contentType, content, extraHeaders);
         return;
       }
 
@@ -384,8 +432,18 @@ export async function startHttpServer({
   let resolveReady;
   let rejectReady;
   const ready = new Promise((res, rej) => {
-    resolveReady = res;
-    rejectReady = rej;
+    resolveReady = (val) => {
+      if (!readySettled) {
+        readySettled = true;
+        res(val);
+      }
+    };
+    rejectReady = (err) => {
+      if (!readySettled) {
+        readySettled = true;
+        rej(err);
+      }
+    };
   });
 
   async function close() {
@@ -394,6 +452,7 @@ export async function startHttpServer({
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    resolveReady(null);
     if (server.listening) {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -430,6 +489,11 @@ export async function startHttpServer({
         }
         try {
           const boundPort = await tryBindOnce();
+          if (closed) {
+            await new Promise((resolve) => server.close(resolve));
+            resolveReady(null);
+            return;
+          }
           listening = true;
           resolveReady(boundPort);
         } catch (retryErr) {
