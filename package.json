@@ -1,6 +1,6 @@
 {
   "name": "magpie-multi-usage",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Multi-device token usage dashboard plugin for Magpie using a dedicated private GitHub repository relay (no decryption passphrase required).",
   "type": "module",
   "main": "./index.mjs",
