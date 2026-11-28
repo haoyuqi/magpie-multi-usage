@@ -101,6 +101,13 @@ describe("package manifest and config", () => {
         assert.equal(err.code, "INVALID_PUSH_INTERVAL");
         return true;
       });
+      assert.throws(() => sanitizeConfig({ lang: "fr" }), (err) => {
+        assert.ok(err instanceof ConfigError);
+        assert.equal(err.code, "INVALID_LANG");
+        return true;
+      });
+      assert.equal(sanitizeConfig({ lang: "zh" }).lang, "zh");
+      assert.equal(sanitizeConfig({}).lang, "auto");
 
       // Repeated control-character checks must never suffer from stateful /g regex lastIndex.
       for (let i = 0; i < 4; i += 1) {
