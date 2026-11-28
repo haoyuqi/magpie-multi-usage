@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a reproducible bug in magpie-multi-usage
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please verify that this issue belongs to `magpie-multi-usage` rather than Magpie core (`yetone/magpie`).
+  - type: textarea
+    id: problem-actual
+    attributes:
+      label: Problem and actual behavior
+      description: Describe what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: State what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Provide OS, Magpie version, plugin version or commit SHA, and access mode (Desktop, `magpie web`, or headless `magpie serve`).
+      placeholder: |
+        OS:
+        Magpie version:
+        Plugin version or commit:
+        Access mode:
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized logs or diagnostics
+      description: Optional logs or console errors. Strip all GitHub tokens, auth headers, and personal paths.
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed no GitHub PATs, auth tokens, or private prompts are included above.
+          required: true
