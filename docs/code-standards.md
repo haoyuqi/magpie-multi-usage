@@ -4,7 +4,7 @@
 
 - **Pure ESM, zero runtime dependencies**: Every module in `src/` and `test/` uses standard ES modules and Node/Bun built-ins only (`node:crypto`, `node:fs/promises`, `node:http`, `node:os`, `node:path`, `node:test`, `node:assert/strict`).
 - **Dual-runtime compatibility (Bun + Node)**: Production code targets Magpie's bundled Bun plugin host and must run identically under Node 22+ and Bun without native addons or runtime-specific shims.
-- **English-only repository**: Source code, comments, tests, documentation, and commit messages stay in English. Localized strings are permitted only in `package.json` Magpie metadata (`magpie.summary`, `magpie.page.titles`), UI i18n dictionaries (`src/ui/view-model.mjs`, `src/ui/app.js` language toggle), and localized README translations (`README.zh-CN.md`).
+- **English-only repository**: Source code, comments, tests, documentation, and commit messages stay in English. Localized strings are permitted only in `package.json` Magpie metadata (`magpie.summary`, `magpie.page.titles`), UI i18n dictionaries (`src/ui/view-model.mjs`), localized README translations (`README.zh-CN.md`), and bilingual release-note templates/tests (`.github/scripts/release-notes*.mjs`).
 
 ## Data integrity and error handling
 

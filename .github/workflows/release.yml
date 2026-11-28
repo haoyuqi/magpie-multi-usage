@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing vX.Y.Z tag to preview AI release notes (never publishes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      package_name: ${{ steps.tag.outputs.package_name }}
+      sha: ${{ steps.tag.outputs.sha }}
+      short_sha: ${{ steps.tag.outputs.short_sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate semver tag and package.json version on origin/main
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+        run: node .github/scripts/release-notes.mjs validate --tag "$RELEASE_TAG"
+
+  checks:
+    needs: [validate]
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish-npm:
+    name: Publish package to npm
+    needs: [validate, checks]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PKG_NAME: ${{ needs.validate.outputs.package_name }}
+      PKG_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Check out validated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Check whether version is already published on npm
+        id: existing
+        run: |
+          set -eu
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm with provenance (OIDC or NPM_TOKEN)
+        if: steps.existing.outputs.exists == 'false'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            unset NODE_AUTH_TOKEN
+          fi
+          npm publish --access public --provenance
+
+  notes:
+    name: Generate bilingual AI release notes
+    needs: [validate, checks, publish-npm]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (github.event_name == 'workflow_dispatch' || (needs.checks.result == 'success' && needs.publish-npm.result == 'success')) }}
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Generate bilingual notes via AI gateway
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_EXPECTED_SHA: ${{ needs.validate.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES_BASE_URL: ${{ secrets.RELEASE_NOTES_BASE_URL }}
+          RELEASE_NOTES_TOKEN: ${{ secrets.RELEASE_NOTES_TOKEN }}
+          RELEASE_NOTES_MODEL: ${{ secrets.RELEASE_NOTES_MODEL }}
+        run: node .github/scripts/release-notes.mjs generate --tag "$RELEASE_TAG"
+
+      - name: Save notes for review or publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [validate, checks, publish-npm, notes]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download generated notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
+      - name: Append package install references
+        env:
+          PKG_NAME: ${{ needs.validate.outputs.package_name }}
+          PKG_VERSION: ${{ needs.validate.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          {
+            echo ""
+            echo "## Install"
+            echo ""
+            echo "**npm:** [\`${PKG_NAME}@${PKG_VERSION}\`](https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION})"
+            echo ""
+            echo "\`\`\`bash"
+            echo "magpie plugin add ${PKG_NAME}"
+            echo "# or directly from GitHub:"
+            echo "magpie plugin add github:${GH_REPO}"
+            echo "\`\`\`"
+          } >> release-notes.md
+
+      - name: Create release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; leaving it unchanged."
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md --latest
+          fi
