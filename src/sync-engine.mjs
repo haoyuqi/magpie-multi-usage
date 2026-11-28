@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,8 +8,16 @@ import {
   buildMonthlySnapshot,
   computeMonthContentHash,
   formatLocalDateParts,
+  isValidCalendarMonth,
 } from "./aggregator.mjs";
-import { ensureDir, readJsonStrict, writeJsonAtomic } from "./atomic-fs.mjs";
+import {
+  assertContainedPath,
+  ensureDir,
+  readJsonStrict,
+  sha256Hex,
+  withFileLock,
+  writeJsonAtomic,
+} from "./atomic-fs.mjs";
 import {
   getConfigPaths,
   loadConfig,
@@ -26,7 +35,7 @@ import {
 } from "./magpie-client.mjs";
 
 const REMOTE_PULL_CONCURRENCY = 3;
-const MONTH_PATTERN = /^\d{4}-\d{2}$/;
+const GEN_ID_PATTERN = /^[a-zA-Z0-9_-]{4,64}$/;
 
 const sharedEngines = new Map();
 
@@ -36,6 +45,15 @@ function sanitizeErrorForUi(error, secretToken = "") {
     msg = msg.split(secretToken).join("[REDACTED]");
   }
   return msg.slice(0, 300);
+}
+
+function buildTargetKey({ repoId, repo, branch, prefix }) {
+  const idPart = repoId || repo || "";
+  return sha256Hex(`${idPart}|${branch || ""}|${prefix || "devices"}`).slice(0, 24);
+}
+
+function buildConfigScopeKey(config) {
+  return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}`).slice(0, 24);
 }
 
 async function readStateStrict(stateFile) {
@@ -74,6 +92,61 @@ async function runWithConcurrency(items, concurrency, worker) {
 }
 
 /**
+ * Read and verify a committed remote device generation via current.json.
+ * Returns { valid: true, generationId, manifest, snapshots } only when the
+ * manifest and EVERY referenced month exist and match their sha256 hashes.
+ */
+async function readCommittedDeviceGeneration(deviceCacheDir) {
+  const pointerRead = await readJsonStrict(path.join(deviceCacheDir, "current.json"));
+  if (pointerRead.status === "missing") {
+    return { status: "missing" };
+  }
+  if (pointerRead.status === "error" || !GEN_ID_PATTERN.test(String(pointerRead.value?.generation || ""))) {
+    return { status: "corrupt", error: "Cached generation pointer is unreadable." };
+  }
+
+  const generationId = pointerRead.value.generation;
+  const genDir = assertContainedPath(deviceCacheDir, path.join(deviceCacheDir, "generations", generationId));
+  const manifestRead = await readJsonStrict(path.join(genDir, "manifest.json"));
+  if (manifestRead.status !== "ok") {
+    return { status: "corrupt", error: "Cached manifest is missing or unreadable." };
+  }
+
+  const manifest = manifestRead.value;
+  if (!manifest || typeof manifest !== "object" || !manifest.months || typeof manifest.months !== "object") {
+    return { status: "corrupt", error: "Cached manifest has an invalid structure." };
+  }
+
+  const snapshots = [];
+  const snapshotsByMonth = new Map();
+
+  for (const monthKey of Object.keys(manifest.months).sort()) {
+    if (!isValidCalendarMonth(monthKey)) {
+      return { status: "corrupt", error: `Cached manifest contains invalid month ${monthKey}.` };
+    }
+    const expectedHash = manifest.months[monthKey]?.sha256;
+    const monthPath = assertContainedPath(genDir, path.join(genDir, `${monthKey}.json`));
+    const monthRead = await readJsonStrict(monthPath);
+    if (monthRead.status !== "ok") {
+      return { status: "corrupt", error: `Cached month ${monthKey} is missing or unreadable.` };
+    }
+    if (expectedHash && computeMonthContentHash(monthRead.value) !== expectedHash) {
+      return { status: "corrupt", error: `Cached month ${monthKey} failed integrity verification.` };
+    }
+    snapshots.push(monthRead.value);
+    snapshotsByMonth.set(monthKey, monthRead.value);
+  }
+
+  return {
+    status: "ok",
+    generationId,
+    manifest,
+    snapshots,
+    snapshotsByMonth,
+  };
+}
+
+/**
  * Create a single-flight, fault-isolated multi-device sync engine backed by
  * local Magpie ingestion and a pluggable remote relay store (GitHub by default).
  */
@@ -95,6 +168,7 @@ export function createSyncEngine({
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
 
+  let ingestInFlight = null;
   let pushInFlight = null;
   let pullInFlight = null;
   let lastDebouncedPushMs = 0;
@@ -105,11 +179,13 @@ export function createSyncEngine({
   };
 
   async function updateState(mutator) {
-    await ensureDir(paths.root, 0o700);
-    const current = await readStateStrict(paths.stateFile);
-    const next = mutator(current);
-    await writeJsonAtomic(paths.stateFile, next, { mode: 0o600 });
-    return next;
+    return withFileLock(paths.syncLockFile, async () => {
+      await ensureDir(paths.root, 0o700);
+      const current = await readStateStrict(paths.stateFile);
+      const next = mutator(current);
+      await writeJsonAtomic(paths.stateFile, next, { mode: 0o600 });
+      return next;
+    });
   }
 
   async function buildLocalSnapshots({ config, identity, revision }) {
@@ -146,7 +222,7 @@ export function createSyncEngine({
     return { snapshots, monthHashes, manifest };
   }
 
-  async function ingestLocal() {
+  async function runIngestLocal() {
     const config = await loadConfig(resolvedDataDir, { defaults });
     const identity = await resolveDeviceIdentity({
       dataDir: resolvedDataDir,
@@ -187,6 +263,15 @@ export function createSyncEngine({
     }
   }
 
+  function ingestLocal() {
+    if (!ingestInFlight) {
+      ingestInFlight = runIngestLocal().finally(() => {
+        ingestInFlight = null;
+      });
+    }
+    return ingestInFlight;
+  }
+
   async function resolveStore(config) {
     const { token } = await loadGitHubToken(resolvedDataDir, { env });
     if (!config.repo || !token) {
@@ -204,7 +289,7 @@ export function createSyncEngine({
     return { store, token };
   }
 
-  async function runPushLocal({ force = false } = {}) {
+  async function runPushLocal({ force = false, skipIngest = false } = {}) {
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (!config.pushEnabled) {
       return { ok: true, skipped: true, reason: "push_disabled", writtenMonths: [] };
@@ -221,32 +306,66 @@ export function createSyncEngine({
     }
     lastDebouncedPushMs = currentMs;
 
-    const ingested = await ingestLocal();
-    if (!ingested.ok) {
+    let identity;
+    if (skipIngest) {
+      identity = await resolveDeviceIdentity({
+        dataDir: resolvedDataDir,
+        magpieConfigDir,
+        deviceNameOverride: config.deviceName,
+        hostname,
+        env,
+        homeDir,
+      });
+    } else {
+      const ingested = await ingestLocal();
+      if (!ingested.ok) {
+        return {
+          ok: false,
+          skipped: false,
+          reason: "local_ingest_failed",
+          error: ingested.error,
+          writtenMonths: [],
+        };
+      }
+      identity = ingested.identity;
+    }
+
+    let verified;
+    try {
+      verified = await store.verifyPrivateRepo({ requirePush: true });
+    } catch (error) {
+      const safeMessage = sanitizeErrorForUi(error, token);
+      await updateState((prev) => ({
+        ...prev,
+        lastPushAttemptAt: new Date(now()).toISOString(),
+        lastPushError: safeMessage,
+      }));
       return {
         ok: false,
         skipped: false,
-        reason: "local_ingest_failed",
-        error: ingested.error,
+        pushed: false,
+        code: error?.code || "PUSH_FAILED",
+        error: safeMessage,
         writtenMonths: [],
       };
     }
 
+    const targetKey = buildTargetKey(verified);
+    const scopeKey = buildConfigScopeKey(config);
     const state = await readStateStrict(paths.stateFile);
-    const sameTarget =
-      state.pushedTarget?.repo === config.repo &&
-      state.pushedTarget?.branch === config.branch &&
-      state.pushedTarget?.prefix === config.prefix;
+    const pushedRecord = state.pushedTargets?.[targetKey] || null;
 
-    const previousHashes = sameTarget && state.pushedMonths && typeof state.pushedMonths === "object"
-      ? state.pushedMonths
+    const previousHashes = pushedRecord?.deviceId === identity.deviceId && pushedRecord.months
+      ? pushedRecord.months
       : {};
-    const previousRevision = sameTarget && Number.isInteger(state.pushRevision) ? state.pushRevision : 0;
+    const previousRevision = pushedRecord?.deviceId === identity.deviceId && Number.isInteger(pushedRecord.revision)
+      ? pushedRecord.revision
+      : 0;
     const nextRevision = previousRevision + 1;
 
     const { snapshots, monthHashes, manifest } = await buildLocalSnapshots({
       config,
-      identity: ingested.identity,
+      identity,
       revision: nextRevision,
     });
 
@@ -255,8 +374,8 @@ export function createSyncEngine({
       .map((snap) => ({ month: snap.month, snapshot: snap }));
 
     const removedMonths = Object.keys(previousHashes).filter((m) => !Object.prototype.hasOwnProperty.call(monthHashes, m));
-    const displayNameChanged = sameTarget && state.pushedDisplayName !== ingested.identity.displayName;
-    const firstPublish = !sameTarget || previousRevision === 0;
+    const displayNameChanged = pushedRecord ? pushedRecord.displayName !== identity.displayName : false;
+    const firstPublish = !pushedRecord || previousRevision === 0;
 
     if (!firstPublish && changedMonths.length === 0 && removedMonths.length === 0 && !displayNameChanged) {
       return {
@@ -270,23 +389,32 @@ export function createSyncEngine({
 
     try {
       const published = await store.publishDevice({
-        deviceId: ingested.identity.deviceId,
+        deviceId: identity.deviceId,
         manifest,
         changedMonths,
-        fileShaCache: sameTarget && state.fileShaCache ? state.fileShaCache : {},
+        removedMonths,
       });
 
       await updateState((prev) => ({
         ...prev,
-        pushRevision: nextRevision,
-        pushedTarget: {
-          repo: config.repo,
-          branch: config.branch,
-          prefix: config.prefix,
+        scopeTargetMap: {
+          ...(prev.scopeTargetMap || {}),
+          [scopeKey]: targetKey,
         },
-        pushedDisplayName: ingested.identity.displayName,
-        pushedMonths: monthHashes,
-        fileShaCache: published.fileShaCache,
+        pushedTargets: {
+          ...(prev.pushedTargets || {}),
+          [targetKey]: {
+            repo: verified.repo,
+            repoId: verified.repoId,
+            branch: verified.branch,
+            prefix: verified.prefix,
+            deviceId: identity.deviceId,
+            displayName: identity.displayName,
+            revision: nextRevision,
+            months: monthHashes,
+            lastCommitSha: published.commitSha,
+          },
+        },
         lastPushAt: new Date(now()).toISOString(),
         lastPushError: null,
       }));
@@ -316,25 +444,37 @@ export function createSyncEngine({
     }
   }
 
-  async function pullSingleRemoteDevice({ store, deviceId, previousMeta, token }) {
-    const deviceCacheDir = path.join(paths.remoteCacheDir, deviceId);
-    const cachedManifestFile = path.join(deviceCacheDir, "manifest.json");
-    const existingManifestRead = await readJsonStrict(cachedManifestFile);
-    const hasCachedManifest = existingManifestRead.status === "ok";
+  async function pullSingleRemoteDevice({ store, verifiedTarget, targetCacheDir, deviceId, previousMeta, token }) {
+    if (!DEVICE_ID_PATTERN.test(deviceId)) {
+      return {
+        deviceId,
+        ok: false,
+        error: "Invalid remote device ID.",
+        meta: { ...previousMeta, status: "error", lastError: "Invalid remote device ID." },
+      };
+    }
+
+    const deviceCacheDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
+    const committed = await readCommittedDeviceGeneration(deviceCacheDir);
+    const hasValidCommittedCache = committed.status === "ok";
     const attemptIso = new Date(now()).toISOString();
 
+    let stagingDir = null;
     try {
+      // Only send ETag when our committed local generation is completely intact.
       const manifestRes = await store.fetchDeviceManifest(deviceId, {
-        etag: hasCachedManifest ? previousMeta?.etag || null : null,
+        etag: hasValidCommittedCache ? previousMeta?.etag || null : null,
+        verified: verifiedTarget,
       });
 
-      if (manifestRes.status === "not_modified" && hasCachedManifest) {
+      if (manifestRes.status === "not_modified" && hasValidCommittedCache) {
         return {
           deviceId,
           ok: true,
           notModified: true,
           meta: {
             ...previousMeta,
+            displayName: committed.manifest.displayName || previousMeta?.displayName || deviceId,
             status: "ok",
             lastSyncedAt: attemptIso,
             lastAttemptAt: attemptIso,
@@ -350,42 +490,73 @@ export function createSyncEngine({
           missing: true,
           meta: {
             ...previousMeta,
-            status: hasCachedManifest ? "stale" : "empty",
+            status: hasValidCommittedCache ? "stale" : "empty",
             lastAttemptAt: attemptIso,
-            lastError: hasCachedManifest ? "Remote manifest not found; preserving cached snapshot." : null,
+            lastError: hasValidCommittedCache ? "Remote manifest not found; preserving cached snapshot." : null,
           },
         };
       }
 
       const manifest = manifestRes.manifest;
-      const cachedMonthHashes = { ...(previousMeta?.monthHashes || {}) };
+      const genId = `g_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+      const generationsDir = assertContainedPath(deviceCacheDir, path.join(deviceCacheDir, "generations"));
+      stagingDir = assertContainedPath(generationsDir, path.join(generationsDir, genId));
+      await ensureDir(stagingDir, 0o700);
+
       const downloadedMonths = [];
+      const nextMonthHashes = {};
 
-      await ensureDir(deviceCacheDir, 0o700);
+      for (const monthKey of Object.keys(manifest.months || {}).sort()) {
+        const expectedHash = manifest.months[monthKey].sha256;
+        let snapshot = null;
 
-      for (const [monthKey, monthInfo] of Object.entries(manifest.months || {})) {
-        const monthFile = path.join(deviceCacheDir, `${monthKey}.json`);
-        let localValid = false;
-        if (cachedMonthHashes[monthKey] === monthInfo.sha256) {
-          const existingMonth = await readJsonStrict(monthFile);
-          if (existingMonth.status === "ok" && computeMonthContentHash(existingMonth.value) === monthInfo.sha256) {
-            localValid = true;
+        if (hasValidCommittedCache && committed.snapshotsByMonth.has(monthKey)) {
+          const prevSnap = committed.snapshotsByMonth.get(monthKey);
+          if (computeMonthContentHash(prevSnap) === expectedHash) {
+            snapshot = prevSnap;
           }
         }
 
-        if (!localValid) {
-          const fetchedMonth = await store.fetchDeviceMonth(deviceId, monthKey, {
-            expectedSha256: monthInfo.sha256,
+        if (!snapshot) {
+          const fetched = await store.fetchDeviceMonth(deviceId, monthKey, {
+            expectedSha256: expectedHash,
+            verified: verifiedTarget,
           });
-          if (fetchedMonth.status === "ok") {
-            await writeJsonAtomic(monthFile, fetchedMonth.snapshot, { mode: 0o600 });
-            cachedMonthHashes[monthKey] = monthInfo.sha256;
-            downloadedMonths.push(monthKey);
+          if (fetched.status !== "ok") {
+            throw new Error(`Unexpected response fetching ${deviceId}/${monthKey}.json.`);
           }
+          snapshot = fetched.snapshot;
+          downloadedMonths.push(monthKey);
         }
+
+        const monthFile = assertContainedPath(stagingDir, path.join(stagingDir, `${monthKey}.json`));
+        await writeJsonAtomic(monthFile, snapshot, { mode: 0o600 });
+        nextMonthHashes[monthKey] = expectedHash;
       }
 
-      await writeJsonAtomic(cachedManifestFile, manifest, { mode: 0o600 });
+      await writeJsonAtomic(path.join(stagingDir, "manifest.json"), manifest, { mode: 0o600 });
+
+      // Atomically flip current.json only after every required month is staged and verified.
+      await writeJsonAtomic(
+        path.join(deviceCacheDir, "current.json"),
+        { generation: genId, updatedAt: attemptIso },
+        { mode: 0o600 },
+      );
+
+      // Best-effort pruning of previous generations after the new pointer is committed.
+      try {
+        const entries = await fs.readdir(generationsDir);
+        for (const oldGen of entries) {
+          if (oldGen !== genId) {
+            await fs.rm(assertContainedPath(generationsDir, path.join(generationsDir, oldGen)), {
+              recursive: true,
+              force: true,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal cleanup error.
+      }
 
       return {
         deviceId,
@@ -395,7 +566,7 @@ export function createSyncEngine({
           displayName: manifest.displayName || deviceId,
           etag: manifestRes.etag,
           revision: manifest.revision,
-          monthHashes: cachedMonthHashes,
+          monthHashes: nextMonthHashes,
           status: "ok",
           lastSyncedAt: attemptIso,
           lastAttemptAt: attemptIso,
@@ -403,6 +574,9 @@ export function createSyncEngine({
         },
       };
     } catch (error) {
+      if (stagingDir) {
+        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      }
       const safeMessage = sanitizeErrorForUi(error, token);
       return {
         deviceId,
@@ -411,7 +585,7 @@ export function createSyncEngine({
         code: error?.code || "REMOTE_PULL_FAILED",
         meta: {
           ...previousMeta,
-          status: hasCachedManifest ? "stale" : "error",
+          status: hasValidCommittedCache ? "stale" : "error",
           lastAttemptAt: attemptIso,
           lastError: safeMessage,
         },
@@ -434,17 +608,20 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "not_configured", devices: {} };
     }
 
+    const scopeKey = buildConfigScopeKey(config);
     const state = await readStateStrict(paths.stateFile);
-    const previousRemote = state.remoteDevices && typeof state.remoteDevices === "object"
-      ? state.remoteDevices
-      : {};
 
+    let verifiedTarget;
     let deviceIds;
     try {
-      deviceIds = (await store.listDeviceIds()).filter((id) => id !== identity.deviceId);
+      const listed = await store.listDeviceIds();
+      verifiedTarget = listed.target;
+      deviceIds = listed.deviceIds.filter((id) => id !== identity.deviceId);
     } catch (error) {
       const safeMessage = sanitizeErrorForUi(error, token);
       const attemptIso = new Date(now()).toISOString();
+      const knownTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+      const previousRemote = knownTargetKey ? (state.remoteTargets?.[knownTargetKey]?.devices || {}) : {};
       const updated = {};
       for (const [id, meta] of Object.entries(previousRemote)) {
         updated[id] = {
@@ -456,7 +633,17 @@ export function createSyncEngine({
       }
       await updateState((prev) => ({
         ...prev,
-        remoteDevices: updated,
+        ...(knownTargetKey
+          ? {
+              remoteTargets: {
+                ...(prev.remoteTargets || {}),
+                [knownTargetKey]: {
+                  ...(prev.remoteTargets?.[knownTargetKey] || {}),
+                  devices: updated,
+                },
+              },
+            }
+          : {}),
         lastPullAttemptAt: attemptIso,
         lastPullError: safeMessage,
       }));
@@ -469,9 +656,15 @@ export function createSyncEngine({
       };
     }
 
+    const targetKey = buildTargetKey(verifiedTarget);
+    const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
+    const previousRemote = state.remoteTargets?.[targetKey]?.devices || {};
+
     const settled = await runWithConcurrency(deviceIds, REMOTE_PULL_CONCURRENCY, (deviceId) =>
       pullSingleRemoteDevice({
         store,
+        verifiedTarget,
+        targetCacheDir,
         deviceId,
         previousMeta: previousRemote[deviceId] || {},
         token,
@@ -502,7 +695,20 @@ export function createSyncEngine({
     const attemptIso = new Date(now()).toISOString();
     await updateState((prev) => ({
       ...prev,
-      remoteDevices: nextRemoteDevices,
+      scopeTargetMap: {
+        ...(prev.scopeTargetMap || {}),
+        [scopeKey]: targetKey,
+      },
+      remoteTargets: {
+        ...(prev.remoteTargets || {}),
+        [targetKey]: {
+          repo: verifiedTarget.repo,
+          repoId: verifiedTarget.repoId,
+          branch: verifiedTarget.branch,
+          prefix: verifiedTarget.prefix,
+          devices: nextRemoteDevices,
+        },
+      },
       lastPullAt: attemptIso,
       lastPullError: hadFailure ? "One or more remote devices failed to refresh." : null,
     }));
@@ -514,10 +720,22 @@ export function createSyncEngine({
     };
   }
 
-  async function loadCachedRemoteDevices(selfDeviceId, remoteMetaMap) {
+  async function loadCachedRemoteDevices(selfDeviceId, config, state) {
+    if (!config.repo) {
+      return [];
+    }
+    const scopeKey = buildConfigScopeKey(config);
+    const targetKey = state.scopeTargetMap?.[scopeKey] || null;
+    if (!targetKey) {
+      return [];
+    }
+
+    const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
+    const remoteMetaMap = state.remoteTargets?.[targetKey]?.devices || {};
+
     let dirNames = [];
     try {
-      dirNames = await fs.readdir(paths.remoteCacheDir);
+      dirNames = await fs.readdir(targetCacheDir);
     } catch (error) {
       if (!error || error.code !== "ENOENT") {
         throw error;
@@ -525,54 +743,41 @@ export function createSyncEngine({
     }
 
     const candidateIds = new Set([
-      ...Object.keys(remoteMetaMap || {}),
+      ...Object.keys(remoteMetaMap).filter((id) => DEVICE_ID_PATTERN.test(id)),
       ...dirNames.filter((name) => DEVICE_ID_PATTERN.test(name)),
     ]);
     candidateIds.delete(selfDeviceId);
 
     const remoteDevices = [];
     for (const deviceId of Array.from(candidateIds).sort()) {
-      const meta = remoteMetaMap?.[deviceId] || {};
-      const deviceDir = path.join(paths.remoteCacheDir, deviceId);
-      const manifestRead = await readJsonStrict(path.join(deviceDir, "manifest.json"));
+      const meta = remoteMetaMap[deviceId] || {};
+      const deviceDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
+      const committed = await readCommittedDeviceGeneration(deviceDir);
 
-      if (manifestRead.status !== "ok") {
+      if (committed.status !== "ok") {
         remoteDevices.push({
           deviceId,
-          displayName: meta.displayName || deviceId,
+          displayName: typeof meta.displayName === "string" && meta.displayName ? meta.displayName : deviceId,
           isLocal: false,
-          status: meta.status || (manifestRead.status === "error" ? "error" : "empty"),
+          status: meta.status || (committed.status === "corrupt" ? "error" : "empty"),
           lastSyncedAt: meta.lastSyncedAt || null,
-          lastError: meta.lastError || (manifestRead.status === "error" ? "Cached manifest is unreadable." : null),
+          lastError: meta.lastError || (committed.status === "corrupt" ? committed.error : null),
           months: [],
         });
         continue;
       }
 
-      const manifest = manifestRead.value;
-      const monthSnapshots = [];
-      let monthReadError = null;
-
-      for (const monthKey of Object.keys(manifest.months || {}).sort()) {
-        if (!MONTH_PATTERN.test(monthKey)) {
-          continue;
-        }
-        const monthRead = await readJsonStrict(path.join(deviceDir, `${monthKey}.json`));
-        if (monthRead.status === "ok") {
-          monthSnapshots.push(monthRead.value);
-        } else if (monthRead.status === "error") {
-          monthReadError = `Cached month ${monthKey} is unreadable.`;
-        }
-      }
-
+      const manifest = committed.manifest;
       remoteDevices.push({
         deviceId,
-        displayName: manifest.displayName || meta.displayName || deviceId,
+        displayName: typeof manifest.displayName === "string" && manifest.displayName
+          ? manifest.displayName
+          : (typeof meta.displayName === "string" && meta.displayName ? meta.displayName : deviceId),
         isLocal: false,
-        status: meta.status || (monthReadError ? "stale" : monthSnapshots.length > 0 ? "ok" : "empty"),
+        status: meta.status || (committed.snapshots.length > 0 ? "ok" : "empty"),
         lastSyncedAt: meta.lastSyncedAt || manifest.updatedAt || null,
-        lastError: meta.lastError || monthReadError,
-        months: monthSnapshots,
+        lastError: meta.lastError || null,
+        months: committed.snapshots,
       });
     }
 
@@ -604,18 +809,16 @@ export function createSyncEngine({
 
     /**
      * Trigger a debounced background push without throwing or blocking callers.
-     * Returns immediately if a push is already running or within cooldown.
      */
     scheduleDebouncedPush() {
       if (pushInFlight) {
         return null;
       }
-      const promise = this.pushLocal({ force: false }).catch(() => ({
+      return this.pushLocal({ force: false }).catch(() => ({
         ok: false,
         skipped: false,
         reason: "unexpected_error",
       }));
-      return promise;
     },
 
     async testConnection({ repo, branch, prefix, token } = {}) {
@@ -657,10 +860,16 @@ export function createSyncEngine({
         homeDir,
       });
       const state = await readStateStrict(paths.stateFile);
+      const scopeKey = buildConfigScopeKey(config);
+      const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+      const pushRev = activeTargetKey && Number.isInteger(state.pushedTargets?.[activeTargetKey]?.revision)
+        ? state.pushedTargets[activeTargetKey].revision
+        : 0;
+
       const localBuilt = await buildLocalSnapshots({
         config,
         identity,
-        revision: Number.isInteger(state.pushRevision) ? state.pushRevision : 0,
+        revision: pushRev,
       });
 
       const localDevice = {
@@ -675,10 +884,7 @@ export function createSyncEngine({
         months: localBuilt.snapshots,
       };
 
-      const remoteDevices = await loadCachedRemoteDevices(
-        identity.deviceId,
-        state.remoteDevices || {},
-      );
+      const remoteDevices = await loadCachedRemoteDevices(identity.deviceId, config, state);
 
       const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), timeZone).day;
       const aggregated = aggregateDevices({
@@ -704,7 +910,11 @@ export function createSyncEngine({
 
     async refresh({ push = true, pull = true, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
       const localResult = await ingestLocal();
-      const pushResult = push ? await this.pushLocal({ force: forcePush }) : { ok: true, skipped: true };
+      const pushResult = push && localResult.ok
+        ? await this.pushLocal({ force: forcePush, skipIngest: true })
+        : push && !localResult.ok
+          ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
+          : { ok: true, skipped: true };
       const pullResult = pull ? await this.pullRemote() : { ok: true, skipped: true };
       const summary = await this.getSummary({ range, deviceFilter, todayDay });
 
@@ -726,12 +936,13 @@ export function createSyncEngine({
  * index.mjs and hooks.mjs share single-flight and debounce state cleanly.
  */
 export function getSharedSyncEngine(options = {}) {
-  const dataDir = resolveDataDir({
-    inputDirectory: options.inputDirectory || options.dataDir || "",
-    optionDataDir: options.optionDataDir || "",
-    env: options.env || process.env,
-    homeDir: options.homeDir || os.homedir(),
-  });
+  const dataDir = options.dataDir
+    ? path.resolve(options.dataDir)
+    : resolveDataDir({
+        optionDataDir: options.optionDataDir || "",
+        env: options.env || process.env,
+        homeDir: options.homeDir || os.homedir(),
+      });
 
   if (!sharedEngines.has(dataDir)) {
     sharedEngines.set(dataDir, createSyncEngine({ ...options, dataDir }));

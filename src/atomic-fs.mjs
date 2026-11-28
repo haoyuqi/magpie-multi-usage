@@ -10,6 +10,21 @@ export async function ensureDir(dirPath, mode = 0o700) {
 }
 
 /**
+ * Assert that targetPath stays strictly contained within rootDir.
+ */
+export function assertContainedPath(rootDir, targetPath) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(prefix)) {
+    const err = new Error(`Path escapes allowed directory: ${targetPath}`);
+    err.code = "PATH_TRAVERSAL";
+    throw err;
+  }
+  return resolvedTarget;
+}
+
+/**
  * Atomically write UTF-8 text via a unique sibling temp file and rename.
  */
 export async function writeTextAtomic(filePath, content, { mode = 0o644 } = {}) {
@@ -88,18 +103,81 @@ export async function readJsonStrict(filePath) {
 }
 
 /**
- * Recursively canonicalize JSON values with lexicographically sorted object keys.
+ * Acquire a cooperative cross-process lockfile to serialize ledger and state
+ * mutations across concurrent hosts, hooks, and refreshes.
+ */
+export async function withFileLock(
+  lockPath,
+  fn,
+  { timeoutMs = 15000, staleMs = 60000, pollMs = 20 } = {},
+) {
+  await ensureDir(path.dirname(lockPath), 0o700);
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      const handle = await fs.open(lockPath, "wx", 0o600);
+      try {
+        await handle.writeFile(
+          JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
+          "utf8",
+        );
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") {
+        throw err;
+      }
+
+      try {
+        const stat = await fs.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          await fs.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") {
+          continue;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error(`Timed out waiting for lock ${lockPath}`);
+        timeoutErr.code = "LOCK_TIMEOUT";
+        throw timeoutErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await fs.unlink(lockPath).catch(() => {});
+  }
+}
+
+/**
+ * Recursively canonicalize JSON values with lexicographically sorted object keys,
+ * preserving reserved own keys such as "__proto__" without prototype mutation.
  */
 function canonicalizeValue(value) {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue);
   }
   if (value !== null && typeof value === "object") {
-    const sorted = {};
+    const sorted = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       const next = value[key];
       if (next !== undefined) {
-        sorted[key] = canonicalizeValue(next);
+        Object.defineProperty(sorted, key, {
+          value: canonicalizeValue(next),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
       }
     }
     return sorted;

@@ -119,7 +119,7 @@ describe("magpie-client", () => {
     });
   });
 
-  it("syncs paginated feed, strips sensitive fields, applies tombstones, and rebuilds on 410", async () => {
+  it("syncs paginated feed in seq order, rebuilds lost row index, applies tombstones, and rebuilds on 410", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");
       const requests = [];
@@ -136,6 +136,7 @@ describe("magpie-client", () => {
               rows: [
                 {
                   id: "u_1",
+                  seq: 1,
                   t: "2026-10-31T10:00:00Z",
                   agent: "claude",
                   provider: "anthropic",
@@ -156,10 +157,12 @@ describe("magpie-client", () => {
             }));
             return;
           }
+          // u_2 deleted at seq 2, re-inserted at seq 3 -> seq ordering must keep u_2.
           res.end(JSON.stringify({
             rows: [
               {
                 id: "u_2",
+                seq: 3,
                 t: "2026-11-01T12:00:00Z",
                 agent: "codex",
                 provider: "openai",
@@ -172,7 +175,7 @@ describe("magpie-client", () => {
                 status: 200,
               },
             ],
-            deleted: [],
+            deleted: [{ id: "u_2", seq: 2 }],
             next_cursor: "c_2",
             has_more: false,
           }));
@@ -199,6 +202,7 @@ describe("magpie-client", () => {
             rows: [
               {
                 id: "u_3",
+                seq: 100,
                 t: "2026-11-02T08:00:00Z",
                 agent: "claude",
                 provider: "anthropic",
@@ -223,11 +227,14 @@ describe("magpie-client", () => {
         assert.equal(first.pagesFetched, 2);
         assert.deepEqual(first.dirtyMonths, ["2026-10", "2026-11"]);
         assert.equal(requests[0].computer, "this");
+        assert.deepEqual((await loadLocalMonthRows(dataDir, "2026-11")).map((r) => r.id), ["u_2"]);
 
         const octRaw = await fs.readFile(path.join(getConfigPaths(dataDir).localMonthsDir, "2026-10.json"), "utf8");
         assert.equal(octRaw.includes("SECRET_PROMPT_DO_NOT_STORE"), false);
         assert.equal(octRaw.includes("user@example.com"), false);
 
+        // Simulate missing local-row-index.json; sync must rebuild index so tombstone still deletes u_1.
+        await fs.unlink(getConfigPaths(dataDir).localRowIndexFile);
         phase = 2;
         const second = await syncLocalLedger({ dataDir, baseUrl, timeZone: "UTC" });
         assert.equal(second.rowsDeleted, 1);
@@ -243,8 +250,19 @@ describe("magpie-client", () => {
     });
   });
 
-  it("throws when feed cursor stalls while has_more is true", async () => {
+  it("rejects HTTP redirects off loopback and throws on stalled cursor", async () => {
     await withTempDir(async (dir) => {
+      await withFakeServer((_req, res) => {
+        res.statusCode = 302;
+        res.setHeader("Location", "https://evil.example.com/feed");
+        res.end();
+      }, async (baseUrl) => {
+        await assert.rejects(
+          () => syncLocalLedger({ dataDir: dir, baseUrl, timeZone: "UTC" }),
+          (err) => err instanceof MagpieClientError && err.code === "MAGPIE_FEED_NETWORK_ERROR",
+        );
+      });
+
       await withFakeServer((_req, res) => {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({
