@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
+import { DEFAULT_PORT } from "../src/http-server.mjs";
+
+const originalListen = http.Server.prototype.listen;
+
+function throwBindError(code) {
+  const error = new Error(`simulated ${code}`);
+  error.code = code;
+  throw error;
+}
+
+async function withTempDir(fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-index-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+describe("index.mjs plugin entrypoint", () => {
+  afterEach(async () => {
+    http.Server.prototype.listen = originalListen;
+    await stopPluginServerForTests();
+  });
+
+  it("falls back to DEFAULT_PORT for every invalid option shape and clears the singleton when closed during backoff", async () => {
+    await withTempDir(async (dir) => {
+      const attempts = [];
+      http.Server.prototype.listen = function patchedListen(port) {
+        attempts.push(port);
+        throwBindError("EADDRINUSE");
+      };
+
+      let previousHandle = null;
+      for (const options of [{ port: 70000, dataDir: dir }, { port: -1, dataDir: dir }, { port: "abc", dataDir: dir }, null]) {
+        const handle = await startPluginServer({}, options);
+        assert.equal(handle.listening, false);
+        // Reusing an active singleton must return the exact same handle promise.
+        assert.equal(await startPluginServer({}, options), handle);
+        // Closing directly (not via the test helper) resolves ready(null) while
+        // the module still holds this handle, which must clear the singleton.
+        await handle.close();
+        await flushMicrotasks();
+        previousHandle = handle;
+      }
+
+      assert.deepEqual(attempts, [DEFAULT_PORT, DEFAULT_PORT, DEFAULT_PORT, DEFAULT_PORT]);
+      assert.equal(attempts.includes(70000), false);
+
+      http.Server.prototype.listen = originalListen;
+      const second = await startPluginServer({}, { port: 0, dataDir: dir });
+      assert.notEqual(second, previousHandle);
+      assert.ok(second.port > 0);
+      assert.equal(second.listening, true);
+    });
+  });
+
+  it("rejects terminal background bind failures without leaving a dead singleton handle", async () => {
+    await withTempDir(async (dir) => {
+      let call = 0;
+      http.Server.prototype.listen = function patchedListen() {
+        call += 1;
+        throwBindError(call === 1 ? "EADDRINUSE" : "EACCES");
+      };
+
+      const handle = await startPluginServer({ directory: path.join(dir, "magpie") }, { port: 0, dataDir: dir });
+      const keepAlive = setInterval(() => {}, 25);
+      try {
+        await assert.rejects(() => handle.ready, (error) => error.code === "EACCES");
+      } finally {
+        clearInterval(keepAlive);
+      }
+      await flushMicrotasks();
+
+      http.Server.prototype.listen = originalListen;
+      const fresh = await startPluginServer({}, { port: 0, dataDir: dir });
+      assert.notEqual(fresh, handle);
+      assert.ok(fresh.port > 0);
+    });
+  });
+
+  it("rethrows startup failures from option resolution, then allows a clean retry", async () => {
+    await withTempDir(async (dir) => {
+      const hostileOptions = Object.defineProperty({ port: 0 }, "dataDir", {
+        enumerable: true,
+        get() {
+          throw new Error("host option getter failed");
+        },
+      });
+      await assert.rejects(
+        () => startPluginServer({}, hostileOptions),
+        /host option getter failed/,
+      );
+
+      const handle = await startPluginServer({}, { port: 0, dataDir: dir });
+      assert.ok(handle.port > 0);
+      assert.equal(handle.listening, true);
+    });
+  });
+
+  it("serves the Magpie server() entrypoint, reuses an active singleton, and never crashes on startup failures", async () => {
+    await withTempDir(async (dir) => {
+      const hostileOptions = Object.defineProperty({}, "port", {
+        enumerable: true,
+        get() {
+          throw new Error("host option getter failed");
+        },
+      });
+      assert.deepEqual(await plugin.server({}, hostileOptions), {});
+      await flushMicrotasks();
+
+      const result = await plugin.server({}, { port: 0, dataDir: dir, timeZone: "UTC" });
+      assert.deepEqual(result, {});
+      // A second invocation while the singleton is live must not rebind or throw.
+      assert.deepEqual(await plugin.server({}, { port: 0, dataDir: dir }), {});
+    });
+  });
+
+  it("exports plugin metadata and binds only loopback when started", async () => {
+    await withTempDir(async (dir) => {
+      assert.equal(plugin.id, "magpie-multi-usage");
+      assert.equal(typeof plugin.server, "function");
+
+      const handle = await startPluginServer({ directory: dir }, { port: 0, dataDir: dir });
+      try {
+        assert.equal(handle.server.address().address, "127.0.0.1");
+        assert.ok(handle.token.length > 0);
+      } finally {
+        // Stopping through the test helper clears activeHandle before ready
+        // settles, which exercises the activeHandle mismatch guard.
+        await stopPluginServerForTests();
+      }
+    });
+  });
+
+  it("resolves the default data directory when no dataDir option is supplied", async () => {
+    const handle = await startPluginServer({}, { port: 0 });
+    try {
+      assert.ok(handle.port > 0);
+    } finally {
+      await stopPluginServerForTests();
+      // stopPluginServerForTests must be a safe no-op with no active handle.
+      await stopPluginServerForTests();
+    }
+  });
+});
+

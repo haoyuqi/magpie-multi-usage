@@ -217,6 +217,23 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(warnings[0].lastError, "GitHub 502");
   });
 
+  it("treats absent and non-numeric chart and percent inputs as zero", () => {
+    assert.equal(formatPercent(0), "0.0%");
+    assert.equal(formatPercent(undefined), "0.0%");
+    assert.equal(formatPercent("0.25"), "25.0%");
+
+    const sparse = buildDailyChartModel([{ day: undefined }, {}]);
+    assert.equal(sparse.bars.length, 2);
+    assert.equal(sparse.bars[0].shortDay, "");
+    assert.equal(sparse.bars[0].totalTokens, 0);
+    assert.equal(sparse.bars[0].segments.length, 0);
+    assert.equal(sparse.maxTokens, 0);
+
+    const zeroTotal = buildDailyChartModel([{ day: "2026-11-28", totalTokens: 0, input: 0 }]);
+    assert.equal(zeroTotal.bars[0].totalTokens, 0);
+    assert.equal(zeroTotal.bars[0].shortDay, "11-28");
+  });
+
   it("enforces relative ./ paths and safe DOM rendering in src/ui/app.js", async () => {
     const uiDir = path.resolve(import.meta.dirname, "..", "src", "ui");
     const appJs = await fs.readFile(path.join(uiDir, "app.js"), "utf8");
