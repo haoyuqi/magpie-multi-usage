@@ -4,7 +4,7 @@
 
 - **Pure ESM, zero runtime dependencies**: Every module in `src/` and `test/` uses standard ES modules and Node/Bun built-ins only (`node:crypto`, `node:fs/promises`, `node:http`, `node:os`, `node:path`, `node:test`, `node:assert/strict`).
 - **Dual-runtime compatibility (Bun + Node)**: Production code targets Magpie's bundled Bun plugin host and must run identically under Node 22+ and Bun without native addons or runtime-specific shims.
-- **English-only repository**: Source code, comments, tests, documentation, and commit messages stay in English. Localized strings are permitted only in `package.json` Magpie metadata (`magpie.summary`, `magpie.page.titles`) and UI i18n dictionaries.
+- **English-only repository**: Source code, comments, tests, documentation, and commit messages stay in English. Localized strings are permitted only in `package.json` Magpie metadata (`magpie.summary`, `magpie.page.titles`) and UI i18n dictionaries (`src/ui/view-model.mjs`, `src/ui/app.js` language toggle).
 
 ## Data integrity and error handling
 
@@ -25,7 +25,8 @@
   - Requires `Sec-Fetch-Mode: navigate` (or plain-HTTP `magpie web --lan` HTML navigation: absent `Sec-Fetch-Mode`, absent `Origin`, and `Accept: text/html`) on token-bearing `GET /` and `GET /index.html`, injecting `window.__MULTI_USAGE_TOKEN__` with a per-response CSP nonce and never setting `Set-Cookie` or `Access-Control-Allow-Origin`.
   - Authenticates all `/api/*` routes (except anonymous `GET /api/health`) via `X-Multi-Usage-Token` using constant-time comparison (`crypto.timingSafeEqual`).
   - Handles `EADDRINUSE` during Magpie rolling restarts asynchronously with exponential backoff without blocking plugin load.
-  - Serves only allowlisted static UI files and keeps all frontend asset/API requests relative (`./`) for `magpie web` subpath proxy compatibility.
+  - Serves only allowlisted static UI files (`app.css`, `app.js`, `view-model.mjs`) and keeps all frontend asset/API requests relative (`./`) for `magpie web` subpath proxy compatibility.
+- **Safe UI rendering (`src/ui/`)**: Build all DOM and SVG elements using `document.createElement`, `document.createElementNS`, and `textContent`. Never assign untrusted data or template strings to `innerHTML` or `outerHTML`, and keep all fetch calls relative (`./api/*`).
 - **Loopback-only Magpie ingestion**: `resolveGatewayBaseUrl()` accepts only loopback origins (`127.0.0.1`, `localhost`, `::1`, after rewriting wildcard bind addresses `0.0.0.0`/`::` to `127.0.0.1`).
 - **Allowlisted ledger fields**: `normalizeFeedRow()` in [src/aggregator.mjs](../src/aggregator.mjs) keeps only non-sensitive usage counters and labels (`id`, `t`, `day`, `month`, `agent`, `provider`, `model`, `in`, `out`, `cacheRead`, `cacheWrite`, `cost`, `status`, `canceled`, `via`), dropping prompts, responses, headers, and account metadata.
 - **Secret isolation**: `sanitizeConfig()` drops unknown and secret keys so PATs never enter `config.json` or `plugins.json`. Store PATs only in `0600` `<dataDir>/credentials.json` or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, redact PATs from sanitized error strings, and expose only masked hints (`maskToken()`) in public config views.
@@ -40,5 +41,5 @@
 
 - **Offline and isolated**: Tests must never touch real `HOME`, `~/.config/magpie`, or live external networks. Always create disposable temp directories (`fs.mkdtemp`) and clean them up in `finally`.
 - **Resource cleanup**: Close every ephemeral HTTP server and clear every timer created by a test before the test exits.
-- **Dual-runtime verification**: Run both `node --test test/*.test.mjs` and `bun test test/` with an isolated `HOME` (e.g., `HOME=$(mktemp -d)`) inside the development container before completing a PR.
+- **Dual-runtime verification**: Run both `node --test test/*.test.mjs` and `bun test test/` with an isolated `HOME` (e.g., `HOME=$(mktemp -d)`) inside the development container and in GitHub Actions CI before merging a PR.
 - **Red-before-fix**: Every new security guard or bug fix must include a test that fails when the guard or fix is removed.

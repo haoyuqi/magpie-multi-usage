@@ -1,6 +1,6 @@
 # Code Map
 
-## Repository structure (implemented)
+## Repository structure
 
 | Path | Layer | Responsibility | Key invariants |
 | --- | --- | --- | --- |
@@ -17,9 +17,11 @@
 | [src/github-store.mjs](../src/github-store.mjs) | Remote Relay | Dedicated private GitHub Contents API adapter with repo safety gate, two-phase publish, conflict retry, and ETag/hash incremental pull | Refuses `private !== true` (`PUBLIC_REPO_REFUSED`) before any read/write; restricts writes strictly to `<prefix>/<deviceId>/`; validates remote schemas and content hashes |
 | [src/sync-engine.mjs](../src/sync-engine.mjs) | Orchestration | Single-flight push/pull, debounced background publish, bounded-concurrency remote sync, and read-time aggregation | Zero GitHub writes when unchanged or `pushEnabled: false`; preserves last-good cache on partial/total failures; exposes process-wide shared engine |
 | [src/http-server.mjs](../src/http-server.mjs) | Local HTTP Service | `127.0.0.1` HTTP server, security guards, token bootstrap, `/api/*` routes, static UI serving, and rolling-restart `EADDRINUSE` recovery | Binds strictly to `127.0.0.1`; enforces loopback `Host`/`Origin`/navigation checks and per-process `X-Multi-Usage-Token`; never sets cookies or echoes PATs |
-| [src/ui/index.html](../src/ui/index.html) | UI | Dashboard HTML shell using relative `./` asset URLs | Bootstrap token injected with per-response CSP nonce |
-| [src/ui/app.css](../src/ui/app.css) | UI | Dashboard stylesheet (light/dark) | Pure CSS, zero external assets |
-| [src/ui/app.js](../src/ui/app.js) | UI | Dashboard ES module client | Relative `./api/*` requests only |
+| [src/ui/index.html](../src/ui/index.html) | UI | Responsive dashboard layout and Settings slide-over drawer | Relative `./` asset URLs; bootstrap token injected with per-response CSP nonce |
+| [src/ui/app.css](../src/ui/app.css) | UI | Light/dark theme styles inheriting `--magpie-*` tokens | Pure CSS, zero external assets; marks status with dots/swatches |
+| [src/ui/view-model.mjs](../src/ui/view-model.mjs) | UI View-Model | Pure formatters, EN/ZH i18n catalog, stacked daily SVG chart geometry, and warning extraction | Pure ESM, zero DOM dependency, directly testable in Node and Bun |
+| [src/ui/app.js](../src/ui/app.js) | UI Controller | Fetches `./api/*` with `X-Multi-Usage-Token`, renders KPIs, device table, SVG trend, top models/agents, and Settings drawer | Strictly relative `./api/*` requests; zero `innerHTML`/`outerHTML` (DOM built via `textContent` and `createElementNS`) |
+| [.github/workflows/ci.yml](../.github/workflows/ci.yml) | CI | Dual-runtime GitHub Actions offline test workflow (`Test (Node 24)`, `Test (Bun)`, and `CI result`) | Runs with isolated `HOME=$(mktemp -d)` and read-only token permissions |
 | [test/atomic-fs.test.mjs](../test/atomic-fs.test.mjs) | Tests | Verifies atomic writes, file modes, strict missing vs parse-error semantics, and canonical SHA-256 stability | Temp directories only |
 | [test/config.test.mjs](../test/config.test.mjs) | Tests | Verifies manifest invariants, `dataDir` precedence, input validation, secret stripping, `0600` credentials, and public config masking | Temp directories only, isolated env |
 | [test/magpie-client.test.mjs](../test/magpie-client.test.mjs) | Tests | Verifies gateway discovery, read-only device ID fallback, pagination, sensitive-field stripping, tombstones, `410` rebuild, and cursor stall protection | Ephemeral `127.0.0.1` fake server, temp directories only |
@@ -28,6 +30,8 @@
 | [test/sync-engine.test.mjs](../test/sync-engine.test.mjs) | Tests | Verifies idempotent double refresh (0 writes when unchanged), partial device failure cache retention, read-only viewer mode, and debounce cooldown | Ephemeral fake Magpie + fake GitHub API, temp directories only |
 | [test/hooks.test.mjs](../test/hooks.test.mjs) | Tests | Verifies `hooks.mjs` exports only `onResponse` (never `onRequest`) and runs non-blocking standalone | Temp directories only |
 | [test/http-server.test.mjs](../test/http-server.test.mjs) | Tests | Verifies `Host`/`Origin`/navigation/`X-Multi-Usage-Token` security checks, PAT non-disclosure, `EADDRINUSE` recovery, sandboxed launcher invariants, and `index.mjs` lifecycle | Loopback ephemeral ports, temp directories only |
+| [test/ui-view-model.test.mjs](../test/ui-view-model.test.mjs) | Tests | Verifies UI formatters, EN/ZH i18n, stacked SVG geometry, device warnings, relative `./` paths, and zero `innerHTML` | Pure offline unit tests |
+| [test/e2e-flow.test.mjs](../test/e2e-flow.test.mjs) | Tests | End-to-end HTTP + SyncEngine + fake Magpie + fake GitHub verification across setup, public-repo refusal, two-phase publish, idempotency, and remote failure cache retention | Loopback ephemeral ports, temp directories only |
 
 ## Local HTTP API routes (`src/http-server.mjs`)
 
@@ -53,7 +57,3 @@ Read-only Magpie files (never written by this plugin):
 
 - `<magpieConfigDir>/settings.json`: optional fallback `port` when `MAGPIE_ADDR` is not set.
 - `<magpieConfigDir>/usage-computer.json`: optional persistent device `id` and `name`.
-
-## Planned layers (upcoming PRs)
-
-- **Phase 4**: Full dashboard UI (`src/ui/*`), `.github/workflows/ci.yml`, and complete user setup/usage documentation in `README.md`.
