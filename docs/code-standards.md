@@ -1,0 +1,34 @@
+# Code Standards
+
+## Runtime and dependencies
+
+- **Pure ESM, zero runtime dependencies**: Every module in `src/` and `test/` uses standard ES modules and Node/Bun built-ins only (`node:crypto`, `node:fs/promises`, `node:http`, `node:os`, `node:path`, `node:test`, `node:assert/strict`).
+- **Dual-runtime compatibility (Bun + Node)**: Production code targets Magpie's bundled Bun plugin host and must run identically under Node 22+ and Bun without native addons or runtime-specific shims.
+- **English-only repository**: Source code, comments, tests, documentation, and commit messages stay in English. Localized strings are permitted only in `package.json` Magpie metadata (`magpie.summary`, `magpie.page.titles`) and UI i18n dictionaries.
+
+## Data integrity and error handling
+
+- **Failed read, parse, or hash means unknown, never empty**: Always use `readJsonStrict()` from [src/atomic-fs.mjs](../src/atomic-fs.mjs). Treat `status: "missing"` as absent, and treat `status: "error"` as an explicit failure so corrupted `config.json`, `credentials.json`, `state.json`, ledgers, or Magpie `settings.json` are never silently overwritten with defaults or empty data.
+- **Atomic writes only**: Persist all plugin JSON state via `writeJsonAtomic()` (unique sibling temp file, `sync()`, explicit POSIX mode, atomic `rename()`). Never write directly over live state files.
+- **Deterministic hashing**: Use `sha256CanonicalJson()` over content-only snapshot fields (excluding volatile `revision` and `updatedAt`) so unchanged monthly aggregates produce identical hashes and trigger zero writes.
+- **Change scope**: Follow every behavior change across its full call path and fix sibling cases of the same bug pattern in the same PR.
+
+## Security and Magpie boundaries
+
+- **Zero Magpie decryption keys and zero writes to Magpie**: Never read `.magpie-backup`, `.magpie-usage`, `providers.json`, `logins.json`, `sync.json`, or `plugin-auth.json`, and never write inside `~/.config/magpie/*`.
+- **Loopback-only Magpie ingestion**: `resolveGatewayBaseUrl()` accepts only loopback origins (`127.0.0.1`, `localhost`, `::1`, after rewriting wildcard bind addresses `0.0.0.0`/`::` to `127.0.0.1`).
+- **Allowlisted ledger fields**: `normalizeFeedRow()` in [src/aggregator.mjs](../src/aggregator.mjs) keeps only non-sensitive usage counters and labels (`id`, `t`, `day`, `month`, `agent`, `provider`, `model`, `in`, `out`, `cacheRead`, `cacheWrite`, `cost`, `status`, `canceled`, `via`), dropping prompts, responses, headers, and account metadata.
+- **Secret isolation**: `sanitizeConfig()` drops unknown and secret keys so PATs never enter `config.json` or `plugins.json`. Store PATs only in `0600` `<dataDir>/credentials.json` or `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, and expose only masked hints (`maskToken()`) in public config views.
+
+## Token accounting and deduplication
+
+- **No cache double-counting**: Keep `cacheRead` and `cacheWrite` separate from `input`, and compute `totalTokens = input + output + cacheRead + cacheWrite`.
+- **Forwarding deduplication**: Exclude rows where `via !== ""` when `filterForwarded` is enabled (default), recording the count in `excludedForwarded`.
+- **Error counting**: Count a row as an error only when `!row.canceled && (row.status >= 400 || row.status === 0)`.
+
+## Testing standards
+
+- **Offline and isolated**: Tests must never touch real `HOME`, `~/.config/magpie`, or live external networks. Always create disposable temp directories (`fs.mkdtemp`) and clean them up in `finally`.
+- **Resource cleanup**: Close every ephemeral HTTP server and clear every timer created by a test before the test exits.
+- **Dual-runtime verification**: Run both `node --test test/*.test.mjs` and `bun test test/` with an isolated `HOME` (e.g., `HOME=$(mktemp -d)`) inside the development container before completing a PR.
+- **Red-before-fix**: Every new security guard or bug fix must include a test that fails when the guard or fix is removed.

@@ -1,0 +1,36 @@
+# Code Map
+
+## Repository structure (implemented)
+
+| Path | Layer | Responsibility | Key invariants |
+| --- | --- | --- | --- |
+| [package.json](../package.json) | Manifest | Magpie plugin manifest (`magpie.page`, `magpie.page.service`, `magpie.hooks`, `options`) | Pure ESM, zero runtime npm dependencies, `permissions: []`, zero secret keys in `options` |
+| [src/atomic-fs.mjs](../src/atomic-fs.mjs) | Storage | Atomic temp-file + rename writes, strict JSON reads, canonical JSON, and SHA-256 helpers | `readJsonStrict` separates `missing` from `IO_ERROR`/`PARSE_ERROR`; never treats corrupt JSON as empty |
+| [src/config.mjs](../src/config.mjs) | Config & Secrets | Resolves `magpieConfigDir` and isolated `dataDir`, validates settings, manages `0600` `credentials.json` and env PAT | Strips secret keys from `config.json`; `getPublicConfigView` never returns raw PATs; throws on corrupt config/credentials |
+| [src/magpie-client.mjs](../src/magpie-client.mjs) | Local Ingestion | Discovers local loopback gateway, resolves persistent device ID, pulls incremental usage feed into monthly JSON ledgers | Strictly read-only toward Magpie; enforces loopback gateway URL; handles `deleted` tombstones and `410`/`400` cursor rebuilds |
+| [src/aggregator.mjs](../src/aggregator.mjs) | Aggregation | Normalizes rows, applies `via` deduplication, builds `schemaVersion: 1` monthly snapshots and manifests, aggregates multi-device ranges | Strips unapproved row fields; `totalTokens = input + output + cacheRead + cacheWrite`; content hash excludes volatile `revision`/`updatedAt` |
+| [test/atomic-fs.test.mjs](../test/atomic-fs.test.mjs) | Tests | Verifies atomic writes, file modes, strict missing vs parse-error semantics, and canonical SHA-256 stability | Temp directories only |
+| [test/config.test.mjs](../test/config.test.mjs) | Tests | Verifies manifest invariants, `dataDir` precedence, input validation, secret stripping, `0600` credentials, and public config masking | Temp directories only, isolated env |
+| [test/magpie-client.test.mjs](../test/magpie-client.test.mjs) | Tests | Verifies gateway discovery, read-only device ID fallback, pagination, sensitive-field stripping, tombstones, `410` rebuild, and cursor stall protection | Ephemeral `127.0.0.1` fake server, temp directories only |
+| [test/aggregator.test.mjs](../test/aggregator.test.mjs) | Tests | Verifies token accounting, `via` filtering, error counting, manifest coverage, range filters, and stale-device cache retention | Pure offline unit tests |
+
+## Runtime paths (plugin data directory)
+
+All plugin-owned files live inside `<dataDir>` (resolved by `resolveDataDir` in [src/config.mjs](../src/config.mjs): `input.directory` -> `MAGPIE_MULTI_USAGE_DATA_DIR` -> `options.dataDir` -> `<magpieConfigDir>/plugin-data/magpie-multi-usage`):
+
+- `<dataDir>/config.json` (`0600`): non-sensitive plugin settings (never contains PATs).
+- `<dataDir>/credentials.json` (`0600`): GitHub PAT storage (unless supplied via `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`).
+- `<dataDir>/state.json` (`0600`): fallback persistent device ID, local feed cursor, and sync timestamps.
+- `<dataDir>/local-months/<YYYY-MM>.json` (`0600`): sanitized local ledger partitions keyed by Magpie row ID.
+- `<dataDir>/local-row-index.json` (`0600`): compact `rowId -> YYYY-MM` index for tombstone deletions.
+
+Read-only Magpie files (never written by this plugin):
+
+- `<magpieConfigDir>/settings.json`: optional fallback `port` when `MAGPIE_ADDR` is not set.
+- `<magpieConfigDir>/usage-computer.json`: optional persistent device `id` and `name`.
+
+## Planned layers (upcoming PRs)
+
+- **Phase 2**: `src/github-store.mjs`, `src/sync-engine.mjs`, `hooks.mjs`, and fake-GitHub relay tests.
+- **Phase 3**: `index.mjs`, `page/{index.html,boot.js,icon.svg}`, `src/http-server.mjs`, and security/lifecycle tests.
+- **Phase 4**: `src/ui/*` dashboard UI, `.github/workflows/ci.yml`, and full setup/usage documentation in `README.md`.

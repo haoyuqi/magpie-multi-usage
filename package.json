@@ -1,0 +1,60 @@
+{
+  "name": "magpie-multi-usage",
+  "version": "0.1.0",
+  "description": "Multi-device token usage dashboard plugin for Magpie using a dedicated private GitHub repository relay (no decryption passphrase required).",
+  "type": "module",
+  "main": "./index.mjs",
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "token-usage",
+    "multi-device",
+    "usage-dashboard"
+  ],
+  "files": [
+    "index.mjs",
+    "hooks.mjs",
+    "page",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "magpie": {
+    "name": "Multi-Device Usage",
+    "summary": {
+      "en": "Aggregate token usage across multiple Magpie machines via a dedicated private GitHub stats repository — no backup decryption passphrase, no config merging, headless-friendly.",
+      "zh": "通过专用私有 GitHub 统计仓库汇总多台 Magpie 设备的 Token 用量——无需备份解密口令、不合并配置、支持无头服务器与离线多端。"
+    },
+    "hooks": "./hooks.mjs",
+    "page": {
+      "title": "Multi-Device Usage",
+      "titles": {
+        "en": "Multi-Device Usage",
+        "zh": "多端用量",
+        "zh-TW": "多端用量"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 18792,
+        "option": "port"
+      }
+    },
+    "permissions": [],
+    "options": {
+      "port": 18792,
+      "dataDir": "",
+      "deviceName": "",
+      "repo": "",
+      "branch": "",
+      "prefix": "devices",
+      "pushEnabled": true,
+      "pushIntervalSec": 300,
+      "filterForwarded": true
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
