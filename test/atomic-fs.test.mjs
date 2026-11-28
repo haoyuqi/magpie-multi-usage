@@ -10,6 +10,7 @@ import {
   sha256CanonicalJson,
   withFileLock,
   writeJsonAtomic,
+  writeTextAtomic,
 } from "../src/atomic-fs.mjs";
 
 async function withTempDir(fn) {
@@ -96,6 +97,124 @@ describe("atomic-fs", () => {
         (trace[0] === "start-1" && trace[1] === "end-1" && trace[2] === "start-2") ||
         (trace[0] === "start-2" && trace[1] === "end-2" && trace[2] === "start-1"),
         true,
+      );
+    });
+  });
+
+  it("cleans up the sibling temp file when a write fails mid-stream", async () => {
+    await withTempDir(async (dir) => {
+      const target = path.join(dir, "nested", "broken.json");
+      // A Symbol payload is rejected by FileHandle.writeFile after the temp
+      // handle has been opened, exercising the unwind path (close + unlink).
+      await assert.rejects(
+        () => writeTextAtomic(target, Symbol("not-writable")),
+        (err) => err && err.code === "ERR_INVALID_ARG_TYPE",
+      );
+      assert.deepEqual(await fs.readdir(path.dirname(target)), []);
+    });
+  });
+
+  it("reports non-ENOENT read failures as IO_ERROR instead of missing", async () => {
+    await withTempDir(async (dir) => {
+      const asDirectory = path.join(dir, "directory.json");
+      await fs.mkdir(asDirectory);
+      const result = await readJsonStrict(asDirectory);
+      assert.equal(result.status, "error");
+      assert.equal(result.code, "IO_ERROR");
+      assert.ok(result.error instanceof Error);
+    });
+  });
+
+  it("accepts a filesystem root as the containment boundary and rejects no target", () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const target = path.join(os.tmpdir(), "inside-root.json");
+    assert.equal(assertContainedPath("/", target), path.resolve(target));
+    assert.equal(assertContainedPath("/", "/"), "/");
+  });
+
+  it("ignores stale-lock unlink failures and tolerates cleanup failures", async () => {
+    await withTempDir(async (dir) => {
+      // A directory as the lock path yields EEXIST on open and EISDIR on
+      // unlink, so the stale-lock cleanup error path runs. The directory is
+      // removed shortly after so the lock is eventually acquired.
+      const blockedLock = path.join(dir, ".blocked.lock");
+      await fs.mkdir(blockedLock);
+      const stale = new Date(Date.now() - 120_000);
+      await fs.utimes(blockedLock, stale, stale);
+      const removal = setTimeout(() => {
+        fs.rmdir(blockedLock).catch(() => {});
+      }, 5);
+
+      try {
+        const value = await withFileLock(blockedLock, async () => "acquired", {
+          timeoutMs: 2000,
+          staleMs: 1,
+          pollMs: 1,
+        });
+        assert.equal(value, "acquired");
+      } finally {
+        clearTimeout(removal);
+      }
+
+      // If the callback replaces the lock file with a directory, the final
+      // unlock failure must be swallowed rather than masking the result.
+      const swappedLock = path.join(dir, ".swapped.lock");
+      const value = await withFileLock(swappedLock, async () => {
+        await fs.unlink(swappedLock);
+        await fs.mkdir(swappedLock);
+        return "finished";
+      });
+      assert.equal(value, "finished");
+    });
+  });
+
+  it("propagates non-EEXIST open failures and serializes JSON without indentation", async () => {
+    await withTempDir(async (dir) => {
+      const readOnlyDir = path.join(dir, "readonly");
+      await fs.mkdir(readOnlyDir);
+      await fs.chmod(readOnlyDir, 0o500);
+      try {
+        await assert.rejects(
+          () => withFileLock(path.join(readOnlyDir, ".lock"), async () => "never", { timeoutMs: 50 }),
+          (err) => err && err.code === "EACCES",
+        );
+      } finally {
+        await fs.chmod(readOnlyDir, 0o700);
+      }
+
+      const target = path.join(dir, "compact.json");
+      await writeJsonAtomic(target, { a: 1, b: [2, 3] }, { pretty: false, mode: 0o600 });
+      assert.equal(await fs.readFile(target, "utf8"), '{"a":1,"b":[2,3]}\n');
+    });
+  });
+
+  it("keeps retrying while a dangling lock symlink reports ENOENT and times out on a held lock", async () => {
+    await withTempDir(async (dir) => {
+      if (process.platform !== "win32") {
+        const dangling = path.join(dir, ".dangling.lock");
+        await fs.symlink(path.join(dir, "missing-target"), dangling);
+        const removal = setTimeout(() => {
+          fs.unlink(dangling).catch(() => {});
+        }, 5);
+        try {
+          const value = await withFileLock(dangling, async () => "acquired", {
+            timeoutMs: 2000,
+            staleMs: 1,
+            pollMs: 1,
+          });
+          assert.equal(value, "acquired");
+        } finally {
+          clearTimeout(removal);
+        }
+      }
+
+      const heldLock = path.join(dir, ".held.lock");
+      await fs.writeFile(heldLock, JSON.stringify({ pid: process.pid }), "utf8");
+      await assert.rejects(
+        () => withFileLock(heldLock, async () => "never", { timeoutMs: 60, staleMs: 60_000, pollMs: 5 }),
+        { code: "LOCK_TIMEOUT" },
       );
     });
   });

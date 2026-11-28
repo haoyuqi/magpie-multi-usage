@@ -12,8 +12,17 @@ import {
   GITHUB_TOKEN_ENV,
   loadConfig,
   loadGitHubToken,
+  MAGPIE_CONFIG_DIR_ENV,
   maskToken,
+  normalizeBranch,
+  normalizeDeviceName,
+  normalizeLang,
+  normalizePort,
+  normalizePrefix,
+  normalizePushIntervalSec,
+  normalizeRepo,
   resolveDataDir,
+  resolveMagpieConfigDir,
   sanitizeConfig,
   saveConfig,
   saveGitHubToken,
@@ -203,6 +212,231 @@ describe("package manifest and config", () => {
 
       await fs.writeFile(credentialsFile, "{bad", { encoding: "utf8", mode: 0o600 });
       await assert.rejects(() => loadGitHubToken(dir, { env: {} }), (err) => {
+        assert.ok(err instanceof ConfigError);
+        assert.equal(err.code, "CREDENTIALS_READ_ERROR");
+        return true;
+      });
+    });
+  });
+
+  it("resolves the read-only Magpie config directory with explicit, XDG, and home fallbacks", () => {
+    assert.equal(
+      resolveMagpieConfigDir({ env: { [MAGPIE_CONFIG_DIR_ENV]: "  /tmp/explicit-magpie  " }, homeDir: "/tmp/home" }),
+      path.resolve("/tmp/explicit-magpie"),
+    );
+    assert.equal(
+      resolveMagpieConfigDir({ env: { [MAGPIE_CONFIG_DIR_ENV]: "" , XDG_CONFIG_HOME: "  /tmp/xdg-config " }, homeDir: "/tmp/home" }),
+      path.resolve("/tmp/xdg-config", "magpie"),
+    );
+    assert.equal(
+      resolveMagpieConfigDir({ env: { [MAGPIE_CONFIG_DIR_ENV]: 42, XDG_CONFIG_HOME: 42 }, homeDir: "/tmp/home" }),
+      path.resolve("/tmp/home", ".config", "magpie"),
+    );
+    assert.equal(
+      resolveMagpieConfigDir({ env: {}, homeDir: "/tmp/home" }),
+      path.resolve("/tmp/home", ".config", "magpie"),
+    );
+  });
+
+  it("resolves the Windows data directory from LOCALAPPDATA or the home fallback", () => {
+    assert.equal(
+      resolveDataDir({
+        env: { LOCALAPPDATA: "  C:/Users/Dev/AppData/Local " },
+        homeDir: "C:/Users/Dev",
+        platform: "win32",
+      }),
+      path.resolve("C:/Users/Dev/AppData/Local", "magpie-multi-usage"),
+    );
+    assert.equal(
+      resolveDataDir({ env: { LOCALAPPDATA: "" }, homeDir: "C:/Users/Dev", platform: "win32" }),
+      path.resolve("C:/Users/Dev", "AppData", "Local", "magpie-multi-usage"),
+    );
+    assert.equal(
+      resolveDataDir({ env: { LOCALAPPDATA: 42 }, homeDir: "C:/Users/Dev", platform: "win32" }),
+      path.resolve("C:/Users/Dev", "AppData", "Local", "magpie-multi-usage"),
+    );
+  });
+
+  it("normalizes repository, branch, prefix, device name, language, port, and interval values", () => {
+    assert.equal(normalizeRepo(undefined), "");
+    assert.equal(normalizeRepo(null), "");
+    assert.equal(normalizeRepo("   "), "");
+    assert.equal(normalizeRepo("  owner/repo  "), "owner/repo");
+    assert.throws(() => normalizeRepo(42), { code: "INVALID_REPO" });
+    assert.throws(() => normalizeRepo("./repo"), { code: "INVALID_REPO" });
+    assert.throws(() => normalizeRepo("owner/../repo"), { code: "INVALID_REPO" });
+    assert.throws(() => normalizeRepo("owner"), { code: "INVALID_REPO" });
+
+    assert.equal(normalizeBranch(undefined), "");
+    assert.equal(normalizeBranch(null), "");
+    assert.equal(normalizeBranch("   "), "");
+    assert.equal(normalizeBranch("  feature/cov-support  "), "feature/cov-support");
+    assert.throws(() => normalizeBranch(42), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("/main"), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("main/"), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("-main"), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("a..b"), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("a//b"), { code: "INVALID_BRANCH" });
+    assert.throws(() => normalizeBranch("main.lock"), { code: "INVALID_BRANCH" });
+
+    assert.equal(normalizePrefix(null), DEFAULT_CONFIG.prefix);
+    assert.equal(normalizePrefix("   "), DEFAULT_CONFIG.prefix);
+    assert.equal(normalizePrefix("///"), DEFAULT_CONFIG.prefix);
+    assert.equal(normalizePrefix("  /custom/devices/  "), "custom/devices");
+    assert.throws(() => normalizePrefix(42), { code: "INVALID_PREFIX" });
+    assert.throws(() => normalizePrefix("devices\\windows"), { code: "INVALID_PREFIX" });
+    assert.throws(() => normalizePrefix("devices//nested"), { code: "INVALID_PREFIX" });
+    assert.throws(() => normalizePrefix("devices/./nested"), { code: "INVALID_PREFIX" });
+
+    assert.equal(normalizeDeviceName(null), "");
+    assert.equal(normalizeDeviceName("  Workstation\u0007  "), "Workstation");
+    assert.throws(() => normalizeDeviceName(42), { code: "INVALID_DEVICE_NAME" });
+
+    assert.equal(normalizeLang(null), DEFAULT_CONFIG.lang);
+    assert.equal(normalizeLang(""), DEFAULT_CONFIG.lang);
+    assert.equal(normalizeLang(undefined, "zh"), "zh");
+    assert.equal(normalizeLang(" EN "), "en");
+    assert.throws(() => normalizeLang(42), { code: "INVALID_LANG" });
+
+    assert.equal(normalizePort(null), DEFAULT_CONFIG.port);
+    assert.equal(normalizePort(""), DEFAULT_CONFIG.port);
+    assert.equal(normalizePort(undefined, 3000), 3000);
+    assert.equal(normalizePort("8080"), 8080);
+    assert.throws(() => normalizePort(1023), { code: "INVALID_PORT" });
+    assert.throws(() => normalizePort(70000), { code: "INVALID_PORT" });
+    assert.throws(() => normalizePort("not-a-port"), { code: "INVALID_PORT" });
+    assert.throws(() => normalizePort(1.5), { code: "INVALID_PORT" });
+
+    assert.equal(normalizePushIntervalSec(undefined), DEFAULT_CONFIG.pushIntervalSec);
+    assert.equal(normalizePushIntervalSec(""), DEFAULT_CONFIG.pushIntervalSec);
+    assert.equal(normalizePushIntervalSec("120"), 120);
+    assert.throws(() => normalizePushIntervalSec(29), { code: "INVALID_PUSH_INTERVAL" });
+    assert.throws(() => normalizePushIntervalSec("later"), { code: "INVALID_PUSH_INTERVAL" });
+  });
+
+  it("rejects non-object configuration and non-boolean flags, keeping defaults for null language", () => {
+    for (const invalid of [null, [], "config", 42]) {
+      assert.throws(() => sanitizeConfig(invalid), { code: "INVALID_CONFIG" });
+    }
+    assert.throws(() => sanitizeConfig({ pushEnabled: "yes" }), { code: "INVALID_BOOLEAN" });
+    assert.throws(() => sanitizeConfig({ filterForwarded: 1 }), { code: "INVALID_BOOLEAN" });
+
+    const withNullLang = sanitizeConfig({}, { ...DEFAULT_CONFIG, lang: null });
+    assert.equal(withNullLang.lang, DEFAULT_CONFIG.lang);
+  });
+
+  it("validates tokens and masks non-string values without leaking secrets", async () => {
+    assert.throws(() => validateGitHubToken(""), { code: "INVALID_TOKEN" });
+    assert.throws(() => validateGitHubToken("   "), { code: "INVALID_TOKEN" });
+    assert.throws(() => validateGitHubToken(null), { code: "INVALID_TOKEN" });
+    assert.throws(() => validateGitHubToken(42), { code: "INVALID_TOKEN" });
+    assert.throws(() => validateGitHubToken("token with spaces"), { code: "INVALID_TOKEN" });
+    assert.equal(validateGitHubToken("  github_pat_value  "), "github_pat_value");
+
+    assert.equal(maskToken(null), "");
+    assert.equal(maskToken(42), "");
+    assert.equal(maskToken("   "), "");
+    assert.equal(maskToken("12345678"), "***");
+    assert.equal(maskToken("abcdefghij"), "abcd...ghij");
+  });
+
+  it("rejects malformed credentials files and treats absent tokens as unconfigured", async () => {
+    await withTempDir(async (dir) => {
+      const { credentialsFile } = getConfigPaths(dir);
+      await fs.mkdir(dir, { recursive: true });
+
+      for (const body of ["null", "[]", '"token"']) {
+        await fs.writeFile(credentialsFile, body, { encoding: "utf8", mode: 0o600 });
+        await fs.chmod(credentialsFile, 0o600);
+        await assert.rejects(() => loadGitHubToken(dir, { env: {} }), (err) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, "CREDENTIALS_INVALID");
+          return true;
+        });
+      }
+
+      await fs.writeFile(
+        credentialsFile,
+        JSON.stringify({ githubToken: 42 }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      await fs.chmod(credentialsFile, 0o600);
+      await assert.rejects(() => loadGitHubToken(dir, { env: {} }), (err) => {
+        assert.ok(err instanceof ConfigError);
+        assert.equal(err.code, "CREDENTIALS_INVALID");
+        return true;
+      });
+
+      await fs.writeFile(
+        credentialsFile,
+        JSON.stringify({ githubToken: "   ", updatedAt: "2026-11-28T00:00:00.000Z" }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      await fs.chmod(credentialsFile, 0o600);
+      assert.deepEqual(await loadGitHubToken(dir, { env: {} }), { token: "", source: "none" });
+
+      await fs.writeFile(
+        credentialsFile,
+        JSON.stringify({ updatedAt: "2026-11-28T00:00:00.000Z" }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      await fs.chmod(credentialsFile, 0o600);
+      assert.deepEqual(await loadGitHubToken(dir, { env: {} }), { token: "", source: "none" });
+    });
+  });
+
+  it("propagates unlink failures other than ENOENT when clearing credentials", async () => {
+    await withTempDir(async (dir) => {
+      const { credentialsFile } = getConfigPaths(dir);
+      await fs.mkdir(credentialsFile, { recursive: true });
+      await fs.writeFile(path.join(credentialsFile, "child"), "x", "utf8");
+
+      await assert.rejects(() => clearGitHubToken(dir), (err) => {
+        assert.ok(err instanceof Error);
+        assert.notEqual(err.code, "ENOENT");
+        return true;
+      });
+    });
+  });
+
+  it("round-trips a persisted config and validates an explicit port", async () => {
+    await withTempDir(async (dir) => {
+      assert.equal(sanitizeConfig({ port: "9000" }).port, 9000);
+      assert.throws(() => sanitizeConfig({ port: 80 }), { code: "INVALID_PORT" });
+
+      await saveConfig(dir, { repo: "owner/private-usage", port: 18900 });
+      const loaded = await loadConfig(dir);
+      assert.equal(loaded.repo, "owner/private-usage");
+      assert.equal(loaded.port, 18900);
+      assert.equal(loaded.lang, DEFAULT_CONFIG.lang);
+
+      const withDefaults = await loadConfig(dir, { defaults: { deviceName: "Defaults Node", lang: "zh" } });
+      assert.equal(withDefaults.deviceName, "");
+      assert.equal(withDefaults.lang, DEFAULT_CONFIG.lang);
+
+      // Defaults only fill fields that are absent from the persisted config.
+      const defaultsDir = path.join(dir, "defaults-only");
+      await fs.mkdir(defaultsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(defaultsDir, "config.json"),
+        JSON.stringify({ repo: "owner/from-disk" }),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      const filled = await loadConfig(defaultsDir, {
+        defaults: { deviceName: "Defaults Node", lang: "zh" },
+      });
+      assert.equal(filled.repo, "owner/from-disk");
+      assert.equal(filled.deviceName, "Defaults Node");
+      assert.equal(filled.lang, "zh");
+    });
+  });
+
+  it("reports credential stat failures that are not ENOENT as CREDENTIALS_READ_ERROR", async () => {
+    await withTempDir(async (dir) => {
+      const asFile = path.join(dir, "data-dir-is-a-file");
+      await fs.writeFile(asFile, "not a directory", "utf8");
+
+      await assert.rejects(() => loadGitHubToken(asFile, { env: {} }), (err) => {
         assert.ok(err instanceof ConfigError);
         assert.equal(err.code, "CREDENTIALS_READ_ERROR");
         return true;
