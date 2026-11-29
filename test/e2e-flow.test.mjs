@@ -179,10 +179,17 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         assert.equal(preflight.status, 204);
         assert.equal(preflight.headers["access-control-allow-origin"], "null");
 
+        const servedAssets = new Map();
         for (const asset of ["/app.css", "/app.js", "/view-model.mjs"]) {
           const assetRes = await httpCall({ port, reqPath: asset, headers: { Host: host, Origin: "null" } });
           assert.equal(assetRes.status, 200, `${asset} should return 200`);
+          servedAssets.set(asset, assetRes.text);
         }
+        assert.match(
+          servedAssets.get("/app.css"),
+          /\.pill-btn-primary:hover:not\(:disabled\)\s*\{[^}]*background:\s*var\(--accent\)/,
+          "served CSS must keep the primary action accent-colored on hover",
+        );
 
         const authHeaders = {
           Host: host,
