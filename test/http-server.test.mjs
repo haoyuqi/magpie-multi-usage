@@ -1072,7 +1072,8 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         for (const key of ["claude-color", "o3"]) {
           const res = await rawHttpRequest({
             port: handle.port,
-            requestPath: `/icons/${key}`,
+            // Canonical shape exactly as src/ui/app.js vendorIcon() requests it.
+            requestPath: `/icons/${key}.svg`,
             headers: { Host: host },
           });
           assert.equal(res.status, 200, key);
@@ -1084,20 +1085,22 @@ describe("http-server, launcher, and plugin lifecycle", () => {
 
         const missing = await rawHttpRequest({
           port: handle.port,
-          requestPath: "/icons/not-bundled",
+          requestPath: "/icons/not-bundled.svg",
           headers: { Host: host },
         });
         assert.equal(missing.status, 404);
         assert.equal(missing.text, "Not Found");
 
-        // Uppercase, extensions, extra segments, and encoded traversal all
-        // miss the strict key allowlist and fall through to the plain 404.
+        // Uppercase, missing or foreign extensions, extra segments, and
+        // encoded traversal all miss the strict key allowlist and fall
+        // through to the plain 404.
         for (const requestPath of [
-          "/icons/Claude-Color",
-          "/icons/claude-color.svg",
+          "/icons/Claude-Color.svg",
+          "/icons/claude-color",
+          "/icons/claude-color.png",
           "/icons/a/b",
-          "/icons/..%2fclaude-color",
-          "/icons/%2e%2e%2fclaude-color",
+          "/icons/..%2fclaude-color.svg",
+          "/icons/%2e%2e%2fclaude-color.svg",
           "/icons/",
         ]) {
           const res = await rawHttpRequest({
@@ -1112,7 +1115,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         const wrongMethod = await rawHttpRequest({
           port: handle.port,
           method: "POST",
-          requestPath: "/icons/claude-color",
+          requestPath: "/icons/claude-color.svg",
           headers: { Host: host },
         });
         assert.equal(wrongMethod.status, 404);

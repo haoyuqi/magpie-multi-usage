@@ -414,7 +414,9 @@ export async function startHttpServer({
         return;
       }
 
-      const iconMatch = /^\/icons\/([a-z0-9-]+)$/.exec(pathname);
+      // The dashboard requests ./icons/<key>.svg (src/ui/app.js vendorIcon);
+      // the strict pattern rules out other extensions, traversal, and encoded paths.
+      const iconMatch = /^\/icons\/([a-z0-9-]+)\.svg$/.exec(pathname);
       if (method === "GET" && iconMatch) {
         let content;
         try {
