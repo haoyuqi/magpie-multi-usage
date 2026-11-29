@@ -160,7 +160,7 @@ export function createSyncEngine({
   fetchImpl = globalThis.fetch,
   apiBaseUrl,
   gatewayBaseUrl,
-  pluginVersion = "0.1.2",
+  pluginVersion = "0.2.0",
   timeZone,
   now = () => Date.now(),
   storeFactory = createGitHubRelayStore,

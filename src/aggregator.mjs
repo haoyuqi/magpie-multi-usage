@@ -468,7 +468,7 @@ export function buildDeviceManifest({
   deviceId,
   displayName,
   platform = process.platform,
-  pluginVersion = "0.1.2",
+  pluginVersion = "0.2.0",
   revision = 1,
   updatedAt = new Date().toISOString(),
   snapshots = [],
