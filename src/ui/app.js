@@ -20,6 +20,8 @@ import {
   t,
   trendFocusTarget,
   trendLabelEvery,
+  vendorIconForModel,
+  vendorIconForProvider,
 } from "./view-model.mjs";
 
 const TOKEN_HEADER = "X-Multi-Usage-Token";
@@ -139,6 +141,14 @@ function svgIcon(pathD) {
   path.setAttribute("stroke-linejoin", "round");
   svg.appendChild(path);
   return svg;
+}
+
+function vendorIcon(key) {
+  const img = document.createElement("img");
+  img.src = `./icons/${key}.svg`;
+  img.alt = "";
+  img.className = "vendor-logo";
+  return img;
 }
 
 function formatCallsLabel(count) {
@@ -656,7 +666,13 @@ function renderBreakdownList(summary) {
   for (const item of rows.slice(0, 12)) {
     const row = el("div", "row stat");
     const ic = el("span", "ic");
-    ic.appendChild(svgIcon(iconPath));
+    let logoKey = "";
+    if (state.breakdownTab === "models") {
+      logoKey = vendorIconForModel(item.name);
+    } else if (state.breakdownTab === "providers") {
+      logoKey = vendorIconForProvider(item.name);
+    }
+    ic.appendChild(logoKey ? vendorIcon(logoKey) : svgIcon(iconPath));
     row.appendChild(ic);
 
     const who = el("div", "who");

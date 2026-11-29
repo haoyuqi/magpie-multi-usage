@@ -1052,6 +1052,80 @@ describe("http-server, launcher, and plugin lifecycle", () => {
     });
   });
 
+  it("serves bundled vendor logos from /icons without traversal or fallback routes", async () => {
+    await withTempDir(async (dir) => {
+      const uiDir = path.join(dir, "ui");
+      await fs.mkdir(path.join(uiDir, "icons"), { recursive: true });
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16z"/></svg>';
+      await fs.writeFile(path.join(uiDir, "icons", "claude-color.svg"), svg, "utf8");
+      await fs.writeFile(path.join(uiDir, "icons", "o3.svg"), svg, "utf8");
+
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir: path.join(dir, "data"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        uiDir,
+      });
+      const host = `127.0.0.1:${handle.port}`;
+      try {
+        for (const key of ["claude-color", "o3"]) {
+          const res = await rawHttpRequest({
+            port: handle.port,
+            // Canonical shape exactly as src/ui/app.js vendorIcon() requests it.
+            requestPath: `/icons/${key}.svg`,
+            headers: { Host: host },
+          });
+          assert.equal(res.status, 200, key);
+          assert.equal(res.headers["content-type"], "image/svg+xml");
+          assert.equal(res.headers["cache-control"], "public, max-age=31536000, immutable");
+          assert.equal(res.headers["x-content-type-options"], "nosniff");
+          assert.equal(res.text, svg);
+        }
+
+        const missing = await rawHttpRequest({
+          port: handle.port,
+          requestPath: "/icons/not-bundled.svg",
+          headers: { Host: host },
+        });
+        assert.equal(missing.status, 404);
+        assert.equal(missing.text, "Not Found");
+
+        // Uppercase, missing or foreign extensions, extra segments, and
+        // encoded traversal all miss the strict key allowlist and fall
+        // through to the plain 404.
+        for (const requestPath of [
+          "/icons/Claude-Color.svg",
+          "/icons/claude-color",
+          "/icons/claude-color.png",
+          "/icons/a/b",
+          "/icons/..%2fclaude-color.svg",
+          "/icons/%2e%2e%2fclaude-color.svg",
+          "/icons/",
+        ]) {
+          const res = await rawHttpRequest({
+            port: handle.port,
+            requestPath,
+            headers: { Host: host },
+          });
+          assert.equal(res.status, 404, requestPath);
+          assert.equal(res.text, "Not Found", requestPath);
+        }
+
+        const wrongMethod = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/icons/claude-color.svg",
+          headers: { Host: host },
+        });
+        assert.equal(wrongMethod.status, 404);
+        assert.equal(wrongMethod.text, "Not Found");
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("serializes an absent route result without a body", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "data");

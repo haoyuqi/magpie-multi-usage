@@ -240,6 +240,88 @@ export function t(lang, key) {
   return dict[key] ?? MESSAGES.en[key] ?? key;
 }
 
+// Bundled vendor logos under src/ui/icons. Model families match by id prefix;
+// provider names match exactly. Anything unlisted has no logo.
+const MODEL_ICON_FAMILIES = Object.freeze([
+  ["claude", "claude-color"],
+  ["gpt", "openai"],
+  ["o1", "openai"],
+  ["o3", "openai"],
+  ["o4", "openai"],
+  ["codex", "openai"],
+  ["gemini", "gemini-color"],
+  ["gemma", "gemini-color"],
+  ["deepseek", "deepseek-color"],
+  ["grok", "xai"],
+  ["kimi", "kimi"],
+  ["moonshot", "kimi"],
+  ["glm", "zhipu-color"],
+  ["qwen", "qwen-color"],
+  ["qwq", "qwen-color"],
+  ["mistral", "mistral-color"],
+  ["codestral", "mistral-color"],
+  ["devstral", "mistral-color"],
+  ["magistral", "mistral-color"],
+  ["minimax", "minimax-color"],
+  ["mimo", "mimocode"],
+  ["xiaomi", "mimocode"],
+  ["step", "stepfun"],
+]);
+
+const PROVIDER_ICON_NAMES = Object.freeze({
+  anthropic: "claude-color",
+  openai: "openai",
+  google: "gemini-color",
+  deepseek: "deepseek-color",
+  xai: "xai",
+  kimi: "kimi",
+  moonshot: "kimi",
+  zhipu: "zhipu-color",
+  zai: "zhipu-color",
+  qwen: "qwen-color",
+  alibaba: "qwen-color",
+  mistral: "mistral-color",
+  minimax: "minimax-color",
+  xiaomi: "mimocode",
+  stepfun: "stepfun",
+  groq: "groq",
+  openrouter: "openrouter",
+  azure: "azure-color",
+  bedrock: "bedrock-color",
+});
+
+/**
+ * Resolve a bundled vendor logo key for a model id or name. Relay-style
+ * "vendor/model" ids match by the model part only; unknown -> "".
+ */
+export function vendorIconForModel(modelId) {
+  if (typeof modelId !== "string") {
+    return "";
+  }
+  let id = modelId.toLowerCase();
+  const relaySeparator = id.lastIndexOf("/");
+  if (relaySeparator !== -1) {
+    id = id.slice(relaySeparator + 1);
+  }
+  for (const [prefix, icon] of MODEL_ICON_FAMILIES) {
+    if (id.startsWith(prefix)) {
+      return icon;
+    }
+  }
+  return "";
+}
+
+/** Resolve a bundled vendor logo key for a provider name; unknown -> "". */
+export function vendorIconForProvider(providerName) {
+  if (typeof providerName !== "string") {
+    return "";
+  }
+  const key = providerName.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(PROVIDER_ICON_NAMES, key)
+    ? PROVIDER_ICON_NAMES[key]
+    : "";
+}
+
 export function formatCompactTokens(value) {
   const n = Number(value) || 0;
   const abs = Math.abs(n);

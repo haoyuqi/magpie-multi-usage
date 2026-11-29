@@ -581,6 +581,13 @@ select:focus-visible {
   margin-top: 3px;
 }
 
+.vendor-logo {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  display: block;
+}
+
 .row.stat .who {
   flex: 0 0 285px;
   min-width: 0;

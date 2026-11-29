@@ -414,6 +414,25 @@ export async function startHttpServer({
         return;
       }
 
+      // The dashboard requests ./icons/<key>.svg (src/ui/app.js vendorIcon);
+      // the strict pattern rules out other extensions, traversal, and encoded paths.
+      const iconMatch = /^\/icons\/([a-z0-9-]+)\.svg$/.exec(pathname);
+      if (method === "GET" && iconMatch) {
+        let content;
+        try {
+          content = await fs.readFile(path.join(uiDir, "icons", `${iconMatch[1]}.svg`));
+        } catch {
+          // Same response as any other unknown static path; the strict key
+          // pattern already rules out traversal or non-SVG extensions.
+          sendResponse(res, 404, "text/plain; charset=utf-8", "Not Found");
+          return;
+        }
+        sendResponse(res, 200, "image/svg+xml", content, {
+          "Cache-Control": "public, max-age=31536000, immutable",
+        });
+        return;
+      }
+
       sendResponse(res, 404, "text/plain; charset=utf-8", "Not Found");
     } catch (error) {
       sendJson(res, 500, { error: error?.message || "Internal server error" });
