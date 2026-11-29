@@ -385,8 +385,17 @@ export async function startHttpServer({
           ? template.replace("<!--MULTI_USAGE_BOOTSTRAP-->", bootstrapTag)
           : template.replace("</head>", `${bootstrapTag}\n</head>`);
 
+        // WebKit can fail to match 'self' inside Magpie's opaque-origin iframe.
+        // The Host header has already passed the loopback host allowlist.
+        const loopbackOrigin = `http://${req.headers.host.trim().toLowerCase()}`;
         sendResponse(res, 200, "text/html; charset=utf-8", html, {
-          "Content-Security-Policy": `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`,
+          "Content-Security-Policy": [
+            "default-src 'self'",
+            `script-src 'self' ${loopbackOrigin} 'nonce-${nonce}'`,
+            `style-src 'self' ${loopbackOrigin} 'unsafe-inline'`,
+            "img-src 'self' data:",
+            `connect-src 'self' ${loopbackOrigin}`,
+          ].join("; "),
         });
         return;
       }
