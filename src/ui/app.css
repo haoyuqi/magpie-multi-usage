@@ -829,7 +829,7 @@ select:focus-visible {
   transition: background-color .12s;
 }
 
-.pill-btn:hover {
+.pill-btn:hover:not(:disabled) {
   background: var(--pill-hover);
 }
 
@@ -838,7 +838,8 @@ select:focus-visible {
   color: var(--accent-fg);
 }
 
-.pill-btn-primary:hover {
+.pill-btn-primary:hover:not(:disabled) {
+  background: var(--accent);
   filter: brightness(1.06);
 }
 
