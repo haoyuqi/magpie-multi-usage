@@ -188,13 +188,18 @@ export function createSyncEngine({
     });
   }
 
-  async function buildLocalSnapshots({ config, identity, revision }) {
+  async function buildLocalSnapshots({ config, identity, revision, todayDay }) {
     const months = await listLocalMonths(resolvedDataDir);
     const snapshots = [];
     const monthHashes = {};
+    const hourMonth = typeof todayDay === "string" && todayDay.length >= 7 ? todayDay.slice(0, 7) : null;
+    let hourRows = null;
 
     for (const month of months) {
       const rows = await loadLocalMonthRows(resolvedDataDir, month);
+      if (hourMonth && month === hourMonth) {
+        hourRows = rows;
+      }
       const { snapshot, sha256 } = buildMonthlySnapshot({
         deviceId: identity.deviceId,
         month,
@@ -219,7 +224,7 @@ export function createSyncEngine({
       snapshots,
     });
 
-    return { snapshots, monthHashes, manifest };
+    return { snapshots, monthHashes, manifest, hourRows };
   }
 
   async function runIngestLocal() {
@@ -755,14 +760,21 @@ export function createSyncEngine({
       const committed = await readCommittedDeviceGeneration(deviceDir);
 
       if (committed.status !== "ok") {
+        const hadPreviousData = Boolean(
+          meta.lastSyncedAt
+          || meta.status === "ok"
+          || meta.status === "stale"
+          || (meta.monthHashes && Object.keys(meta.monthHashes).length > 0),
+        );
         remoteDevices.push({
           deviceId,
           displayName: typeof meta.displayName === "string" && meta.displayName ? meta.displayName : deviceId,
           isLocal: false,
-          status: meta.status || (committed.status === "corrupt" ? "error" : "empty"),
+          status: committed.status === "corrupt" || hadPreviousData ? "error" : (meta.status || "empty"),
           lastSyncedAt: meta.lastSyncedAt || null,
           lastError: meta.lastError || (committed.status === "corrupt" ? committed.error : null),
           months: [],
+          verified: false,
         });
         continue;
       }
@@ -778,6 +790,7 @@ export function createSyncEngine({
         lastSyncedAt: meta.lastSyncedAt || manifest.updatedAt || null,
         lastError: meta.lastError || null,
         months: committed.snapshots,
+        verified: true,
       });
     }
 
@@ -866,10 +879,13 @@ export function createSyncEngine({
         ? state.pushedTargets[activeTargetKey].revision
         : 0;
 
+      const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+      const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
       const localBuilt = await buildLocalSnapshots({
         config,
         identity,
         revision: pushRev,
+        todayDay: effectiveToday,
       });
 
       const localDevice = {
@@ -882,20 +898,25 @@ export function createSyncEngine({
         lastSyncedAt: localSyncStatus.lastSyncedAt || state.lastLocalSyncAt || null,
         lastError: localSyncStatus.lastError,
         months: localBuilt.snapshots,
+        hourRows: localBuilt.hourRows || [],
+        verified: localSyncStatus.status !== "error",
       };
 
       const remoteDevices = await loadCachedRemoteDevices(identity.deviceId, config, state);
 
-      const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), timeZone).day;
       const aggregated = aggregateDevices({
         devices: [localDevice, ...remoteDevices],
         range,
         deviceFilter,
         todayDay: effectiveToday,
+        timeZone: reportingTimeZone,
+        filterForwarded: config.filterForwarded,
       });
 
       return {
         ...aggregated,
+        todayDay: effectiveToday,
+        reportingTimeZone,
         sync: {
           pushEnabled: config.pushEnabled,
           repoConfigured: Boolean(config.repo),

@@ -12,6 +12,18 @@ function ruleBody(css, selector) {
 }
 
 describe("UI asset styling", () => {
+  it("switches the 12 even-hour axis labels to compact text on narrow screens", async () => {
+    const css = await fs.readFile(path.join(uiDir, "app.css"), "utf8");
+    const compact = ruleBody(css, ".chart .labels .axis-compact");
+    assert.match(compact, /display:\s*none/);
+
+    const mediaIndex = css.indexOf("@media (max-width: 560px)");
+    assert.notEqual(mediaIndex, -1, "expected a narrow-width label breakpoint");
+    const media = css.slice(mediaIndex);
+    assert.match(media, /\.chart \.labels \.axis-full\s*\{[^}]*display:\s*none/);
+    assert.match(media, /\.chart \.labels \.axis-compact\s*\{[^}]*display:\s*inline/);
+  });
+
   it("keeps the primary pill button accent-colored on hover and skips disabled buttons", async () => {
     const css = await fs.readFile(path.join(uiDir, "app.css"), "utf8");
 

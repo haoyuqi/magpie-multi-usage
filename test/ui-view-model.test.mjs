@@ -6,16 +6,23 @@ import {
   MESSAGES,
   buildDailyChartModel,
   buildTokenMix,
+  buildTrendAxisModel,
   extractDeviceWarnings,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
   formatTimestamp,
+  formatTrendPointLabel,
+  formatTrendPointTitle,
   formatUsd,
+  isUnverifiedEmptyTrendPoint,
   resolveLang,
   statusLabel,
   t,
+  trendFocusTarget,
+  trendLabelEvery,
+  trendShowLabel,
 } from "../src/ui/view-model.mjs";
 
 describe("ui view-model and safety invariants", () => {
@@ -232,6 +239,105 @@ describe("ui view-model and safety invariants", () => {
     const zeroTotal = buildDailyChartModel([{ day: "2026-11-28", totalTokens: 0, input: 0 }]);
     assert.equal(zeroTotal.bars[0].totalTokens, 0);
     assert.equal(zeroTotal.bars[0].shortDay, "11-28");
+  });
+
+  it("formats hourly and daily trend labels, titles, and sparse axis intervals", () => {
+    assert.equal(formatTrendPointLabel({ day: "2026-11-28", hour: 9, label: "09:00" }), "09:00");
+    assert.equal(formatTrendPointLabel({ day: "2026-11-28", hour: 0 }), "00:00");
+    assert.equal(formatTrendPointTitle({ day: "2026-11-28", hour: 9 }), "2026-11-28 09:00");
+    assert.equal(formatTrendPointLabel({ day: "2026-11-28", label: "11-28" }), "11-28");
+    assert.equal(formatTrendPointTitle({ day: "2026-11-28", label: "11-28" }), "2026-11-28");
+    assert.equal(formatTrendPointLabel({ day: "20261128" }), "20261128");
+    assert.equal(formatTrendPointLabel({}), "");
+    assert.equal(formatTrendPointTitle({}), "");
+    assert.equal(formatTrendPointLabel(null), "");
+    assert.equal(formatTrendPointTitle(undefined), "");
+    assert.equal(formatTrendPointLabel({ day: "2026-11-28", hour: 24 }), "11-28");
+
+    assert.equal(trendLabelEvery(0), 1);
+    assert.equal(trendLabelEvery(7), 1);
+    assert.equal(trendLabelEvery(8), 1);
+    assert.equal(trendLabelEvery(24), 4);
+    assert.equal(trendLabelEvery(30), 5);
+    assert.equal(trendLabelEvery(60), 12);
+    assert.equal(trendLabelEvery("not-a-number"), 1);
+
+    assert.equal(isUnverifiedEmptyTrendPoint({ totalTokens: 0, calls: 0, cost: 0 }, "partial"), true);
+    assert.equal(isUnverifiedEmptyTrendPoint({ totalTokens: 0, calls: 0, cost: 0 }, "ok"), false);
+    assert.equal(isUnverifiedEmptyTrendPoint({ totalTokens: 0, calls: 1, cost: 0 }, "partial"), false);
+    assert.equal(isUnverifiedEmptyTrendPoint({ totalTokens: 0, calls: 0, cost: 0.2 }, "partial"), false);
+    assert.equal(isUnverifiedEmptyTrendPoint({ totalTokens: 0, errors: 1 }, "partial"), false);
+    assert.equal(isUnverifiedEmptyTrendPoint(null, "partial"), false);
+  });
+
+  it("labels exactly the 12 even hours for Today while keeping all 24 hourly bars", () => {
+    const hours = Array.from({ length: 24 }, (_, hour) => ({
+      day: "2026-11-28",
+      hour,
+      totalTokens: hour * 10,
+    }));
+    const axis = buildTrendAxisModel(hours, { bucket: "hour", every: trendLabelEvery(24) });
+    assert.equal(hours.length, 24);
+    assert.equal(axis.length, 24);
+
+    const shown = axis.filter((entry) => entry.show);
+    assert.equal(shown.length, 12);
+    assert.deepEqual(
+      shown.map((entry) => entry.fullLabel),
+      ["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "20:00", "22:00"],
+    );
+    assert.deepEqual(
+      shown.map((entry) => entry.compactLabel),
+      ["00", "02", "04", "06", "08", "10", "12", "14", "16", "18", "20", "22"],
+    );
+    assert.equal(axis[23].show, false, "23:00 must not have an axis label");
+  });
+
+  it("keeps terminal date-axis ticks separated and resolves roving chart focus", () => {
+    const summaryLabels = (count, every) => Array.from(
+      { length: count },
+      (_, index) => (trendShowLabel(index, count, every) ? index : null),
+    ).filter((index) => index !== null);
+
+    assert.deepEqual(summaryLabels(7, trendLabelEvery(7)), [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(summaryLabels(24, trendLabelEvery(24)), [0, 4, 8, 12, 16, 23]);
+    assert.deepEqual(summaryLabels(30, trendLabelEvery(30)), [0, 5, 10, 15, 20, 29]);
+
+    const dateAxis = buildTrendAxisModel(
+      Array.from({ length: 30 }, (_, index) => ({ day: `2026-11-${String((index % 28) + 1).padStart(2, "0")}` })),
+      { bucket: "day", every: trendLabelEvery(30) },
+    );
+    assert.deepEqual(
+      dateAxis.filter((entry) => entry.show).map((entry) => entry.index),
+      [0, 5, 10, 15, 20, 29],
+    );
+    assert.deepEqual(
+      dateAxis.filter((entry) => entry.show).map((entry) => entry.fullLabel),
+      dateAxis.filter((entry) => entry.show).map((entry) => entry.compactLabel),
+    );
+    assert.equal(trendShowLabel(0, 1, 1), true);
+    assert.equal(trendShowLabel(-1, 24, 4), false);
+    assert.equal(trendShowLabel(24, 24, 4), false);
+    assert.equal(trendShowLabel(3, 24, 0), true);
+    assert.equal(trendShowLabel(3.5, 24, 4), false);
+    assert.equal(trendShowLabel("0", 24, 4), false);
+    assert.equal(trendShowLabel(0, 0, 1), false);
+
+    assert.equal(trendFocusTarget(0, "ArrowRight", 24), 1);
+    assert.equal(trendFocusTarget(0, "ArrowDown", 24), 1);
+    assert.equal(trendFocusTarget(10, "ArrowLeft", 24), 9);
+    assert.equal(trendFocusTarget(10, "ArrowUp", 24), 9);
+    assert.equal(trendFocusTarget(23, "ArrowRight", 24), 23);
+    assert.equal(trendFocusTarget(0, "ArrowLeft", 24), 0);
+    assert.equal(trendFocusTarget(12, "Home", 24), 0);
+    assert.equal(trendFocusTarget(12, "End", 24), 23);
+    assert.equal(trendFocusTarget(12, "Tab", 24), null);
+    assert.equal(trendFocusTarget(12, "Enter", 24), null);
+    assert.equal(trendFocusTarget(0, "ArrowRight", 0), null);
+    assert.equal(trendFocusTarget(99, "ArrowRight", 24), 1);
+    assert.equal(trendFocusTarget(-3, "ArrowLeft", 24), 0);
+    assert.equal(trendFocusTarget("bad", "End", 24), 23);
+    assert.equal(trendFocusTarget(0, "ArrowRight", "24"), 1);
   });
 
   it("enforces relative ./ paths and safe DOM rendering in src/ui/app.js", async () => {

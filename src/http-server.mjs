@@ -29,6 +29,7 @@ const UI_DIR = path.join(SERVER_DIR, "ui");
 const STATIC_ASSETS = Object.freeze({
   "/app.css": { file: "app.css", contentType: "text/css; charset=utf-8", cors: false },
   "/app.js": { file: "app.js", contentType: "application/javascript; charset=utf-8", cors: true },
+  "/dashboard-state.mjs": { file: "dashboard-state.mjs", contentType: "application/javascript; charset=utf-8", cors: true },
   "/view-model.mjs": { file: "view-model.mjs", contentType: "application/javascript; charset=utf-8", cors: true },
 });
 

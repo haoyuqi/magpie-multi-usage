@@ -56,9 +56,19 @@ export const MESSAGES = Object.freeze({
     statusStale: "Cached",
     statusError: "Error",
     statusEmpty: "No data",
-    trendHeading: "Daily token activity",
+    trendHeading: "Token activity",
     trendHint: "Hover a bar for details · light prompt/cache, solid output",
     trendEmpty: "No usage recorded in the selected range.",
+    trendUnavailable: "Chart unavailable: no verified data for this selection.",
+    trendNoHourly: "Hourly detail is unavailable for the selected devices; showing the daily total.",
+    trendPartial: "Some sources are cached or unavailable; bars show verified values only.",
+    trendStale: "Showing the last successful data for this selection.",
+    trendDailyOnly: "Daily total without hourly detail",
+    trendNoVerifiedPoint: "No verified usage recorded in this bucket",
+    tokensUnit: "tokens",
+    summaryUnavailable: "Summary unavailable for this selection.",
+    trendLoading: "Loading usage…",
+    trendKeyboardHint: "Use the arrow keys, Home, or End to move between time buckets; press Tab to leave the chart.",
     legendInput: "Input",
     legendOutput: "Output",
     legendCacheRead: "Cache read",
@@ -158,9 +168,19 @@ export const MESSAGES = Object.freeze({
     statusStale: "缓存",
     statusError: "异常",
     statusEmpty: "无数据",
-    trendHeading: "每日 Token 趋势",
-    trendHint: "悬停柱体查看当日明细 · 浅色为输入/缓存，深色为输出",
+    trendHeading: "Token 趋势",
+    trendHint: "悬停柱体查看明细 · 浅色为输入/缓存，深色为输出",
     trendEmpty: "所选范围内暂无用量数据。",
+    trendUnavailable: "图表不可用：当前选择没有已校验的数据。",
+    trendNoHourly: "所选设备没有小时级明细，以下显示当日总量。",
+    trendPartial: "部分数据来源为缓存或不可用，图表仅展示已校验的数据。",
+    trendStale: "当前显示该选择上次成功获取的数据。",
+    trendDailyOnly: "无小时明细的当日合计",
+    trendNoVerifiedPoint: "该时间段没有已校验的用量",
+    tokensUnit: "Token",
+    summaryUnavailable: "当前选择的汇总数据不可用。",
+    trendLoading: "正在加载用量…",
+    trendKeyboardHint: "使用方向键、Home 或 End 在各时间桶之间移动；按 Tab 离开图表。",
     legendInput: "输入",
     legendOutput: "输出",
     legendCacheRead: "缓存读取",
@@ -407,4 +427,146 @@ export function buildDailyChartModel(daily = [], { width = 880, height = 224 } =
     ticks,
     bars,
   };
+}
+
+/**
+ * Format a trend point's compact axis label. Hour buckets use 24-hour labels;
+ * day buckets use the backend-provided MM-DD label or the day suffix.
+ */
+export function formatTrendPointLabel(point) {
+  if (!point || typeof point !== "object") {
+    return "";
+  }
+  if (Number.isInteger(point.hour) && point.hour >= 0 && point.hour <= 23) {
+    return `${String(point.hour).padStart(2, "0")}:00`;
+  }
+  if (typeof point.label === "string" && point.label) {
+    return point.label;
+  }
+  const day = typeof point.day === "string" ? point.day : "";
+  return day.length === 10 ? day.slice(5) : day;
+}
+
+/**
+ * Format a trend point's full hover title. Hour buckets include the calendar
+ * day so repeated daily hours can never be confused.
+ */
+export function formatTrendPointTitle(point) {
+  if (!point || typeof point !== "object") {
+    return "";
+  }
+  const day = typeof point.day === "string" ? point.day : "";
+  if (Number.isInteger(point.hour) && point.hour >= 0 && point.hour <= 23) {
+    return `${day} ${formatTrendPointLabel(point)}`.trim();
+  }
+  return day;
+}
+
+/**
+ * Choose a sparse axis-label interval that keeps dense 24/30-slot charts legible.
+ */
+export function trendLabelEvery(count) {
+  const n = Number(count) || 0;
+  if (n <= 8) {
+    return 1;
+  }
+  return n <= 31 ? Math.ceil(n / 6) : Math.ceil(n / 5);
+}
+
+/**
+ * Decide whether a sparse axis tick should render. The terminal tick is always
+ * kept, but a penultimate regular tick is dropped when it would crowd the last
+ * label at narrow widths. With a one-slot interval every label remains visible.
+ */
+export function trendShowLabel(index, count, every) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const step = Math.max(1, Math.floor(Number(every) || 1));
+  if (!Number.isInteger(index) || index < 0 || index >= n) {
+    return false;
+  }
+  if (index === 0 || index === n - 1) {
+    return true;
+  }
+  if (index % step !== 0) {
+    return false;
+  }
+  return n - 1 - index >= step;
+}
+
+/**
+ * Build the visual axis plan for a trend chart. Today keeps all hourly bars but
+ * labels only the 12 even hours (00, 02, … 22), while date buckets keep the
+ * existing sparse terminal-tick policy. Hover/keyboard detail is unaffected.
+ */
+export function buildTrendAxisModel(points = [], { bucket = "day", every = 1 } = {}) {
+  const n = points.length;
+  return points.map((point, index) => {
+    if (bucket === "hour") {
+      const hour = point?.hour;
+      const show = Number.isInteger(hour) && hour >= 0 && hour < 24 && hour % 2 === 0;
+      const compactLabel = show ? String(hour).padStart(2, "0") : "";
+      return {
+        index,
+        show,
+        fullLabel: show ? `${compactLabel}:00` : "",
+        compactLabel,
+      };
+    }
+    const show = trendShowLabel(index, n, every);
+    const label = show ? formatTrendPointLabel(point) : "";
+    return {
+      index,
+      show,
+      fullLabel: label,
+      compactLabel: label,
+    };
+  });
+}
+
+/**
+ * Resolve a roving-tab-stop target for chart keyboard navigation. Returns null
+ * for keys the chart does not handle so Tab and other shortcuts keep working.
+ */
+export function trendFocusTarget(currentIndex, key, count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n === 0) {
+    return null;
+  }
+  const current = Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < n
+    ? currentIndex
+    : 0;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      return Math.min(n - 1, current + 1);
+    case "ArrowLeft":
+    case "ArrowUp":
+      return Math.max(0, current - 1);
+    case "Home":
+      return 0;
+    case "End":
+      return n - 1;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Stable key for a range/device selection so last-good data can be reused only
+ * for the exact selection that produced it.
+ */
+export function summarySelectionKey(range, device) {
+  return `${range}|${device}`;
+}
+
+/**
+ * True only for a partial chart's completely empty bucket. A bucket with calls
+ * or cost but no tokens is verified activity and must keep its real tooltip.
+ */
+export function isUnverifiedEmptyTrendPoint(point, availability = "ok") {
+  if (availability !== "partial" || !point || typeof point !== "object") {
+    return false;
+  }
+  return ["totalTokens", "calls", "errors", "cost", "input", "output", "cacheRead", "cacheWrite"]
+    .every((key) => !Number(point[key]));
 }

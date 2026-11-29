@@ -269,6 +269,147 @@ describe("sync-engine", () => {
     });
   });
 
+  it("buckets Today by local hour and keeps remote-only daily totals separate", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await saveConfig(dataDir, {
+        repo: "owner/hourly",
+        pushEnabled: false,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_hourly_test_1234");
+
+      const localRows = [
+        normalizeFeedRow({
+          id: "local_hour_1",
+          t: "2026-11-28T01:10:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 50,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.05,
+          status: 200,
+        }, { timeZone: "UTC" }),
+        normalizeFeedRow({
+          id: "local_hour_3",
+          t: "2026-11-28T03:20:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 10,
+          out: 5,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" }),
+        normalizeFeedRow({
+          id: "local_day_disagrees",
+          t: "2026-11-29T00:30:00Z",
+          day: "2026-11-28",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 7,
+          out: 3,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.002,
+          status: 200,
+        }, { timeZone: "UTC" }),
+      ];
+      const rowsMap = Object.create(null);
+      for (const row of localRows) {
+        rowsMap[row.id] = row;
+      }
+      const localMonthsDir = getConfigPaths(dataDir).localMonthsDir;
+      await fs.mkdir(localMonthsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(localMonthsDir, "2026-11.json"),
+        JSON.stringify({ schemaVersion: 1, month: "2026-11", rows: rowsMap }),
+        "utf8",
+      );
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/hourly": { id: 404, private: true } },
+      });
+      seedRemoteDevice(fakeGitHub, "owner/hourly", {
+        deviceId: "2222222222222222",
+        displayName: "Remote Node",
+        revision: 1,
+        rows: [
+          {
+            id: "remote_today",
+            t: "2026-11-28T12:00:00Z",
+            agent: "codex",
+            provider: "openai",
+            model: "gpt-5",
+            in: 30,
+            out: 20,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.02,
+            status: 200,
+          },
+        ],
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => Date.parse("2026-11-28T13:00:00Z"),
+          env: {},
+        });
+        const pulled = await engine.pullRemote();
+        assert.equal(pulled.ok, true);
+
+        const summary = await engine.getSummary({ range: "today", todayDay: "2026-11-28" });
+        const localDevice = summary.devices.find((device) => device.isLocal);
+        assert.equal(localDevice.status, "ok");
+        assert.equal(summary.reportingTimeZone, "UTC");
+        assert.equal(summary.todayDay, "2026-11-28");
+        assert.equal(summary.trend.bucket, "hour");
+        assert.equal(summary.trend.availability, "ok");
+        assert.equal(summary.trend.points.length, 24);
+        assert.equal(summary.trend.points[1].totalTokens, 150);
+        assert.equal(summary.trend.points[3].totalTokens, 15);
+        assert.equal(summary.trend.points[12].totalTokens, 0, "remote daily data must not invent hours");
+        assert.equal(summary.trend.dailyOnly.calls, 2);
+        assert.equal(summary.trend.dailyOnly.totalTokens, 60);
+
+        const hourlyTokens = summary.trend.points.reduce((sum, point) => sum + point.totalTokens, 0);
+        assert.equal(hourlyTokens + summary.trend.dailyOnly.totalTokens, summary.totals.totalTokens);
+
+        const week = await engine.getSummary({ range: "7d", todayDay: "2026-11-28" });
+        assert.equal(week.trend.bucket, "day");
+        assert.equal(week.trend.points.length, 7);
+        assert.equal(week.trend.points[6].day, "2026-11-28");
+        assert.equal(week.trend.points[6].totalTokens, summary.totals.totalTokens);
+
+        const remoteOnly = await engine.getSummary({
+          range: "today",
+          deviceFilter: "2222222222222222",
+          todayDay: "2026-11-28",
+        });
+        assert.equal(remoteOnly.trend.availability, "ok");
+        assert.equal(remoteOnly.trend.points.length, 0);
+        assert.equal(remoteOnly.trend.dailyOnly.totalTokens, 50);
+        assert.equal(remoteOnly.totals.totalTokens, 50);
+      } finally {
+        await fakeGitHub.close();
+      }
+    });
+  });
+
   it("performs strictly GET requests in read-only viewer mode and honors debounce cooldown", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");
@@ -409,24 +550,46 @@ describe("sync-engine", () => {
       });
       const emptyFailure = await failing.ingestLocal();
       assert.equal(emptyFailure.ok, false);
-      assert.equal((await failing.getSummary()).devices[0].status, "error");
+      const emptySummary = await failing.getSummary({ range: "today", todayDay: "2026-11-28" });
+      assert.equal(emptySummary.devices[0].status, "error");
+      assert.equal(emptySummary.trend.availability, "unavailable");
+      assert.equal(emptySummary.trend.points.length, 0);
+      assert.equal(emptySummary.trend.dailyOnly, null);
 
+      const staleRow = normalizeFeedRow({
+        id: "stale_retained",
+        t: "2026-11-28T04:00:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 42,
+        out: 8,
+        cache_read: 0,
+        cache_write: 0,
+        cost: 0.004,
+        status: 200,
+      }, { timeZone: "UTC" });
       await fs.mkdir(getConfigPaths(path.join(dir, "stale-data")).localMonthsDir, { recursive: true });
       await fs.writeFile(
         path.join(getConfigPaths(path.join(dir, "stale-data")).localMonthsDir, "2026-11.json"),
-        JSON.stringify({ schemaVersion: 1, month: "2026-11", rows: {} }),
+        JSON.stringify({ schemaVersion: 1, month: "2026-11", rows: { [staleRow.id]: staleRow } }),
         "utf8",
       );
       const stale = createSyncEngine({
         dataDir: path.join(dir, "stale-data"),
         magpieConfigDir: magpieDir,
         gatewayBaseUrl: "http://127.0.0.1:1",
+        timeZone: "UTC",
         now: () => Date.parse("2026-11-28T03:00:00Z"),
         env: {},
       });
       const staleFailure = await stale.ingestLocal();
       assert.equal(staleFailure.ok, false);
-      assert.equal((await stale.getSummary()).devices[0].status, "stale");
+      const staleSummary = await stale.getSummary({ range: "today", todayDay: "2026-11-28" });
+      assert.equal(staleSummary.devices[0].status, "stale");
+      assert.equal(staleSummary.trend.availability, "partial");
+      assert.equal(staleSummary.trend.points[4].totalTokens, 50);
+      assert.equal(staleSummary.totals.totalTokens, 50);
     });
   });
 
@@ -703,11 +866,24 @@ describe("sync-engine", () => {
       const noMetaPull = await engine.pullRemote();
       assert.deepEqual(noMetaPull.devices["aaaaaaaaaaaaaaaa"].downloadedMonths, []);
 
-      // Corrupt pointer JSON while the last pull left the device healthy.
+      // Corrupt pointer JSON while the last pull left the device healthy: the
+      // committed generation is no longer verifiable, so it must not stay "ok".
       await fs.writeFile(pointerPath, "{corrupt", "utf8");
       device = await statusOf();
-      assert.equal(device.status, "ok");
+      assert.equal(device.status, "error");
       assert.equal(device.lastError, "Cached generation pointer is unreadable.");
+
+      const corruptAllSummary = await engine.getSummary({ todayDay: "2026-11-28" });
+      assert.equal(corruptAllSummary.trend.availability, "partial");
+      assert.equal(corruptAllSummary.trend.sources.unknown, 1);
+      const corruptRemoteOnly = await engine.getSummary({
+        range: "today",
+        deviceFilter: "aaaaaaaaaaaaaaaa",
+        todayDay: "2026-11-28",
+      });
+      assert.equal(corruptRemoteOnly.trend.availability, "unavailable");
+      assert.equal(corruptRemoteOnly.trend.points.length, 0);
+      assert.equal(corruptRemoteOnly.totals.totalTokens, 0);
 
       // Missing pointer while a directory still exists: metadata-less device is "empty".
       await fs.unlink(pointerPath);
