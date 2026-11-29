@@ -309,7 +309,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         assert.equal(preflight.headers["access-control-allow-origin"], "null");
         assert.match(String(preflight.headers["access-control-allow-headers"]), /X-Multi-Usage-Token/);
 
-        for (const jsAsset of ["/app.js", "/view-model.mjs"]) {
+        for (const jsAsset of ["/app.js", "/view-model.mjs", "/dashboard-state.mjs"]) {
           const modRes = await rawHttpRequest({
             port,
             requestPath: jsAsset,

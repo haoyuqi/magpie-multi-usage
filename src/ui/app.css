@@ -446,6 +446,12 @@ select:focus-visible {
   background: var(--pill);
 }
 
+.chart .bar:focus-visible {
+  background: var(--pill);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .chart .bar i {
   display: block;
   background: var(--accent);
@@ -464,16 +470,40 @@ select:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.chart .labels span {
+.chart .labels > span {
   flex: 1 1 0;
   min-width: 0;
   text-align: center;
   white-space: nowrap;
 }
 
-.chart .labels span:last-child {
+.chart .labels > span:last-child {
   display: flex;
   justify-content: flex-end;
+}
+
+.chart .labels .axis-compact {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  .chart .labels .axis-full {
+    display: none;
+  }
+
+  .chart .labels .axis-compact {
+    display: inline;
+  }
+}
+
+.chart .trend-note {
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Section header & Finder-style .list cards */
@@ -660,6 +690,18 @@ select:focus-visible {
   text-align: center;
   color: var(--muted);
   font-size: 12.5px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* Subtle relay status footer */

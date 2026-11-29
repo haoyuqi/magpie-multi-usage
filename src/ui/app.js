@@ -1,14 +1,25 @@
 import {
+  applySummaryResult,
+  beginSummaryRequest,
+  failSummaryRequest,
+} from "./dashboard-state.mjs";
+import {
+  buildTrendAxisModel,
   extractDeviceWarnings,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
   formatTimestamp,
+  formatTrendPointTitle,
   formatUsd,
+  isUnverifiedEmptyTrendPoint,
   resolveLang,
   statusLabel,
+  summarySelectionKey,
   t,
+  trendFocusTarget,
+  trendLabelEvery,
 } from "./view-model.mjs";
 
 const TOKEN_HEADER = "X-Multi-Usage-Token";
@@ -30,6 +41,13 @@ const state = {
   breakdownTab: "agents",
   loading: false,
   summary: null,
+  summarySelection: null,
+  chartStale: false,
+  requestError: null,
+  trendFocusIndex: 0,
+  deviceChoices: [],
+  pendingSelection: null,
+  sync: null,
   config: null,
   clearTokenRequested: false,
   requestGen: 0,
@@ -152,6 +170,8 @@ function renderStaticText() {
   document.getElementById("devices-heading").textContent = t(state.lang, "devicesHeading");
   document.getElementById("devices-meta").textContent = t(state.lang, "devicesHint");
   document.getElementById("breakdown-meta").textContent = t(state.lang, "sortedByTokens");
+  document.getElementById("trend-section").setAttribute("aria-label", t(state.lang, "trendHeading"));
+  document.getElementById("trend-keyboard-hint").textContent = t(state.lang, "trendKeyboardHint");
 
   document.getElementById("drawer-title").textContent = t(state.lang, "drawerTitle");
   document.getElementById("drawer-close").setAttribute("aria-label", t(state.lang, "close"));
@@ -259,6 +279,13 @@ function renderBanners(summary) {
   const box = document.getElementById("banners");
   box.replaceChildren();
 
+  if (state.requestError) {
+    const err = el("div", "banner banner-warn");
+    err.appendChild(el("span", "dot dot-error"));
+    err.appendChild(el("span", "", state.requestError));
+    box.appendChild(err);
+  }
+
   if (summary.sync && !summary.sync.repoConfigured) {
     const info = el("div", "banner banner-info");
     info.appendChild(el("span", "dot dot-ok"));
@@ -326,35 +353,108 @@ function renderKpis(summary) {
   }
 }
 
+function legacyTrend(summary) {
+  const daily = summary.daily || [];
+  return {
+    bucket: "day",
+    points: daily.map((entry) => ({
+      ...entry,
+      key: entry.day,
+      label: typeof entry.day === "string" ? entry.day.slice(5) : String(entry.day || ""),
+    })),
+    dailyOnly: null,
+    availability: "ok",
+  };
+}
+
+function appendDailyOnlyNote(container, dailyOnly) {
+  if (!dailyOnly) {
+    return;
+  }
+  const text = [
+    t(state.lang, "trendDailyOnly"),
+    dailyOnly.day || "",
+    `${formatCompactTokens(dailyOnly.totalTokens)} ${t(state.lang, "tokensUnit")}`,
+    formatCallsLabel(dailyOnly.calls),
+    formatUsd(dailyOnly.cost),
+  ].filter(Boolean).join(" · ");
+  container.appendChild(el("div", "trend-note", text));
+}
+
 function renderTrendChart(summary) {
   const container = document.getElementById("trend-container");
   const readout = document.getElementById("trend-readout");
   const peakEl = document.getElementById("trend-peak");
   container.replaceChildren();
 
-  const daily = summary.daily || [];
-  if (daily.length === 0) {
-    readout.textContent = "";
+  const trend = summary.trend && Array.isArray(summary.trend.points)
+    ? summary.trend
+    : legacyTrend(summary);
+  const points = trend.points || [];
+  const dailyOnly = trend.dailyOnly || null;
+  const availability = trend.availability || "ok";
+
+  const notices = [];
+  if (state.chartStale) {
+    notices.push(t(state.lang, "trendStale"));
+  }
+  if (availability === "partial") {
+    notices.push(t(state.lang, "trendPartial"));
+  }
+  const noticeText = notices.join(" · ");
+  const withNotices = (text) => (noticeText ? `${noticeText} · ${text}` : text);
+
+  if (availability === "unavailable") {
+    readout.textContent = noticeText;
     peakEl.textContent = "";
-    container.appendChild(el("div", "empty-state", t(state.lang, "trendEmpty")));
+    container.appendChild(el("div", "empty-state", t(state.lang, "trendUnavailable")));
     return;
   }
 
-  const defaultReadout = t(state.lang, "trendHint");
+  if (points.length === 0) {
+    readout.textContent = noticeText;
+    peakEl.textContent = "";
+    const message = trend.bucket === "hour" && dailyOnly
+      ? t(state.lang, "trendNoHourly")
+      : t(state.lang, "trendEmpty");
+    container.appendChild(el("div", "empty-state", message));
+    appendDailyOnlyNote(container, dailyOnly);
+    return;
+  }
+
+  const defaultReadout = withNotices(t(state.lang, "trendHint"));
   readout.textContent = defaultReadout;
 
-  const peak = daily.reduce((m, d) => Math.max(m, Number(d.totalTokens) || 0), 0);
+  const peak = points.reduce((max, point) => Math.max(max, Number(point.totalTokens) || 0), 0);
   const scalePeak = Math.max(1, peak);
   peakEl.textContent = formatCompactTokens(peak);
 
   const bars = el("div", "bars");
+  bars.setAttribute("role", "group");
+  bars.setAttribute("aria-label", t(state.lang, "trendHeading"));
+  bars.setAttribute("aria-describedby", "trend-keyboard-hint");
   const labels = el("div", "labels");
-  const n = daily.length;
-  const every = n <= 8 ? 1 : n <= 31 ? Math.ceil(n / 6) : Math.ceil(n / 5);
+  const n = points.length;
+  const every = trendLabelEvery(n);
+  const axisLabels = buildTrendAxisModel(points, { bucket: trend.bucket, every });
+  let activeIndex = Number.isInteger(state.trendFocusIndex) && state.trendFocusIndex >= 0 && state.trendFocusIndex < n
+    ? state.trendFocusIndex
+    : 0;
+  state.trendFocusIndex = activeIndex;
+  const barNodes = [];
+  const detailTexts = [];
 
-  daily.forEach((d, idx) => {
-    const total = Number(d.totalTokens) || 0;
-    const output = Number(d.output) || 0;
+  const applyActiveBar = (nextIndex) => {
+    activeIndex = nextIndex;
+    state.trendFocusIndex = nextIndex;
+    barNodes.forEach((node, nodeIndex) => {
+      node.tabIndex = nodeIndex === nextIndex ? 0 : -1;
+    });
+  };
+
+  points.forEach((point, idx) => {
+    const total = Number(point.totalTokens) || 0;
+    const output = Number(point.output) || 0;
     const promptPart = Math.max(0, total - output);
 
     const bar = el("div", "bar");
@@ -365,23 +465,66 @@ function renderTrendChart(summary) {
     bar.appendChild(outEl);
     bar.appendChild(inEl);
 
-    const summaryText = `${d.day} · ${formatCompactTokens(total)} tokens · ${formatCallsLabel(d.calls)} · ${formatUsd(d.cost)}`;
+    const title = formatTrendPointTitle(point);
+    const summaryText = isUnverifiedEmptyTrendPoint(point, availability)
+      ? `${title} · ${t(state.lang, "trendNoVerifiedPoint")}`
+      : `${title} · ${formatCompactTokens(total)} ${t(state.lang, "tokensUnit")} · ${formatCallsLabel(point.calls)} · ${formatUsd(point.cost)}`;
     bar.title = summaryText;
-    bar.addEventListener("mouseenter", () => {
-      readout.textContent = summaryText;
-    });
-    bar.addEventListener("mouseleave", () => {
-      readout.textContent = defaultReadout;
-    });
+    barNodes.push(bar);
+    detailTexts.push(summaryText);
     bars.appendChild(bar);
 
-    const shortDay = typeof d.day === "string" && d.day.length === 10 ? d.day.slice(5) : String(d.day || "");
-    const showLast = idx === n - 1 && (n - 1) % every >= every / 2;
-    labels.appendChild(el("span", "", idx % every === 0 || showLast ? shortDay : ""));
+    const axis = axisLabels[idx];
+    const labelNode = el("span");
+    if (axis.show) {
+      if (axis.compactLabel && axis.compactLabel !== axis.fullLabel) {
+        labelNode.appendChild(el("span", "axis-full", axis.fullLabel));
+        labelNode.appendChild(el("span", "axis-compact", axis.compactLabel));
+      } else {
+        labelNode.textContent = axis.fullLabel;
+      }
+    }
+    labels.appendChild(labelNode);
+  });
+
+  barNodes.forEach((bar, idx) => {
+    bar.tabIndex = idx === activeIndex ? 0 : -1;
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", detailTexts[idx]);
+    bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
+    bar.addEventListener("focus", () => {
+      applyActiveBar(idx);
+      readout.textContent = withNotices(detailTexts[idx]);
+    });
+    bar.addEventListener("blur", (event) => {
+      if (event.relatedTarget && bars.contains(event.relatedTarget)) {
+        return;
+      }
+      readout.textContent = defaultReadout;
+    });
+    bar.addEventListener("keydown", (event) => {
+      const target = trendFocusTarget(idx, event.key, n);
+      if (target === null) {
+        return;
+      }
+      event.preventDefault();
+      applyActiveBar(target);
+      barNodes[target].focus();
+    });
+    bar.addEventListener("mouseenter", () => {
+      readout.textContent = withNotices(detailTexts[idx]);
+    });
+    bar.addEventListener("mouseleave", () => {
+      const focusedIndex = barNodes.indexOf(document.activeElement);
+      readout.textContent = focusedIndex >= 0
+        ? withNotices(detailTexts[focusedIndex])
+        : defaultReadout;
+    });
   });
 
   container.appendChild(bars);
   container.appendChild(labels);
+  appendDailyOnlyNote(container, dailyOnly);
 }
 
 function renderDevicesList(summary) {
@@ -566,6 +709,13 @@ function renderDashboard() {
   if (!summary) {
     return;
   }
+  if (state.summarySelection !== summarySelectionKey(state.range, state.device)) {
+    state.summary = null;
+    state.summarySelection = null;
+    state.chartStale = false;
+    renderSummaryPlaceholder("trendUnavailable", "summaryUnavailable");
+    return;
+  }
 
   renderHeaderCost(summary);
   renderDeviceTabs(summary.devices || []);
@@ -575,6 +725,55 @@ function renderDashboard() {
   renderDevicesList(summary);
   renderBreakdownList(summary);
   renderSyncFooter(summary);
+}
+
+function renderSummaryPlaceholder(kpiKey, chartKey) {
+  document.getElementById("usage-cost").replaceChildren();
+  renderDeviceTabs(state.deviceChoices || []);
+  renderBanners({ devices: [], sync: state.sync || null });
+  document.getElementById("kpi-strip").replaceChildren(el("div", "empty-state", t(state.lang, kpiKey)));
+  const container = document.getElementById("trend-container");
+  container.replaceChildren(el("div", "empty-state", t(state.lang, chartKey)));
+  document.getElementById("trend-readout").textContent = "";
+  document.getElementById("trend-peak").textContent = "";
+  document.getElementById("devices-list").replaceChildren(el("div", "empty-state", t(state.lang, "noRows")));
+  document.getElementById("breakdown-list").replaceChildren(el("div", "empty-state", t(state.lang, "noRows")));
+  document.getElementById("sync-footer").replaceChildren();
+}
+
+function renderSummaryPending() {
+  renderSummaryPlaceholder("trendLoading", "trendLoading");
+}
+
+function renderSummaryUnavailable() {
+  renderSummaryPlaceholder("summaryUnavailable", "trendUnavailable");
+}
+
+function handleSummarySuccess(gen, reqRange, reqDevice, result) {
+  if (!applySummaryResult(state, {
+    gen,
+    range: reqRange,
+    device: reqDevice,
+    result,
+  })) {
+    return;
+  }
+  state.sync = result.sync || state.sync || null;
+  renderDashboard();
+}
+
+function handleSummaryFailure(gen, reqRange, reqDevice, message) {
+  const outcome = failSummaryRequest(state, {
+    gen,
+    range: reqRange,
+    device: reqDevice,
+    message,
+  });
+  if (outcome === "retained") {
+    renderDashboard();
+  } else if (outcome === "unavailable") {
+    renderSummaryUnavailable();
+  }
 }
 
 function setFeedback(text, kind = "ok") {
@@ -668,6 +867,10 @@ async function syncLocalOnBoot() {
   const gen = ++state.requestGen;
   const reqRange = state.range;
   const reqDevice = state.device;
+  const { invalidated } = beginSummaryRequest(state, { range: reqRange, device: reqDevice, gen });
+  if (invalidated) {
+    renderSummaryPending();
+  }
   try {
     const result = await apiFetch("./api/refresh", {
       method: "POST",
@@ -678,12 +881,11 @@ async function syncLocalOnBoot() {
         pull: false,
       },
     });
-    if (gen === state.requestGen && state.range === reqRange && state.device === reqDevice && result.summary) {
-      state.summary = result.summary;
-      renderDashboard();
+    if (result.summary) {
+      handleSummarySuccess(gen, reqRange, reqDevice, result.summary);
     }
-  } catch {
-    // Preserve any already-rendered cached summary if local ingest fails transiently.
+  } catch (err) {
+    handleSummaryFailure(gen, reqRange, reqDevice, err.message);
   } finally {
     state.loading = false;
     renderRefreshButton();
@@ -694,20 +896,16 @@ async function loadSummary() {
   const gen = ++state.requestGen;
   const reqRange = state.range;
   const reqDevice = state.device;
+  const { invalidated } = beginSummaryRequest(state, { range: reqRange, device: reqDevice, gen });
+  if (invalidated) {
+    renderSummaryPending();
+  }
   try {
     const qs = new URLSearchParams({ range: reqRange, device: reqDevice });
     const result = await apiFetch(`./api/summary?${qs.toString()}`);
-    if (gen !== state.requestGen || state.range !== reqRange || state.device !== reqDevice) {
-      return;
-    }
-    state.summary = result;
-    renderDashboard();
+    handleSummarySuccess(gen, reqRange, reqDevice, result);
   } catch (err) {
-    if (gen !== state.requestGen) {
-      return;
-    }
-    const banners = document.getElementById("banners");
-    banners.replaceChildren(el("div", "banner banner-warn", err.message));
+    handleSummaryFailure(gen, reqRange, reqDevice, err.message);
   }
 }
 
@@ -720,18 +918,20 @@ async function triggerRefresh() {
   const gen = ++state.requestGen;
   const reqRange = state.range;
   const reqDevice = state.device;
+  const { invalidated } = beginSummaryRequest(state, { range: reqRange, device: reqDevice, gen });
+  if (invalidated) {
+    renderSummaryPending();
+  }
   try {
     const result = await apiFetch("./api/refresh", {
       method: "POST",
       body: { range: reqRange, device: reqDevice },
     });
-    if (gen === state.requestGen && state.range === reqRange && state.device === reqDevice && result.summary) {
-      state.summary = result.summary;
-      renderDashboard();
+    if (result.summary) {
+      handleSummarySuccess(gen, reqRange, reqDevice, result.summary);
     }
   } catch (err) {
-    const banners = document.getElementById("banners");
-    banners.replaceChildren(el("div", "banner banner-warn", err.message));
+    handleSummaryFailure(gen, reqRange, reqDevice, err.message);
   } finally {
     state.loading = false;
     renderRefreshButton();
@@ -794,17 +994,32 @@ async function handleSaveSettings(event) {
   btn.disabled = true;
   btn.textContent = t(state.lang, "saving");
   setFeedback("");
+  let refreshGen = null;
+  let refreshRange = null;
+  let refreshDevice = null;
   try {
     const payload = readFormPayload();
     const saved = await apiFetch("./api/config", { method: "POST", body: payload });
     populateSettingsForm(saved);
+
+    refreshRange = state.range;
+    refreshDevice = state.device;
+    refreshGen = ++state.requestGen;
+    const { invalidated } = beginSummaryRequest(state, {
+      range: refreshRange,
+      device: refreshDevice,
+      gen: refreshGen,
+    });
+    if (invalidated) {
+      renderSummaryPending();
+    }
+
     const refreshed = await apiFetch("./api/refresh", {
       method: "POST",
-      body: { range: state.range, device: state.device },
+      body: { range: refreshRange, device: refreshDevice },
     });
     if (refreshed.summary) {
-      state.summary = refreshed.summary;
-      renderDashboard();
+      handleSummarySuccess(refreshGen, refreshRange, refreshDevice, refreshed.summary);
     }
     const syncErrors = [
       refreshed.local?.error,
@@ -817,6 +1032,9 @@ async function handleSaveSettings(event) {
       setFeedback(t(state.lang, "savedSuccess"), "ok");
     }
   } catch (err) {
+    if (refreshGen !== null) {
+      handleSummaryFailure(refreshGen, refreshRange, refreshDevice, err.message);
+    }
     setFeedback(err.message, "err");
   } finally {
     btn.disabled = false;

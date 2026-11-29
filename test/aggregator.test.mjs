@@ -4,10 +4,12 @@ import {
   aggregateDevices,
   AggregatorError,
   buildDeviceManifest,
+  buildHourlyTrendPoints,
   buildMonthlySnapshot,
   computeCacheHitRatio,
   computeMonthContentHash,
   formatLocalDateParts,
+  formatLocalHourParts,
   getDateRangeBounds,
   isErrorRow,
   isValidCalendarDay,
@@ -603,6 +605,9 @@ describe("aggregator", () => {
       assert.throws(() => formatLocalDateParts("2026-11-28T00:00:00Z", "UTC"), {
         code: "INVALID_TIMESTAMP",
       });
+      assert.throws(() => formatLocalHourParts("2026-11-28T00:00:00Z", "UTC"), {
+        code: "INVALID_TIMESTAMP",
+      });
     } finally {
       Intl.DateTimeFormat = RealDateTimeFormat;
     }
@@ -641,5 +646,451 @@ describe("aggregator", () => {
     } finally {
       globalThis.Date = RealDate;
     }
+  });
+
+  it("buckets local rows into civil Today hours with gaps and a reconciling daily-only remainder", () => {
+    const rows = [
+      normalizeFeedRow({
+        id: "hour_1a",
+        t: "2026-11-28T01:10:00Z",
+        in: 100,
+        out: 50,
+        cache_read: 20,
+        cache_write: 10,
+        cost: 0.05,
+        status: 200,
+      }, { timeZone: "UTC" }),
+      normalizeFeedRow({
+        id: "hour_1b",
+        t: "2026-11-28T01:50:00Z",
+        in: 10,
+        out: 5,
+        cost: 0.01,
+        status: 500,
+      }, { timeZone: "UTC" }),
+      normalizeFeedRow({
+        id: "hour_forwarded",
+        t: "2026-11-28T05:00:00Z",
+        in: 999,
+        out: 999,
+        via: "another-node",
+        status: 200,
+      }, { timeZone: "UTC" }),
+      normalizeFeedRow({
+        id: "hour_23",
+        t: "2026-11-28T23:30:00Z",
+        in: 7,
+        out: 3,
+        cost: 0.001,
+        status: 200,
+      }, { timeZone: "UTC" }),
+      // Authoritative feed day disagrees with the calculated local date.
+      normalizeFeedRow({
+        id: "hour_disagrees",
+        t: "2026-11-29T00:30:00Z",
+        day: "2026-11-28",
+        in: 11,
+        out: 2,
+        cost: 0.002,
+        status: 200,
+      }, { timeZone: "UTC" }),
+    ];
+    const { snapshot } = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-11",
+      rows,
+      updatedAt: "2026-11-28T23:59:00.000Z",
+    });
+
+    const points = buildHourlyTrendPoints(rows, { day: "2026-11-28", timeZone: "UTC" });
+    assert.equal(points.length, 24);
+    assert.equal(points[0].label, "00:00");
+    assert.equal(points[1].calls, 2);
+    assert.equal(points[1].errors, 1);
+    assert.equal(points[1].input, 110);
+    assert.equal(points[1].output, 55);
+    assert.equal(points[1].cacheRead, 20);
+    assert.equal(points[1].cacheWrite, 10);
+    assert.equal(points[1].totalTokens, 195);
+    assert.equal(points[1].cost, 0.06);
+    assert.equal(points[2].totalTokens, 0, "a missing hour must remain a distinct zero slot");
+    assert.equal(points[5].calls, 0, "forwarded rows are filtered from hourly buckets");
+    assert.equal(points[23].calls, 1);
+
+    const unfiltered = buildHourlyTrendPoints(rows, {
+      day: "2026-11-28",
+      timeZone: "UTC",
+      filterForwarded: false,
+    });
+    assert.equal(unfiltered[5].calls, 1);
+
+    // Authoritative feed day wins: the row stays on 11-28 and is never
+    // silently re-attributed to its calculated local date.
+    const nextDay = buildHourlyTrendPoints(rows, { day: "2026-11-29", timeZone: "UTC" });
+    assert.equal(nextDay.reduce((sum, point) => sum + point.calls, 0), 0);
+
+    const summary = aggregateDevices({
+      devices: [{
+        deviceId: "aaaaaaaaaaaaaaaa",
+        displayName: "Local",
+        isLocal: true,
+        status: "ok",
+        months: [snapshot],
+        hourRows: rows,
+      }],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+
+    assert.equal(summary.trend.bucket, "hour");
+    assert.equal(summary.trend.availability, "ok");
+    assert.equal(summary.trend.points.length, 24);
+    assert.equal(summary.trend.dailyOnly.calls, 1);
+    assert.equal(summary.trend.dailyOnly.totalTokens, 13);
+
+    const hourlyTokens = summary.trend.points.reduce((sum, point) => sum + point.totalTokens, 0);
+    assert.equal(hourlyTokens + summary.trend.dailyOnly.totalTokens, summary.totals.totalTokens);
+    assert.equal(summary.trend.points.reduce((sum, point) => sum + point.calls, 0), 3);
+    assert.equal(summary.trend.dailyOnly.calls, 1);
+    assert.equal(summary.daily[0].calls, 4);
+  });
+
+  it("combines repeated DST hours and keeps fixed slots across spring-forward gaps", () => {
+    const repeated = [
+      normalizeFeedRow({
+        id: "fall_a",
+        t: "2026-11-01T05:30:00Z",
+        in: 10,
+        out: 1,
+        status: 200,
+      }, { timeZone: "America/New_York" }),
+      normalizeFeedRow({
+        id: "fall_b",
+        t: "2026-11-01T06:30:00Z",
+        in: 20,
+        out: 2,
+        status: 200,
+      }, { timeZone: "America/New_York" }),
+    ];
+    assert.equal(formatLocalHourParts(repeated[0].t, "America/New_York").hour, 1);
+    assert.equal(formatLocalHourParts(repeated[1].t, "America/New_York").hour, 1);
+
+    const fallBack = buildHourlyTrendPoints(repeated, { day: "2026-11-01", timeZone: "America/New_York" });
+    assert.equal(fallBack.length, 24);
+    assert.equal(fallBack[1].calls, 2);
+    assert.equal(fallBack[1].totalTokens, 33);
+
+    const springRow = normalizeFeedRow({
+      id: "spring_a",
+      t: "2026-03-08T07:30:00Z",
+      in: 5,
+      out: 5,
+      status: 200,
+    }, { timeZone: "America/New_York" });
+    assert.equal(formatLocalHourParts(springRow.t, "America/New_York").hour, 3);
+    const springForward = buildHourlyTrendPoints([springRow], {
+      day: "2026-03-08",
+      timeZone: "America/New_York",
+    });
+    assert.equal(springForward.length, 24);
+    assert.equal(springForward[2].totalTokens, 0, "the nonexistent 02:00 slot stays empty");
+    assert.equal(springForward[3].totalTokens, 10);
+
+    // Australia/Lord_Howe shifts by 30 minutes: 02:30-02:59 exists while
+    // 02:00-02:29 does not. A fixed name-based hour slot must keep that use.
+    const lordHoweRow = normalizeFeedRow({
+      id: "lord_howe_2",
+      t: "2026-10-03T15:45:00Z",
+      in: 10,
+      out: 0,
+      status: 200,
+    }, { timeZone: "Australia/Lord_Howe" });
+    assert.equal(lordHoweRow.day, "2026-10-04");
+    assert.equal(formatLocalHourParts(lordHoweRow.t, "Australia/Lord_Howe").hour, 2);
+    const halfHourDst = buildHourlyTrendPoints([lordHoweRow], {
+      day: "2026-10-04",
+      timeZone: "Australia/Lord_Howe",
+    });
+    assert.equal(halfHourDst.length, 24);
+    assert.equal(halfHourDst[2].calls, 1);
+    assert.equal(halfHourDst[2].totalTokens, 10);
+
+    assert.throws(() => formatLocalHourParts("not-a-timestamp", "UTC"), { code: "INVALID_TIMESTAMP" });
+    assert.throws(() => buildHourlyTrendPoints([], { day: "2026-02-31" }), { code: "INVALID_DAY" });
+  });
+
+  it("handles a very large out-of-range hourly dataset without variadic stack limits", () => {
+    const outOfRange = {
+      id: "bulk",
+      t: "2026-11-27T12:00:00Z",
+      day: "2026-11-27",
+      month: "2026-11",
+      in: 1,
+      out: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cost: 0.001,
+      status: 200,
+      canceled: false,
+      via: "",
+    };
+    const hourRows = Array.from({ length: 200_000 }, () => outOfRange);
+    const device = {
+      deviceId: "aaaaaaaaaaaaaaaa",
+      displayName: "Local",
+      isLocal: true,
+      status: "ok",
+      months: [],
+      hourRows,
+    };
+
+    const today = aggregateDevices({
+      devices: [device],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(today.trend.points.length, 24);
+    assert.equal(today.trend.points.every((point) => point.totalTokens === 0), true);
+    assert.equal(today.totals.totalTokens, 0);
+
+    const week = aggregateDevices({
+      devices: [device],
+      range: "7d",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(week.trend.points.length, 7);
+    assert.equal(week.totals.totalTokens, 0);
+  });
+
+  it("seeds consecutive 7/30-day slots across month and year boundaries and keeps All sparse", () => {
+    const { snapshot } = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-12",
+      rows: [
+        normalizeFeedRow({
+          id: "dec_31",
+          t: "2026-12-31T10:00:00Z",
+          in: 10,
+          out: 5,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" }),
+      ],
+    });
+    const { snapshot: janSnapshot } = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2027-01",
+      rows: [
+        normalizeFeedRow({
+          id: "jan_02",
+          t: "2027-01-02T10:00:00Z",
+          in: 20,
+          out: 10,
+          cost: 0.02,
+          status: 200,
+        }, { timeZone: "UTC" }),
+      ],
+    });
+
+    const devices = [{
+      deviceId: "aaaaaaaaaaaaaaaa",
+      displayName: "Local",
+      isLocal: true,
+      status: "ok",
+      months: [snapshot, janSnapshot],
+      hourRows: [],
+    }];
+
+    const seven = aggregateDevices({ devices, range: "7d", todayDay: "2027-01-02", timeZone: "UTC" });
+    assert.equal(seven.trend.points.length, 7);
+    assert.deepEqual(
+      seven.trend.points.map((point) => point.day),
+      [
+        "2026-12-27",
+        "2026-12-28",
+        "2026-12-29",
+        "2026-12-30",
+        "2026-12-31",
+        "2027-01-01",
+        "2027-01-02",
+      ],
+    );
+    assert.equal(seven.trend.points[4].totalTokens, 15);
+    assert.equal(seven.trend.points[5].totalTokens, 0);
+    assert.equal(seven.trend.points[6].totalTokens, 30);
+    assert.equal(seven.trend.points[0].label, "12-27");
+    assert.equal(seven.trend.dailyOnly, null);
+
+    const thirty = aggregateDevices({ devices, range: "30d", todayDay: "2027-01-02", timeZone: "UTC" });
+    assert.equal(thirty.trend.points.length, 30);
+    assert.equal(thirty.trend.points[0].day, "2026-12-04");
+    assert.equal(thirty.trend.points[29].day, "2027-01-02");
+
+    const all = aggregateDevices({ devices, range: "all", todayDay: "2027-01-02", timeZone: "UTC" });
+    assert.equal(all.trend.bucket, "day");
+    assert.deepEqual(all.trend.points.map((point) => point.day), ["2026-12-31", "2027-01-02"]);
+    assert.equal(all.trend.points[0].label, "12-31");
+  });
+
+  it("separates verified, partial, unavailable, and truly empty chart selections", () => {
+    const localSnapshot = buildMonthlySnapshot({
+      deviceId: "1111111111111111",
+      month: "2026-11",
+      rows: [normalizeFeedRow({
+        id: "local_today",
+        t: "2026-11-28T09:00:00Z",
+        in: 100,
+        out: 50,
+        cost: 0.05,
+        status: 200,
+      }, { timeZone: "UTC" })],
+    }).snapshot;
+    const remoteSnapshot = buildMonthlySnapshot({
+      deviceId: "2222222222222222",
+      month: "2026-11",
+      rows: [normalizeFeedRow({
+        id: "remote_today",
+        t: "2026-11-28T12:00:00Z",
+        in: 30,
+        out: 20,
+        cost: 0.02,
+        status: 200,
+      }, { timeZone: "UTC" })],
+    }).snapshot;
+
+    const local = {
+      deviceId: "1111111111111111",
+      displayName: "Local",
+      isLocal: true,
+      status: "ok",
+      months: [localSnapshot],
+      hourRows: [normalizeFeedRow({
+        id: "local_today",
+        t: "2026-11-28T09:00:00Z",
+        in: 100,
+        out: 50,
+        cost: 0.05,
+        status: 200,
+      }, { timeZone: "UTC" })],
+    };
+    const remote = {
+      deviceId: "2222222222222222",
+      displayName: "Remote",
+      isLocal: false,
+      status: "ok",
+      months: [remoteSnapshot],
+      verified: true,
+    };
+    const corruptRemote = {
+      deviceId: "3333333333333333",
+      displayName: "Corrupt",
+      isLocal: false,
+      status: "error",
+      months: [],
+      verified: false,
+    };
+
+    const combined = aggregateDevices({
+      devices: [local, remote],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(combined.trend.availability, "ok");
+    assert.equal(combined.trend.points.length, 24);
+    assert.equal(combined.trend.points[9].totalTokens, 150);
+    assert.equal(combined.trend.dailyOnly.calls, 1);
+    assert.equal(combined.trend.dailyOnly.totalTokens, 50);
+    assert.deepEqual(combined.trend.sources, { verified: 2, stale: 0, unknown: 0 });
+
+    const remoteOnly = aggregateDevices({
+      devices: [local, remote],
+      range: "today",
+      deviceFilter: "2222222222222222",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(remoteOnly.trend.availability, "ok");
+    assert.equal(remoteOnly.trend.points.length, 0);
+    assert.equal(remoteOnly.trend.dailyOnly.totalTokens, 50);
+
+    const partial = aggregateDevices({
+      devices: [local, corruptRemote],
+      range: "7d",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(partial.trend.availability, "partial");
+    assert.equal(partial.trend.points.length, 7);
+    assert.deepEqual(partial.trend.sources, { verified: 1, stale: 0, unknown: 1 });
+    assert.equal(partial.totals.totalTokens, 150, "unverified sources never add fabricated values");
+
+    const unavailable = aggregateDevices({
+      devices: [corruptRemote],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(unavailable.trend.availability, "unavailable");
+    assert.equal(unavailable.trend.points.length, 0);
+    assert.equal(unavailable.trend.dailyOnly, null);
+    assert.equal(unavailable.totals.totalTokens, 0);
+
+    const unavailableWeek = aggregateDevices({
+      devices: [corruptRemote],
+      range: "7d",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(unavailableWeek.trend.availability, "unavailable");
+    assert.equal(unavailableWeek.trend.points.length, 0);
+
+    const unavailableAll = aggregateDevices({
+      devices: [corruptRemote],
+      range: "all",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(unavailableAll.trend.points.length, 0);
+
+    const verifiedEmpty = aggregateDevices({
+      devices: [{
+        deviceId: "4444444444444444",
+        displayName: "Empty",
+        isLocal: true,
+        status: "empty",
+        months: [],
+        hourRows: [],
+      }],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(verifiedEmpty.trend.availability, "ok");
+    assert.equal(verifiedEmpty.trend.points.length, 24);
+    assert.equal(verifiedEmpty.trend.points.every((point) => point.totalTokens === 0), true);
+    assert.equal(verifiedEmpty.trend.dailyOnly, null);
+
+    const staleLocal = aggregateDevices({
+      devices: [{ ...local, status: "stale" }],
+      range: "today",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(staleLocal.trend.availability, "partial");
+    assert.equal(staleLocal.trend.points[9].totalTokens, 150);
+
+    const filteredOut = aggregateDevices({
+      devices: [local],
+      range: "today",
+      deviceFilter: "9999999999999999",
+      todayDay: "2026-11-28",
+      timeZone: "UTC",
+    });
+    assert.equal(filteredOut.trend.availability, "unavailable");
+    assert.equal(filteredOut.trend.points.length, 0);
   });
 });

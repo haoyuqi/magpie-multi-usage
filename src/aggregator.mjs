@@ -130,6 +130,113 @@ export function formatLocalDateParts(timestamp, timeZone) {
 }
 
 /**
+ * Build a single cached civil-hour formatter for one chart request.
+ */
+function createHourFormatter(timeZone) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  });
+}
+
+function formatHourPartsWith(formatter, timestamp) {
+  const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    throw new AggregatorError("INVALID_TIMESTAMP", `Invalid timestamp: ${String(timestamp)}`);
+  }
+
+  const parts = formatter.formatToParts(date);
+  const pick = (type) => parts.find((p) => p.type === type)?.value;
+  const year = pick("year");
+  const month = pick("month");
+  const day = pick("day");
+  const hourValue = pick("hour");
+
+  if (!year || !month || !day || hourValue === undefined) {
+    throw new AggregatorError("INVALID_TIMESTAMP", `Unable to format time parts for ${date.toISOString()}`);
+  }
+
+  // Some ICU builds render midnight as "24" even with hourCycle h23.
+  return {
+    iso: date.toISOString(),
+    day: `${year}-${month}-${day}`,
+    month: `${year}-${month}`,
+    hour: Number(hourValue) % 24,
+  };
+}
+
+/**
+ * Format an ISO timestamp (or Date / epoch ms) into a civil wall-clock hour in
+ * the requested timezone. Hours use the 00..23 range so repeated DST hours can
+ * be combined into one named slot.
+ */
+export function formatLocalHourParts(timestamp, timeZone) {
+  return formatHourPartsWith(createHourFormatter(timeZone), timestamp);
+}
+
+function padHour(hour) {
+  return String(hour).padStart(2, "0");
+}
+
+/**
+ * Bucket normalized local ledger rows into the fixed 24 named wall-clock hours
+ * of one civil day. Repeated DST hours combine; a nonexistent hour simply
+ * stays empty. Rows whose calculated local date disagrees with the
+ * authoritative feed day are deliberately left out; the caller exposes them as
+ * a daily-only remainder so totals still reconcile.
+ */
+export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForwarded = true } = {}) {
+  if (!isValidCalendarDay(day)) {
+    throw new AggregatorError("INVALID_DAY", `Invalid YYYY-MM-DD date: ${day}`);
+  }
+
+  const formatter = createHourFormatter(timeZone);
+  const buckets = new Map();
+  for (const row of rows) {
+    if (!row || row.day !== day) {
+      continue;
+    }
+    if (filterForwarded && row.via !== "") {
+      continue;
+    }
+    const parts = formatHourPartsWith(formatter, row.t);
+    if (parts.day !== row.day) {
+      continue;
+    }
+    if (!buckets.has(parts.hour)) {
+      buckets.set(parts.hour, createEmptyBucket());
+    }
+    addMetrics(buckets.get(parts.hour), {
+      calls: 1,
+      errors: isErrorRow(row) ? 1 : 0,
+      input: Number(row.in) || 0,
+      output: Number(row.out) || 0,
+      cacheRead: Number(row.cacheRead) || 0,
+      cacheWrite: Number(row.cacheWrite) || 0,
+      cost: Number(row.cost) || 0,
+    });
+  }
+
+  const points = [];
+  for (let hour = 0; hour < 24; hour += 1) {
+    const metrics = buckets.get(hour) || createEmptyBucket();
+    points.push({
+      key: `${day}T${padHour(hour)}`,
+      day,
+      hour,
+      label: `${padHour(hour)}:00`,
+      ...metrics,
+      totalTokens: computeTotalTokens(metrics),
+    });
+  }
+  return points;
+}
+
+/**
  * Normalize a raw Magpie feed row into a strictly non-sensitive ledger record.
  * Strips all unapproved fields and validates calendar date/month consistency.
  */
@@ -500,6 +607,118 @@ function sortBreakdownEntries(map) {
     .sort((a, b) => b.totalTokens - a.totalTokens || b.cost - a.cost || a.name.localeCompare(b.name));
 }
 
+function computeTrendAvailability({ verifiedDeviceCount, staleDeviceCount, unknownDeviceCount }) {
+  if (verifiedDeviceCount === 0) {
+    return "unavailable";
+  }
+  if (staleDeviceCount > 0 || unknownDeviceCount > 0) {
+    return "partial";
+  }
+  return "ok";
+}
+
+const TREND_METRIC_KEYS = ["calls", "errors", "input", "output", "cacheRead", "cacheWrite"];
+
+function sumPointMetrics(points) {
+  const totals = createEmptyBucket();
+  for (const point of points) {
+    for (const key of TREND_METRIC_KEYS) {
+      totals[key] += Number(point[key]) || 0;
+    }
+    totals.cost += Number(point.cost) || 0;
+  }
+  totals.cost = roundCost(totals.cost);
+  return totals;
+}
+
+function hasAnyMetric(metrics) {
+  return TREND_METRIC_KEYS.some((key) => Boolean(metrics[key])) || Boolean(metrics.cost);
+}
+
+function subtractMetrics(source, deducted) {
+  const remainder = createEmptyBucket();
+  for (const key of TREND_METRIC_KEYS) {
+    remainder[key] = Math.max(0, (Number(source[key]) || 0) - (Number(deducted[key]) || 0));
+  }
+  remainder.cost = roundCost(Math.max(0, (Number(source.cost) || 0) - (Number(deducted.cost) || 0)));
+  return remainder;
+}
+
+function buildDayTrendPoint(day, bucket) {
+  return {
+    key: day,
+    day,
+    label: day.slice(5),
+    ...bucket,
+    totalTokens: computeTotalTokens(bucket),
+  };
+}
+
+function buildTrendSeries({
+  range,
+  bounds,
+  timeZone,
+  filterForwarded,
+  daily,
+  dailyMap,
+  hourlyRows,
+  hasHourlySource,
+  availability,
+}) {
+  const points = [];
+  let dailyOnly = null;
+
+  if (range === "today") {
+    if (hasHourlySource && availability !== "unavailable") {
+      for (const point of buildHourlyTrendPoints(hourlyRows, {
+        day: bounds.startDay,
+        timeZone,
+        filterForwarded,
+      })) {
+        points.push(point);
+      }
+    }
+    const dayBucket = dailyMap[bounds.startDay];
+    if (dayBucket) {
+      const remainder = subtractMetrics(dayBucket, sumPointMetrics(points));
+      if (hasAnyMetric(remainder)) {
+        dailyOnly = {
+          day: bounds.startDay,
+          ...remainder,
+          totalTokens: computeTotalTokens(remainder),
+        };
+      }
+    }
+  } else if (availability !== "unavailable") {
+    if (range === "7d" || range === "30d") {
+      const slotCount = range === "7d" ? 7 : 30;
+      for (let offset = 0; offset < slotCount; offset += 1) {
+        const day = shiftCalendarDay(bounds.startDay, offset);
+        points.push(buildDayTrendPoint(day, dailyMap[day] || createEmptyBucket()));
+      }
+    } else {
+      for (const entry of daily) {
+        points.push({
+          key: entry.day,
+          day: entry.day,
+          label: entry.day.slice(5),
+          ...entry,
+        });
+      }
+    }
+  }
+
+  return {
+    bucket: range === "today" ? "hour" : "day",
+    timeZone: range === "today" ? (timeZone || null) : null,
+    startDay: bounds.startDay,
+    endDay: bounds.endDay,
+    points,
+    dailyOnly,
+    availability,
+  };
+}
+
 /**
  * Aggregate local and cached remote device snapshots across a date range and
  * optional device filter.
@@ -509,6 +728,8 @@ export function aggregateDevices({
   range = "7d",
   deviceFilter = "all",
   todayDay = formatLocalDateParts(new Date()).day,
+  timeZone,
+  filterForwarded = true,
 } = {}) {
   const bounds = getDateRangeBounds(range, todayDay);
 
@@ -521,6 +742,11 @@ export function aggregateDevices({
   const agentMap = Object.create(null);
   const providerMap = Object.create(null);
   const deviceSummaries = [];
+  const hourlyRows = [];
+  let hasHourlySource = false;
+  let verifiedDeviceCount = 0;
+  let staleDeviceCount = 0;
+  let unknownDeviceCount = 0;
 
   for (const device of devices) {
     const deviceTotals = {
@@ -531,8 +757,26 @@ export function aggregateDevices({
     let coverageLastDay = null;
 
     const included = deviceFilter === "all" || deviceFilter === device.deviceId;
+    const verified = device.verified !== false;
 
-    for (const snapshot of device.months || []) {
+    if (included) {
+      if (verified) {
+        verifiedDeviceCount += 1;
+        if (device.status === "stale" || device.status === "error") {
+          staleDeviceCount += 1;
+        }
+        if (range === "today" && Array.isArray(device.hourRows)) {
+          hasHourlySource = true;
+          for (const row of device.hourRows) {
+            hourlyRows.push(row);
+          }
+        }
+      } else {
+        unknownDeviceCount += 1;
+      }
+    }
+
+    for (const snapshot of (verified ? device.months || [] : [])) {
       const days = snapshot?.days || {};
       for (const dayKey of Object.keys(days)) {
         if (!isValidCalendarDay(dayKey)) {
@@ -625,6 +869,23 @@ export function aggregateDevices({
       totalTokens: computeTotalTokens(dailyMap[day]),
     }));
 
+  const availability = computeTrendAvailability({
+    verifiedDeviceCount,
+    staleDeviceCount,
+    unknownDeviceCount,
+  });
+  const trend = buildTrendSeries({
+    range,
+    bounds,
+    timeZone,
+    filterForwarded,
+    daily,
+    dailyMap,
+    hourlyRows,
+    hasHourlySource,
+    availability,
+  });
+
   return {
     range,
     deviceFilter,
@@ -636,6 +897,14 @@ export function aggregateDevices({
     },
     devices: deviceSummaries,
     daily,
+    trend: {
+      ...trend,
+      sources: {
+        verified: verifiedDeviceCount,
+        stale: staleDeviceCount,
+        unknown: unknownDeviceCount,
+      },
+    },
     topModels: sortBreakdownEntries(modelMap),
     topAgents: sortBreakdownEntries(agentMap),
     topProviders: sortBreakdownEntries(providerMap),
