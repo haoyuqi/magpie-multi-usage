@@ -6,7 +6,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
-import { createSyncEngine } from "../src/sync-engine.mjs";
+import { createSyncEngine, getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
 async function withTempDir(fn) {
@@ -353,4 +353,1050 @@ describe("sync-engine", () => {
       }
     });
   });
+
+  it("fails closed on unreadable state and falls back to the Magpie gateway settings port", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:1",
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        env: {},
+      });
+      const paths = getConfigPaths(dataDir);
+      await fs.writeFile(paths.stateFile, "{corrupt", "utf8");
+      await assert.rejects(() => engine.getSummary(), /Failed to read plugin state/);
+
+      await fs.writeFile(paths.stateFile, "[]", "utf8");
+      await assert.rejects(() => engine.getSummary(), /must be a JSON object/);
+
+      // No explicit gatewayBaseUrl: resolve the port from the read-only settings.json.
+      const gatewayHits = [];
+      const gateway = http.createServer((req, res) => {
+        gatewayHits.push(req.url);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ rows: [], deleted: [], next_cursor: "c_done", has_more: false }));
+      });
+      await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+      try {
+        await fs.writeFile(path.join(magpieDir, "settings.json"), JSON.stringify({ port: gateway.address().port }), "utf8");
+        const fallbackEngine = createSyncEngine({
+          dataDir: path.join(dir, "settings-data"),
+          magpieConfigDir: magpieDir,
+          now: () => Date.parse("2026-11-28T03:00:00Z"),
+          env: {},
+        });
+        const [first, second] = await Promise.all([fallbackEngine.ingestLocal(), fallbackEngine.ingestLocal()]);
+        assert.equal(first.ok, true);
+        assert.equal(second, first, "concurrent ingests must share the single-flight promise");
+        assert.ok(gatewayHits.length > 0);
+      } finally {
+        await new Promise((resolve) => gateway.close(resolve));
+      }
+
+      // Unreachable gateway: no local data means "error", existing data means "stale".
+      const failing = createSyncEngine({
+        dataDir: path.join(dir, "empty-data"),
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:1",
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        env: {},
+      });
+      const emptyFailure = await failing.ingestLocal();
+      assert.equal(emptyFailure.ok, false);
+      assert.equal((await failing.getSummary()).devices[0].status, "error");
+
+      await fs.mkdir(getConfigPaths(path.join(dir, "stale-data")).localMonthsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(getConfigPaths(path.join(dir, "stale-data")).localMonthsDir, "2026-11.json"),
+        JSON.stringify({ schemaVersion: 1, month: "2026-11", rows: {} }),
+        "utf8",
+      );
+      const stale = createSyncEngine({
+        dataDir: path.join(dir, "stale-data"),
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:1",
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        env: {},
+      });
+      const staleFailure = await stale.ingestLocal();
+      assert.equal(staleFailure.ok, false);
+      assert.equal((await stale.getSummary()).devices[0].status, "stale");
+    });
+  });
+
+  it("records redacted push verification and publish failures in state", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      const token = "github_pat_redactme1234567890";
+      await seedRelayConfig(dataDir, token);
+      const paths = getConfigPaths(dataDir);
+
+      const verifyFailure = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory({
+          verifyPrivateRepo: async () => {
+            const error = new Error(`public repo refused for ${token}`);
+            error.code = "PUBLIC_REPO_REFUSED";
+            throw error;
+          },
+        }),
+      });
+      const verified = await verifyFailure.pushLocal({ force: true, skipIngest: true });
+      assert.equal(verified.ok, false);
+      assert.equal(verified.code, "PUBLIC_REPO_REFUSED");
+      assert.equal(verified.error.includes(token), false);
+      let state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPushError.includes("[REDACTED]"));
+      assert.ok(state.lastPushAttemptAt);
+
+      const publishFailure = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory({
+          publishDevice: async () => {
+            const error = new Error(`conflict while writing ${token}`);
+            error.code = "GITHUB_CONFLICT";
+            throw error;
+          },
+        }),
+      });
+      const published = await publishFailure.pushLocal({ force: true, skipIngest: true });
+      assert.equal(published.ok, false);
+      assert.equal(published.code, "GITHUB_CONFLICT");
+      assert.equal(published.error.includes(token), false);
+      state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.equal(state.lastPushError.includes(token), false);
+    });
+  });
+
+  it("rejects invalid remote device ids and treats non-ok month fetches as device failures", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const brokenSnapshot = buildMonthlySnapshot({
+        deviceId: "bbbbbbbbbbbbbbbb",
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "broken_1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 10,
+          out: 5,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.001,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 1,
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({
+        deviceId: "bbbbbbbbbbbbbbbb",
+        displayName: "Broken",
+        revision: 1,
+        snapshots: [brokenSnapshot],
+      });
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({
+            deviceIds: ["NOT-A-DEVICE", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"],
+            target,
+          }),
+          fetchDeviceManifest: async (deviceId) => (
+            deviceId === "aaaaaaaaaaaaaaaa"
+              ? { status: "missing" }
+              : { status: "ok", manifest, etag: '"bbb"' }
+          ),
+          fetchDeviceMonth: async () => ({ status: "not_modified" }),
+        })),
+      });
+
+      const result = await engine.pullRemote();
+      assert.equal(result.ok, false);
+      assert.equal(result.devices["NOT-A-DEVICE"].error, "Invalid remote device ID.");
+      assert.equal(result.devices["aaaaaaaaaaaaaaaa"].status, "empty");
+      assert.equal(result.devices["bbbbbbbbbbbbbbbb"].ok, false);
+      assert.match(result.devices["bbbbbbbbbbbbbbbb"].error, /Unexpected response fetching/);
+
+      const state = JSON.parse(await fs.readFile(getConfigPaths(dataDir).stateFile, "utf8"));
+      assert.equal(state.lastPullError, "One or more remote devices failed to refresh.");
+    });
+  });
+
+  it("isolates worker rejections so one device cannot reject the whole pull", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      let calls = 0;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => {
+          calls += 1;
+          // First call happens inside the per-device worker while building the
+          // attempt timestamp; an invalid date must reject only that worker.
+          return calls === 1 ? Number.NaN : Date.parse("2026-11-28T03:00:00Z");
+        },
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: ["aaaaaaaaaaaaaaaa"], target }),
+        })),
+      });
+
+      const result = await engine.pullRemote();
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.devices, {});
+    });
+  });
+
+  it("recovers from 304 self-healing, missing manifests, and every corrupt cache shape", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const snapshotV1 = buildMonthlySnapshot({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "remote_a_1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 50,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 1,
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const snapshotV2 = buildMonthlySnapshot({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "remote_a_1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 200,
+          out: 100,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.02,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 2,
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifestV1 = buildDeviceManifest({ deviceId: "aaaaaaaaaaaaaaaa", displayName: "Remote A", revision: 1, snapshots: [snapshotV1] });
+      const manifestV2 = buildDeviceManifest({ deviceId: "aaaaaaaaaaaaaaaa", displayName: "Remote A", revision: 2, snapshots: [snapshotV2] });
+
+      let manifestMode = "v1";
+      let monthMode = "v1";
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: ["aaaaaaaaaaaaaaaa"], target }),
+          fetchDeviceManifest: async () => {
+            if (manifestMode === "missing") {
+              return { status: "missing" };
+            }
+            if (manifestMode === "not_modified") {
+              return { status: "not_modified", etag: '"v1"' };
+            }
+            return { status: "ok", manifest: manifestMode === "v2" ? manifestV2 : manifestV1, etag: `"${manifestMode}"` };
+          },
+          fetchDeviceMonth: async () => {
+            if (monthMode === "not_modified") {
+              return { status: "not_modified", etag: '"month"' };
+            }
+            if (monthMode === "explode") {
+              throw new Error("cached snapshot should have been reused");
+            }
+            return { status: "ok", snapshot: monthMode === "v2" ? snapshotV2 : snapshotV1 };
+          },
+        })),
+      });
+
+      const initial = await engine.pullRemote();
+      assert.equal(initial.ok, true);
+      assert.deepEqual(initial.devices["aaaaaaaaaaaaaaaa"].downloadedMonths, ["2026-10"]);
+
+      manifestMode = "not_modified";
+      const unchanged = await engine.pullRemote();
+      assert.equal(unchanged.devices["aaaaaaaaaaaaaaaa"].notModified, true);
+
+      // Same manifest hash but no 304: the committed month must be reused without refetching.
+      manifestMode = "v1";
+      monthMode = "explode";
+      const reused = await engine.pullRemote();
+      assert.deepEqual(reused.devices["aaaaaaaaaaaaaaaa"].downloadedMonths, []);
+      assert.equal(reused.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+
+      manifestMode = "v2";
+      monthMode = "not_modified";
+      const brokenMonth = await engine.pullRemote();
+      assert.equal(brokenMonth.ok, false);
+      assert.equal(brokenMonth.devices["aaaaaaaaaaaaaaaa"].status, "stale");
+
+      manifestMode = "missing";
+      monthMode = "v1";
+      const missingManifest = await engine.pullRemote();
+      assert.equal(missingManifest.devices["aaaaaaaaaaaaaaaa"].ok, true);
+      assert.equal(missingManifest.devices["aaaaaaaaaaaaaaaa"].status, "stale");
+
+      const remoteRoot = getConfigPaths(dataDir).remoteCacheDir;
+      const [targetKey] = await fs.readdir(remoteRoot);
+      const deviceDir = path.join(remoteRoot, targetKey, "aaaaaaaaaaaaaaaa");
+      const pointerPath = path.join(deviceDir, "current.json");
+      const generationsDir = path.join(deviceDir, "generations");
+      const statePath = getConfigPaths(dataDir).stateFile;
+
+      const statusOf = async () => {
+        const summary = await engine.getSummary({ todayDay: "2026-11-28" });
+        return summary.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa");
+      };
+      let device;
+
+      // Metadata without a status but a committed generation reports the cache status.
+      const metaState = JSON.parse(await fs.readFile(statePath, "utf8"));
+      metaState.remoteTargets[targetKey].devices = { aaaaaaaaaaaaaaaa: { displayName: "Meta Only" } };
+      await fs.writeFile(statePath, JSON.stringify(metaState), "utf8");
+      device = await statusOf();
+      assert.equal(device.status, "ok");
+      assert.equal(device.displayName, "Remote A");
+
+      // Valid cache with no cached ETag: the request must drop If-None-Match and reuse months.
+      manifestMode = "v1";
+      monthMode = "explode";
+      const noMetaPull = await engine.pullRemote();
+      assert.deepEqual(noMetaPull.devices["aaaaaaaaaaaaaaaa"].downloadedMonths, []);
+
+      // Corrupt pointer JSON while the last pull left the device healthy.
+      await fs.writeFile(pointerPath, "{corrupt", "utf8");
+      device = await statusOf();
+      assert.equal(device.status, "ok");
+      assert.equal(device.lastError, "Cached generation pointer is unreadable.");
+
+      // Missing pointer while a directory still exists: metadata-less device is "empty".
+      await fs.unlink(pointerPath);
+      const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+      state.remoteTargets[targetKey].devices = {};
+      await fs.writeFile(statePath, JSON.stringify(state), "utf8");
+      device = await statusOf();
+      assert.equal(device.status, "empty");
+      assert.equal(device.displayName, "aaaaaaaaaaaaaaaa");
+
+      // Invalid generation id.
+      await fs.writeFile(pointerPath, JSON.stringify({ generation: "!" }), "utf8");
+      device = await statusOf();
+      assert.equal(device.status, "error");
+
+      // Pointer without any generation field exercises the empty-string fallback.
+      await fs.writeFile(pointerPath, JSON.stringify({}), "utf8");
+      device = await statusOf();
+      assert.equal(device.status, "error");
+      assert.equal(device.lastError, "Cached generation pointer is unreadable.");
+
+      // Valid pointer but a non-object manifest.
+      await fs.writeFile(pointerPath, JSON.stringify({ generation: "g_fake1" }), "utf8");
+      await fs.mkdir(path.join(generationsDir, "g_fake1"), { recursive: true });
+      await fs.writeFile(path.join(generationsDir, "g_fake1", "manifest.json"), "5", "utf8");
+      device = await statusOf();
+      assert.equal(device.lastError, "Cached manifest has an invalid structure.");
+
+      // Invalid month key in the cached manifest.
+      await fs.writeFile(
+        path.join(generationsDir, "g_fake1", "manifest.json"),
+        JSON.stringify({ schemaVersion: 1, deviceId: "aaaaaaaaaaaaaaaa", months: { "2026-13": { sha256: "a".repeat(64) } } }),
+        "utf8",
+      );
+      device = await statusOf();
+      assert.match(device.lastError, /invalid month/);
+
+      // Month file present but fails integrity verification.
+      await fs.writeFile(
+        path.join(generationsDir, "g_fake1", "manifest.json"),
+        JSON.stringify({ schemaVersion: 1, deviceId: "aaaaaaaaaaaaaaaa", months: { "2026-10": { sha256: "0".repeat(64) } } }),
+        "utf8",
+      );
+      await fs.writeFile(path.join(generationsDir, "g_fake1", "2026-10.json"), JSON.stringify(snapshotV1), "utf8");
+      device = await statusOf();
+      assert.match(device.lastError, /integrity verification/);
+
+      // Pointer to a generation whose manifest file does not exist.
+      await fs.writeFile(pointerPath, JSON.stringify({ generation: "g_missing1" }), "utf8");
+      device = await statusOf();
+      assert.equal(device.lastError, "Cached manifest is missing or unreadable.");
+
+      // A committed generation without a timestamp and without cached metadata
+      // reports a null lastSyncedAt.
+      const nullSyncDir = path.join(remoteRoot, targetKey, "dddddddddddddddd");
+      await fs.mkdir(path.join(nullSyncDir, "generations", "g_null1"), { recursive: true });
+      await fs.writeFile(path.join(nullSyncDir, "current.json"), JSON.stringify({ generation: "g_null1" }), "utf8");
+      await fs.writeFile(
+        path.join(nullSyncDir, "generations", "g_null1", "manifest.json"),
+        JSON.stringify({ schemaVersion: 1, deviceId: "dddddddddddddddd", months: {} }),
+        "utf8",
+      );
+      const nullSyncSummary = await engine.getSummary({ todayDay: "2026-11-28" });
+      const nullSync = nullSyncSummary.devices.find((entry) => entry.deviceId === "dddddddddddddddd");
+      assert.ok(nullSync);
+      assert.equal(nullSync.lastSyncedAt, null);
+
+      // A target cache path that is a file is a hard readdir failure, not an empty cache.
+      await fs.rm(path.join(remoteRoot, targetKey), { recursive: true, force: true });
+      await fs.writeFile(path.join(remoteRoot, targetKey), "not a directory", "utf8");
+      await assert.rejects(() => engine.getSummary({ todayDay: "2026-11-28" }), (error) => error.code === "ENOTDIR");
+    });
+  });
+
+  it("marks previously synced devices stale when the remote listing fails", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const snapshot = buildMonthlySnapshot({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "list_a_1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 10,
+          out: 5,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.001,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 1,
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({ deviceId: "aaaaaaaaaaaaaaaa", displayName: "Listed", revision: 1, snapshots: [snapshot] });
+
+      let failList = false;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => {
+            if (failList) {
+              const error = new Error("listing failed");
+              error.code = "REMOTE_LIST_FAILED";
+              throw error;
+            }
+            return { deviceIds: ["aaaaaaaaaaaaaaaa"], target };
+          },
+          fetchDeviceManifest: async () => ({ status: "ok", manifest, etag: '"listed"' }),
+          fetchDeviceMonth: async () => ({ status: "ok", snapshot }),
+        })),
+      });
+
+      const initial = await engine.pullRemote();
+      assert.equal(initial.ok, true);
+      assert.equal(initial.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+
+      failList = true;
+      const failed = await engine.pullRemote();
+      assert.equal(failed.ok, false);
+      assert.equal(failed.code, "REMOTE_LIST_FAILED");
+      assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "stale");
+
+      const state = JSON.parse(await fs.readFile(getConfigPaths(dataDir).stateFile, "utf8"));
+      assert.equal(state.lastPullError, "listing failed");
+    });
+  });
+
+  it("returns null for an in-flight debounced push and never throws on unexpected failures", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory(),
+      });
+
+      const inFlight = engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(engine.scheduleDebouncedPush(), null);
+      const pushed = await inFlight;
+      assert.equal(pushed.ok, true);
+
+      // Corruption that escapes the push guards must be swallowed by the hook path.
+      await fs.writeFile(getConfigPaths(dataDir).configFile, "{corrupt", "utf8");
+      const guarded = await engine.scheduleDebouncedPush();
+      assert.deepEqual(guarded, { ok: false, skipped: false, reason: "unexpected_error" });
+    });
+  });
+  it("reads missing state as empty and rejects corrupted state before pushing", async () => {    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "9999999999999999", name: "State Probe" }),
+        "utf8",
+      );
+      await seedRelayConfig(dataDir);
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory(),
+      });
+      const paths = getConfigPaths(dataDir);
+
+      // No state.json yet: device identity comes from Magpie so nothing is written
+      // before the strict state read, which must treat absence as empty.
+      const missing = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(missing.ok, true);
+
+      await fs.writeFile(paths.stateFile, "{corrupt", "utf8");
+      await assert.rejects(
+        () => engine.pushLocal({ force: true, skipIngest: true }),
+        /Failed to read plugin state .*PARSE_ERROR/,
+      );
+
+      await fs.writeFile(paths.stateFile, "[]", "utf8");
+      await assert.rejects(
+        () => engine.pushLocal({ force: true, skipIngest: true }),
+        /must be a JSON object/,
+      );
+    });
+  });
+
+  it("falls back through push, target, and listing error branches", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const emptyTarget = createStubStoreFactory((target) => ({
+        verifyPrivateRepo: async () => ({ ...target, repoId: "", repo: "", branch: "", prefix: "" }),
+        publishDevice: async () => {
+          throw "plain publish failure";
+        },
+      }));
+      const pushEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: emptyTarget,
+      });
+      const pushed = await pushEngine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.code, "PUSH_FAILED");
+      assert.equal(pushed.error, "plain publish failure");
+
+      const verifyPlain = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory({
+          verifyPrivateRepo: async () => {
+            throw "plain verify failure";
+          },
+        }),
+      });
+      const verified = await verifyPlain.pushLocal({ force: true, skipIngest: true });
+      assert.equal(verified.ok, false);
+      assert.equal(verified.code, "PUSH_FAILED");
+      assert.equal(verified.error, "plain verify failure");
+
+      const nullFailure = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory({
+          verifyPrivateRepo: async () => {
+            throw null;
+          },
+        }),
+      });
+      const nullVerified = await nullFailure.pushLocal({ force: true, skipIngest: true });
+      assert.equal(nullVerified.ok, false);
+      assert.equal(nullVerified.error, "Unknown error");
+
+      // Push with ingestion enabled surfaces the local ingest failure shape.
+      const ingestFailure = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:1",
+        env: {},
+        storeFactory: createStubStoreFactory(),
+      });
+      const ingestPush = await ingestFailure.pushLocal({ force: true });
+      assert.equal(ingestPush.ok, false);
+      assert.equal(ingestPush.reason, "local_ingest_failed");
+
+      const refreshed = await ingestFailure.refresh({ push: true, pull: false });
+      assert.equal(refreshed.push.ok, false);
+      assert.equal(refreshed.push.reason, "local_ingest_failed");
+      assert.equal(refreshed.pull.skipped, true);
+
+      // Listing failure with no known target must not invent remote target state.
+      const listFailure = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => {
+            throw "listing unavailable";
+          },
+        })),
+      });
+      const failedPull = await listFailure.pullRemote();
+      assert.equal(failedPull.ok, false);
+      assert.equal(failedPull.code, "REMOTE_LIST_FAILED");
+      assert.deepEqual(failedPull.devices, {});
+      const failedState = JSON.parse(await fs.readFile(getConfigPaths(dataDir).stateFile, "utf8"));
+      assert.equal(failedState.remoteTargets, undefined);
+    });
+  });
+
+  it("handles remote devices without cached generations, display names, or months", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "9999999999999999", name: "Self Node" }),
+        "utf8",
+      );
+      await seedRelayConfig(dataDir);
+
+      let failList = false;
+      let notModified = false;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => {
+            if (failList) {
+              throw "listing broke";
+            }
+            return {
+              deviceIds: [
+                "9999999999999999",
+                "aaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbb",
+                "cccccccccccccccc",
+                "dddddddddddddddd",
+                "eeeeeeeeeeeeeeee",
+              ],
+              target: { ...target, repoId: "", repo: "owner/stub-repo", branch: "", prefix: "" },
+            };
+          },
+          fetchDeviceManifest: async (deviceId) => {
+            if (notModified && deviceId === "aaaaaaaaaaaaaaaa") {
+              return { status: "not_modified" };
+            }
+            if (deviceId === "aaaaaaaaaaaaaaaa") {
+              return {
+                status: "ok",
+                manifest: { schemaVersion: 1, deviceId, updatedAt: "2026-11-02T00:00:00.000Z", months: {} },
+              };
+            }
+            if (deviceId === "bbbbbbbbbbbbbbbb") {
+              return { status: "ok", manifest: { schemaVersion: 1, deviceId } };
+            }
+            if (deviceId === "cccccccccccccccc") {
+              return { status: "not_modified" };
+            }
+            if (deviceId === "eeeeeeeeeeeeeeee") {
+              throw new Error("manifest fetch exploded");
+            }
+            return { status: "missing" };
+          },
+          fetchDeviceMonth: async () => {
+            throw new Error("month fetch must not run without manifest months");
+          },
+        })),
+      });
+
+      const first = await engine.pullRemote();
+      assert.equal(first.ok, false, "an unfetchable cached generation is a device failure");
+      assert.equal(first.devices["9999999999999999"], undefined, "self device must be filtered out");
+      assert.deepEqual(first.devices["aaaaaaaaaaaaaaaa"].downloadedMonths, []);
+      assert.equal(first.devices["bbbbbbbbbbbbbbbb"].status, "ok");
+      assert.equal(first.devices["cccccccccccccccc"].ok, false);
+      assert.equal(first.devices["dddddddddddddddd"].status, "empty");
+      assert.equal(first.devices["eeeeeeeeeeeeeeee"].ok, false);
+
+      // A follow-up pull reuses the metadata display name when the manifest omits it.
+      const repeat = await engine.pullRemote();
+      assert.equal(repeat.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+
+      // Drop cached metadata, then accept a 304: the display name falls back to the id.
+      const dropStatePath = getConfigPaths(dataDir).stateFile;
+      const dropState = JSON.parse(await fs.readFile(dropStatePath, "utf8"));
+      delete dropState.remoteTargets;
+      await fs.writeFile(dropStatePath, JSON.stringify(dropState), "utf8");
+      notModified = true;
+      const bareNotModified = await engine.pullRemote();
+      assert.equal(bareNotModified.devices["aaaaaaaaaaaaaaaa"].notModified, true);
+      assert.equal(bareNotModified.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+
+      // A second 304 now reuses the cached metadata display name.
+      const namedNotModified = await engine.pullRemote();
+      assert.equal(namedNotModified.devices["aaaaaaaaaaaaaaaa"].notModified, true);
+      assert.equal(namedNotModified.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+
+      // A cached manifest without a display name falls back to the device id.
+      const summary = await engine.getSummary({ todayDay: "2026-11-28" });
+      const aaaa = summary.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa");
+      assert.equal(aaaa.displayName, "aaaaaaaaaaaaaaaa");
+      assert.equal(aaaa.status, "ok");
+
+      // A listing failure after a successful pull marks devices with and without a
+      // sync timestamp as "stale" and "error" respectively.
+      const statePath = getConfigPaths(dataDir).stateFile;
+      const readState = async () => JSON.parse(await fs.readFile(statePath, "utf8"));
+      const writeState = async (value) => fs.writeFile(statePath, JSON.stringify(value), "utf8");
+
+      failList = true;
+      const failed = await engine.pullRemote();
+      assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "stale");
+      assert.equal(failed.devices["dddddddddddddddd"].status, "error");
+
+      // Known target with an empty remote-targets map.
+      let state = await readState();
+      state.remoteTargets = {};
+      await writeState(state);
+      const emptyTargets = await engine.pullRemote();
+      assert.deepEqual(emptyTargets.devices, {});
+
+      // Known scope target with a remote-targets map that lacks this target entry.
+      state = await readState();
+      state.remoteTargets = {};
+      await writeState(state);
+      const orphaned = await engine.getSummary({ todayDay: "2026-11-28" });
+      assert.equal(
+        orphaned.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa").displayName,
+        "aaaaaaaaaaaaaaaa",
+      );
+
+      // Known target with no remote-targets map at all.
+      state = await readState();
+      delete state.remoteTargets;
+      await writeState(state);
+      const noMetaFailure = await engine.pullRemote();
+      assert.deepEqual(noMetaFailure.devices, {});
+      assert.equal(noMetaFailure.ok, false);
+
+      const targetKey = Object.values(state.scopeTargetMap)[0];
+
+      // Metadata-less summary: the cache directory still supplies candidates.
+      const metaLess = await engine.getSummary({ todayDay: "2026-11-28" });
+      const metaLessDevice = metaLess.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa");
+      assert.equal(metaLessDevice.status, "empty");
+      assert.equal(metaLessDevice.displayName, "aaaaaaaaaaaaaaaa");
+      assert.equal(metaLessDevice.lastSyncedAt, "2026-11-02T00:00:00.000Z");
+      const metaLessBbbb = metaLess.devices.find((device) => device.deviceId === "bbbbbbbbbbbbbbbb");
+      assert.ok(metaLessBbbb, "the month-less committed generation must still be listed");
+      assert.equal(metaLessBbbb.lastSyncedAt, null);
+
+      // Cached metadata without a sync timestamp keeps its display name.
+      state = await readState();
+      state.remoteTargets = { [targetKey]: { devices: { aaaaaaaaaaaaaaaa: { displayName: "Meta Name" } } } };
+      await writeState(state);
+      const named = await engine.getSummary({ todayDay: "2026-11-28" });
+      const namedDevice = named.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa");
+      assert.equal(namedDevice.displayName, "Meta Name");
+      assert.equal(namedDevice.lastSyncedAt, "2026-11-02T00:00:00.000Z");
+
+      // Cached metadata with a sync timestamp wins over the manifest timestamp.
+      state = await readState();
+      state.remoteTargets[targetKey].devices.aaaaaaaaaaaaaaaa = {
+        displayName: "Meta Name",
+        lastSyncedAt: "2026-11-05T00:00:00.000Z",
+      };
+      await writeState(state);
+      const synced = await engine.getSummary({ todayDay: "2026-11-28" });
+      assert.equal(
+        synced.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa").lastSyncedAt,
+        "2026-11-05T00:00:00.000Z",
+      );
+
+      // Removing the scope mapping hides all remote devices from summaries.
+      state = await readState();
+      delete state.scopeTargetMap;
+      await writeState(state);
+      const noTarget = await engine.getSummary({ todayDay: "2026-11-28" });
+      assert.deepEqual(noTarget.devices.map((device) => device.deviceId), ["9999999999999999"]);
+    });
+  });
+
+  it("resolves connection overrides and reports store construction failures", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir, "ghp_stored_token");
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: (options) => ({
+          testConnection: async () => ({
+            ok: true,
+            repo: options.repo,
+            branch: options.branch,
+            prefix: options.prefix,
+            token: options.token,
+          }),
+        }),
+      });
+
+      const explicit = await engine.testConnection({
+        repo: "owner/explicit",
+        branch: "dev",
+        prefix: "custom",
+        token: "ghp_override_token",
+      });
+      assert.equal(explicit.repo, "owner/explicit");
+      assert.equal(explicit.branch, "dev");
+      assert.equal(explicit.prefix, "custom");
+      assert.equal(explicit.token, "ghp_override_token");
+
+      const defaults = await engine.testConnection({});
+      assert.equal(defaults.repo, "owner/stub-repo");
+      assert.equal(defaults.prefix, "devices");
+      assert.equal(defaults.token, "ghp_stored_token");
+
+      const blankToken = await engine.testConnection({ token: "   " });
+      assert.equal(blankToken.token, "ghp_stored_token");
+
+      const broken = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: () => {
+          throw new Error("store construction failed");
+        },
+      });
+      const failed = await broken.testConnection({ token: "ghp_override_token" });
+      assert.equal(failed.ok, false);
+      assert.equal(failed.code, "CONNECTION_FAILED");
+      assert.equal(failed.error, "store construction failed");
+
+      const coded = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        storeFactory: () => {
+          const error = new Error("coded failure");
+          error.code = "CUSTOM_CODE";
+          throw error;
+        },
+      });
+      const codedResult = await coded.testConnection({});
+      assert.equal(codedResult.code, "CUSTOM_CODE");
+      assert.equal(codedResult.error, "coded failure");
+    });
+  });
+
+  it("ignores pruning failures and failed staging cleanup", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const snapshot = buildMonthlySnapshot({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "prune_1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 10,
+          out: 5,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.001,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 1,
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({ deviceId: "aaaaaaaaaaaaaaaa", displayName: "Pruned", revision: 1, snapshots: [snapshot] });
+      const remoteRoot = getConfigPaths(dataDir).remoteCacheDir;
+      let readOnlyDir = null;
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: ["aaaaaaaaaaaaaaaa"], target }),
+          fetchDeviceManifest: async () => ({ status: "ok", manifest, etag: '"prune"' }),
+          fetchDeviceMonth: async () => {
+            const [targetKey] = await fs.readdir(remoteRoot);
+            const generationsDir = path.join(remoteRoot, targetKey, "aaaaaaaaaaaaaaaa", "generations");
+            readOnlyDir = path.join(generationsDir, "g_old1");
+            await fs.mkdir(readOnlyDir, { recursive: true });
+            await fs.writeFile(path.join(readOnlyDir, "old.json"), "{}", "utf8");
+            await fs.chmod(readOnlyDir, 0o500);
+            return { status: "ok", snapshot };
+          },
+        })),
+      });
+
+      try {
+        const pulled = await engine.pullRemote();
+        assert.equal(pulled.ok, true);
+        assert.equal(pulled.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+      } finally {
+        if (readOnlyDir) {
+          await fs.chmod(readOnlyDir, 0o700).catch(() => {});
+        }
+      }
+
+      // A staging directory that cannot be removed must not mask the pull failure.
+      const dataDirTwo = path.join(dir, "plugin-data-two");
+      await seedRelayConfig(dataDirTwo);
+      const remoteRootTwo = getConfigPaths(dataDirTwo).remoteCacheDir;
+      let lockedGenerations = null;
+
+      const failing = createSyncEngine({
+        dataDir: dataDirTwo,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: ["aaaaaaaaaaaaaaaa"], target }),
+          fetchDeviceManifest: async () => ({ status: "ok", manifest, etag: '"broken"' }),
+          fetchDeviceMonth: async () => {
+            const [targetKey] = await fs.readdir(remoteRootTwo);
+            lockedGenerations = path.join(remoteRootTwo, targetKey, "aaaaaaaaaaaaaaaa", "generations");
+            for (const entry of await fs.readdir(lockedGenerations)) {
+              const genDir = path.join(lockedGenerations, entry);
+              await fs.writeFile(path.join(genDir, "blocker.json"), "{}", "utf8");
+              await fs.chmod(genDir, 0o500);
+            }
+            await fs.chmod(lockedGenerations, 0o500);
+            return { status: "ok", snapshot };
+          },
+        })),
+      });
+
+      try {
+        const failed = await failing.pullRemote();
+        assert.equal(failed.ok, false);
+        assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "error");
+      } finally {
+        if (lockedGenerations) {
+          for (const entry of await fs.readdir(lockedGenerations).catch(() => [])) {
+            await fs.chmod(path.join(lockedGenerations, entry), 0o700).catch(() => {});
+          }
+          await fs.chmod(lockedGenerations, 0o700).catch(() => {});
+        }
+      }
+    });
+  });
+
+  it("shares and resets the process-wide sync engine by resolved data dir", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      resetSharedSyncEngines();
+      try {
+        const first = getSharedSyncEngine({ dataDir, magpieConfigDir: dir, env: {} });
+        const second = getSharedSyncEngine({ dataDir, magpieConfigDir: dir, env: {} });
+        assert.equal(first, second);
+
+        resetSharedSyncEngines();
+        const third = getSharedSyncEngine({ optionDataDir: dataDir, magpieConfigDir: dir, env: {}, homeDir: dir });
+        assert.notEqual(third, first);
+        assert.equal(third.dataDir, first.dataDir);
+      } finally {
+        resetSharedSyncEngines();
+      }
+    });
+  });
 });
+
+async function seedRelayConfig(dataDir, token = "github_pat_stub_token_1234") {
+  await saveConfig(dataDir, {
+    repo: "owner/stub-repo",
+    branch: "work",
+    pushEnabled: true,
+    pushIntervalSec: 300,
+  });
+  await saveGitHubToken(dataDir, token);
+}
+
+function createStubStoreFactory(overrides = {}) {
+  return ({ repo, branch, prefix }) => {
+    const target = {
+      repo,
+      repoId: "repo-id-1",
+      private: true,
+      branch: branch || "main",
+      prefix: prefix || "devices",
+      canPush: true,
+    };
+    const resolved = typeof overrides === "function" ? overrides(target) : overrides;
+    return {
+      verifyPrivateRepo: async () => target,
+      publishDevice: async () => ({ commitSha: "commit-sha", publishedMonths: [] }),
+      listDeviceIds: async () => ({ deviceIds: [], target }),
+      fetchDeviceManifest: async () => ({ status: "missing" }),
+      fetchDeviceMonth: async () => {
+        throw new Error("unexpected month fetch");
+      },
+      testConnection: async () => ({ ok: true, target }),
+      ...resolved,
+    };
+  };
+}

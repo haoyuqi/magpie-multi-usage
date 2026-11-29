@@ -25,11 +25,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Run Node offline test suite
+      - name: Run Node offline test suite with 100% coverage gate
         run: |
           FAKE_HOME=$(mktemp -d)
           trap 'rm -rf "$FAKE_HOME"' EXIT
-          HOME="$FAKE_HOME" node --test test/*.test.mjs .github/scripts/release-notes.test.mjs
+          HOME="$FAKE_HOME" node .github/scripts/coverage-gate.mjs
 
   test-bun:
     name: Test (Bun)

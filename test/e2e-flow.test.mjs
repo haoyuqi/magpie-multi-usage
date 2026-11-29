@@ -220,6 +220,25 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         assert.equal(saveRes.status, 200);
         assert.equal(saveRes.text.includes(secretPat), false);
 
+        // 3b. The non-mutating connection probe accepts the initialized private branch.
+        const connOk = await httpCall({
+          port,
+          method: "POST",
+          reqPath: "/api/test-connection",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "owner/private-stats",
+            branch: "main",
+            prefix: "devices",
+            githubToken: secretPat,
+          }),
+        });
+        assert.equal(connOk.status, 200);
+        const connBody = JSON.parse(connOk.text);
+        assert.equal(connBody.ok, true);
+        assert.equal(connBody.branch, "main");
+        assert.equal(connOk.text.includes(secretPat), false);
+
         // 4. First refresh publishes local usage atomically and pulls Device B.
         const ref1 = await httpCall({
           port,
@@ -505,5 +524,127 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         await server.close();
       }
     });
+  });
+});
+
+describe("fake GitHub relay helper", () => {
+  it("rejects bad credentials, unknown repos, unknown refs, and unsupported routes", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: "helper-token",
+      repos: {
+        "owner/private": { id: 7 },
+        "owner/uninitialized": { id: 8, branchExists: false },
+      },
+    });
+    const base = await fake.listen();
+    const auth = { authorization: "Bearer helper-token" };
+    try {
+      // Default repo metadata is private and seeded lazily.
+      const created = fake.ensureRepo("owner/lazy");
+      assert.equal(created.private, true);
+      assert.throws(() => fake.seedFile("owner/unknown", "devices/a.json", {}), /Unknown fake repo/);
+
+      const plain = fake.seedFile("owner/private", "notes/plain.txt", "plain text");
+      assert.equal(typeof plain.sha, "string");
+
+      let res = await fetch(`${base}/repos/owner/private`);
+      assert.equal(res.status, 401);
+      assert.equal((await res.json()).message, "Bad credentials");
+
+      res = await fetch(`${base}/not-a-repository`, { headers: auth });
+      assert.equal(res.status, 404);
+
+      res = await fetch(`${base}/repos/owner/missing`, { headers: auth });
+      assert.equal(res.status, 404);
+
+      res = await fetch(`${base}/repos/owner/private/git/commits/deadbeef`, { headers: auth });
+      assert.equal(res.status, 404);
+      assert.equal((await res.json()).message, "Commit not found");
+
+      res = await fetch(`${base}/repos/owner/uninitialized/git/ref/heads/main`, { headers: auth });
+      assert.equal(res.status, 404);
+      assert.equal((await res.json()).message, "Reference not found");
+
+      res = await fetch(`${base}/repos/owner/private/git/ref/heads/release`, { headers: auth });
+      assert.equal(res.status, 404);
+
+      // A repo sub-resource that matches no handler falls through to 404.
+      res = await fetch(`${base}/repos/owner/private/git/ref/tags/v1`, { headers: auth });
+      assert.equal(res.status, 404);
+      assert.equal((await res.json()).message, "Not Found");
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("supports plain blobs, tree deletions, parentless commits, and CAS ref updates", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: "helper-token",
+      repos: { "owner/private": { id: 7 } },
+    });
+    const base = await fake.listen();
+    const auth = { authorization: "Bearer helper-token", "content-type": "application/json" };
+    try {
+      let res = await fetch(`${base}/repos/owner/private/git/blobs`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ content: "hello blob", encoding: "utf-8" }),
+      });
+      assert.equal(res.status, 201);
+      const blob = await res.json();
+
+      // Missing base_tree and tree array fall back to the current file map.
+      res = await fetch(`${base}/repos/owner/private/git/trees`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 201);
+
+      res = await fetch(`${base}/repos/owner/private/git/trees`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          base_tree: "does-not-exist",
+          tree: [
+            { path: "devices/a.json", sha: blob.sha },
+            { path: "devices/old.json", sha: null },
+            { path: "devices/unknown.json", sha: "deadbeef" },
+          ],
+        }),
+      });
+      assert.equal(res.status, 201);
+      const tree = await res.json();
+
+      res = await fetch(`${base}/repos/owner/private/git/commits`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ tree: tree.sha, message: "helper commit" }),
+      });
+      assert.equal(res.status, 201);
+      const commit = await res.json();
+
+      res = await fetch(`${base}/repos/owner/private/git/refs/heads/main`, {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ sha: "does-not-exist", force: false }),
+      });
+      assert.equal(res.status, 422);
+      assert.equal((await res.json()).message, "Invalid commit SHA");
+
+      res = await fetch(`${base}/repos/owner/private/git/refs/heads/main`, {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ sha: commit.sha, force: false }),
+      });
+      assert.equal(res.status, 200);
+
+      res = await fetch(`${base}/repos/owner/private/contents/devices/a.json`, { headers: auth });
+      assert.equal(res.status, 200);
+      const contents = await res.json();
+      assert.equal(Buffer.from(contents.content, "base64").toString("utf8"), "hello blob");
+    } finally {
+      await fake.close();
+    }
   });
 });

@@ -7,8 +7,11 @@ import {
   buildMonthlySnapshot,
   computeCacheHitRatio,
   computeMonthContentHash,
+  formatLocalDateParts,
+  getDateRangeBounds,
   isErrorRow,
   isValidCalendarDay,
+  isValidCalendarMonth,
   normalizeFeedRow,
 } from "../src/aggregator.mjs";
 
@@ -285,5 +288,358 @@ describe("aggregator", () => {
     assert.equal(filtered.totals.calls, 1);
     assert.equal(filtered.totals.totalTokens, 1150);
     assert.equal(filtered.topAgents[0].name, "codex");
+  });
+
+  it("rejects malformed feed rows, invalid metrics, statuses, and timestamps", () => {
+    assert.equal(isValidCalendarDay(20261128), false);
+    assert.equal(isValidCalendarDay("2026-1-01"), false);
+    assert.equal(isValidCalendarDay("2026-11-28"), true);
+    assert.equal(isValidCalendarMonth(202611), false);
+    assert.equal(isValidCalendarMonth("2026-13"), false);
+    assert.equal(isValidCalendarMonth("2026-00"), false);
+    assert.equal(isValidCalendarMonth("2026-11"), true);
+
+    assert.throws(() => formatLocalDateParts("not-a-timestamp"), (err) => {
+      assert.ok(err instanceof AggregatorError);
+      assert.equal(err.code, "INVALID_TIMESTAMP");
+      return true;
+    });
+
+    for (const invalid of [null, "row", 42, []]) {
+      assert.throws(() => normalizeFeedRow(invalid), (err) => {
+        assert.ok(err instanceof AggregatorError);
+        assert.equal(err.code, "INVALID_ROW");
+        return true;
+      });
+    }
+
+    // Missing or non-string ids.
+    assert.throws(() => normalizeFeedRow({ t: "2026-11-28T00:00:00Z" }), { code: "INVALID_ROW" });
+    assert.throws(() => normalizeFeedRow({ id: 42, t: "2026-11-28T00:00:00Z" }), { code: "INVALID_ROW" });
+    assert.throws(() => normalizeFeedRow({ id: "   ", t: "2026-11-28T00:00:00Z" }), { code: "INVALID_ROW" });
+
+    // Missing timestamp aliases.
+    assert.throws(() => normalizeFeedRow({ id: "no_time" }), { code: "INVALID_ROW" });
+
+    // Negative and non-finite metrics.
+    assert.throws(
+      () => normalizeFeedRow({ id: "neg_in", t: "2026-11-28T00:00:00Z", in: -1 }),
+      { code: "INVALID_METRIC" },
+    );
+    assert.throws(
+      () => normalizeFeedRow({ id: "nan_out", t: "2026-11-28T00:00:00Z", out: "not-a-number" }),
+      { code: "INVALID_METRIC" },
+    );
+
+    // Invalid statuses.
+    for (const status of [-1, 1.5, "not-a-number"]) {
+      assert.throws(
+        () => normalizeFeedRow({ id: "bad_status", t: "2026-11-28T00:00:00Z", status }),
+        { code: "INVALID_ROW" },
+      );
+    }
+  });
+
+  it("fills optional feed fields from aliases and defaults without keeping non-approved data", () => {
+    const minimal = normalizeFeedRow({ id: "minimal", t: "2026-11-28T00:00:00Z" });
+    assert.deepEqual(
+      {
+        input: minimal.in,
+        output: minimal.out,
+        cacheRead: minimal.cacheRead,
+        cacheWrite: minimal.cacheWrite,
+        cost: minimal.cost,
+        status: minimal.status,
+        agent: minimal.agent,
+        provider: minimal.provider,
+        model: minimal.model,
+        via: minimal.via,
+        canceled: minimal.canceled,
+      },
+      {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: 0,
+        status: 200,
+        agent: "unknown",
+        provider: "unknown",
+        model: "unknown",
+        via: "",
+        canceled: false,
+      },
+    );
+    assert.equal("seq" in minimal, false);
+    assert.equal("prompt" in minimal, false);
+
+    const nullStatus = normalizeFeedRow({ id: "null_status", t: "2026-11-28T00:00:00Z", status: null });
+    assert.equal(nullStatus.status, 200);
+
+    // Time alias forms and verbose metric aliases.
+    const aliased = normalizeFeedRow({
+      id: "aliased",
+      time: "2026-11-28T00:00:00Z",
+      input: 10,
+      output: 5,
+      cacheRead: 1,
+      cacheWrite: 2,
+      status: 200,
+      agent: "   ",
+      provider: 42,
+      model: null,
+    }, { timeZone: "UTC" });
+    assert.deepEqual(
+      [aliased.in, aliased.out, aliased.cacheRead, aliased.cacheWrite],
+      [10, 5, 1, 2],
+    );
+    assert.equal(aliased.agent, "unknown");
+    assert.equal(aliased.provider, "unknown");
+    assert.equal(aliased.model, "unknown");
+
+    const timestampAlias = normalizeFeedRow({
+      id: "timestamp_alias",
+      timestamp: "2026-11-28T00:00:00Z",
+      in: "",
+      out: null,
+      cache_read: "",
+      cache_write: 0,
+    }, { timeZone: "UTC" });
+    assert.equal(timestampAlias.day, "2026-11-28");
+    assert.equal(timestampAlias.in, 0);
+    assert.equal(timestampAlias.out, 0);
+
+    const seqRow = normalizeFeedRow({ id: "seq_row", t: "2026-11-28T00:00:00Z", seq: 7 });
+    assert.equal(seqRow.seq, 7);
+
+    const withMonth = normalizeFeedRow({
+      id: "with_month",
+      t: "2026-11-28T00:00:00Z",
+      day: "2026-11-28",
+      month: "2026-11",
+    }, { timeZone: "UTC" });
+    assert.equal(withMonth.month, "2026-11");
+
+    const dateObject = formatLocalDateParts(new Date("2026-11-28T00:00:00Z"), "UTC");
+    assert.equal(dateObject.day, "2026-11-28");
+  });
+
+  it("formats model keys defensively and aggregates sparse or malformed day data", () => {
+    const baseRow = {
+      t: "2026-11-28T00:00:00.000Z",
+      day: "2026-11-28",
+      month: "2026-11",
+      in: 10,
+      out: 5,
+      cacheRead: 1,
+      cacheWrite: 0,
+      cost: 0.5,
+      status: 200,
+      canceled: false,
+      via: "",
+    };
+    const rows = [
+      { ...baseRow, id: "r1", agent: "", provider: "anthropic", model: "" },
+      { ...baseRow, id: "r2", agent: "claude", provider: "", model: "gpt-5" },
+      { ...baseRow, id: "r3", agent: "claude", provider: "anthropic", model: "anthropic/claude-sonnet" },
+      { ...baseRow, id: "r4", agent: "claude", provider: "", model: "" },
+      { ...baseRow, id: "r5", agent: "claude", provider: 42, model: 42 },
+      { ...baseRow, id: "r6", agent: "claude", provider: null, model: "openai/gpt-5" },
+    ];
+    const { snapshot } = buildMonthlySnapshot({ deviceId: "aaaaaaaaaaaaaaaa", month: "2026-11", rows });
+    const day = snapshot.days["2026-11-28"];
+    assert.deepEqual(Object.keys(day.byModel).sort(), [
+      "anthropic/claude-sonnet",
+      "anthropic/unknown",
+      "gpt-5",
+      "openai/gpt-5",
+      "unknown",
+    ]);
+    assert.equal(day.byAgent["unknown"].calls, 1);
+    assert.equal(day.byProvider["unknown"].calls, 3);
+
+    const modelSummary = aggregateDevices({
+      devices: [{ deviceId: "aaaaaaaaaaaaaaaa", months: [snapshot] }],
+      range: "all",
+      todayDay: "2026-11-28",
+    });
+    assert.equal(modelSummary.topModels.length, 5);
+    assert.deepEqual(
+      modelSummary.topModels.map((m) => m.name),
+      ["unknown", "anthropic/claude-sonnet", "anthropic/unknown", "gpt-5", "openai/gpt-5"],
+    );
+
+    // Rows from other months are skipped entirely.
+    const other = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-11",
+      rows: [{ ...baseRow, id: "other", month: "2026-10" }],
+    });
+    assert.equal(Object.keys(other.snapshot.days).length, 0);
+
+    const sparseDevices = [
+      { deviceId: "no-months" },
+      { deviceId: "no-days", months: [{ month: "2026-11" }] },
+      {
+        deviceId: "malformed-days",
+        months: [{
+          month: "2026-11",
+          days: {
+            "not-a-day": { calls: 99 },
+            "2026-11-28": null,
+            "2026-11-27": { calls: 2, errors: 1, byModel: "not-a-map" },
+            "2026-11-26": { byModel: { emptyBucket: {} }, byAgent: { badBucket: null } },
+          },
+        }],
+      },
+    ];
+    const sparse = aggregateDevices({ devices: sparseDevices, range: "all", todayDay: "2026-11-28" });
+    assert.equal(sparse.totals.calls, 2);
+    assert.equal(sparse.totals.errors, 1);
+    const sparseNoMonths = sparse.devices.find((d) => d.deviceId === "no-months");
+    assert.equal(sparseNoMonths.coverage.firstDay, null);
+    assert.equal(sparseNoMonths.totals.totalTokens, 0);
+    assert.equal(sparseNoMonths.status, "empty");
+
+    const futureOnly = aggregateDevices({
+      devices: [{ deviceId: "future", months: [{ month: "2026-11", days: { "2026-11-29": { calls: 4 } } }] }],
+      range: "today",
+      todayDay: "2026-11-28",
+    });
+    assert.equal(futureOnly.totals.calls, 0);
+    assert.equal(futureOnly.devices[0].status, "ok");
+  });
+
+  it("validates snapshot, manifest, and range inputs and sorts device summaries", () => {
+    // Devices without any identifier fall back to safe placeholder names.
+    const anonymous = aggregateDevices({
+      devices: [{ displayName: "   ", months: [] }, { displayName: 42, deviceId: 42, months: [] }],
+      range: "all",
+      todayDay: "2026-11-28",
+    });
+    assert.deepEqual(
+      anonymous.devices.map((d) => ({ deviceId: d.deviceId, displayName: d.displayName })),
+      [
+        { deviceId: "42", displayName: "42" },
+        { deviceId: "", displayName: "unknown" },
+      ],
+    );
+
+    assert.throws(() => buildMonthlySnapshot({ month: "2026-11" }), { code: "INVALID_DEVICE_ID" });
+    assert.throws(() => buildMonthlySnapshot({ deviceId: 42, month: "2026-11" }), { code: "INVALID_DEVICE_ID" });
+    assert.throws(
+      () => buildMonthlySnapshot({ deviceId: "aaaaaaaaaaaaaaaa", month: "2026-13" }),
+      { code: "INVALID_MONTH" },
+    );
+
+    assert.throws(() => buildDeviceManifest({}), { code: "INVALID_DEVICE_ID" });
+    assert.throws(() => buildDeviceManifest({ deviceId: 42 }), { code: "INVALID_DEVICE_ID" });
+
+    const emptyManifest = buildDeviceManifest({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      displayName: "   ",
+      snapshots: [{ month: "2026-11", days: {} }, { month: "2026-10" }],
+    });
+    assert.equal(emptyManifest.displayName, "aaaaaaaaaaaaaaaa");
+    assert.deepEqual(emptyManifest.coverage, { firstDay: null, lastDay: null });
+
+    const zeroCalls = buildDeviceManifest({
+      deviceId: "bbbbbbbbbbbbbbbb",
+      displayName: 42,
+      snapshots: [{ month: "2026-11", days: { "2026-11-28": {} } }],
+    });
+    assert.equal(zeroCalls.displayName, "bbbbbbbbbbbbbbbb");
+    assert.equal(zeroCalls.months["2026-11"].calls, 0);
+
+    const sorted = aggregateDevices({
+      devices: [
+        // Remote first so the comparator sees a local device on the right.
+        { deviceId: "remote-z", displayName: "Zulu", isLocal: false, months: [] },
+        {
+          deviceId: "local",
+          displayName: "Local",
+          isLocal: true,
+          months: [{
+            month: "2026-11",
+            days: { "2026-11-28": { calls: 1, input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } },
+          }],
+        },
+        // Equal totals and equal cost across non-local devices forces the name tiebreak.
+        {
+          deviceId: "remote-a",
+          displayName: "Alpha",
+          months: [{
+            month: "2026-11",
+            days: { "2026-11-28": { calls: 1, input: 10, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } },
+          }],
+        },
+        {
+          deviceId: "remote-b",
+          displayName: "Beta",
+          months: [{
+            month: "2026-11",
+            days: { "2026-11-28": { calls: 1, input: 10, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } },
+          }],
+        },
+      ],
+      range: "all",
+      todayDay: "2026-11-28",
+    });
+    assert.deepEqual(sorted.devices.map((d) => d.displayName), ["Local", "Alpha", "Beta", "Zulu"]);
+    assert.equal(sorted.devices[0].status, "ok");
+    assert.equal(sorted.devices[1].status, "ok");
+  });
+
+  it("rejects unformattable timestamps when the runtime cannot produce calendar parts", () => {
+    const RealDateTimeFormat = Intl.DateTimeFormat;
+    // Failpoint: a formatter that omits year/month/day parts must be rejected
+    // instead of producing an invalid ledger key.
+    Intl.DateTimeFormat = class {
+      formatToParts() {
+        return [];
+      }
+    };
+    try {
+      assert.throws(() => formatLocalDateParts("2026-11-28T00:00:00Z", "UTC"), {
+        code: "INVALID_TIMESTAMP",
+      });
+    } finally {
+      Intl.DateTimeFormat = RealDateTimeFormat;
+    }
+  });
+
+  it("resolves dashboard range bounds and rejects invalid days and ranges", () => {
+    assert.deepEqual(getDateRangeBounds("all", "not-a-day"), { startDay: null, endDay: null });
+    assert.deepEqual(getDateRangeBounds("today", "2026-11-28"), {
+      startDay: "2026-11-28",
+      endDay: "2026-11-28",
+    });
+    assert.deepEqual(getDateRangeBounds("7d", "2026-11-28"), {
+      startDay: "2026-11-22",
+      endDay: "2026-11-28",
+    });
+    assert.deepEqual(getDateRangeBounds("30d", "2026-11-28"), {
+      startDay: "2026-10-30",
+      endDay: "2026-11-28",
+    });
+    assert.throws(() => getDateRangeBounds("7d", "2026-02-31"), { code: "INVALID_DAY" });
+    assert.throws(() => getDateRangeBounds("90d", "2026-11-28"), { code: "INVALID_RANGE" });
+
+    // Failpoint: a broken calendar implementation makes the second date check
+    // inside shiftCalendarDay fail, exercising its defensive INVALID_DAY guard.
+    const RealDate = Date;
+    let utcCalls = 0;
+    class FlakyUtcDate extends RealDate {
+      static UTC(...args) {
+        utcCalls += 1;
+        return utcCalls === 2 ? Number.NaN : RealDate.UTC(...args);
+      }
+    }
+    globalThis.Date = FlakyUtcDate;
+    try {
+      assert.throws(() => getDateRangeBounds("7d", "2026-11-28"), { code: "INVALID_DAY" });
+    } finally {
+      globalThis.Date = RealDate;
+    }
   });
 });
