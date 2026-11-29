@@ -23,6 +23,8 @@ import {
   trendFocusTarget,
   trendLabelEvery,
   trendShowLabel,
+  vendorIconForModel,
+  vendorIconForProvider,
 } from "../src/ui/view-model.mjs";
 
 describe("ui view-model and safety invariants", () => {
@@ -338,6 +340,85 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(trendFocusTarget(-3, "ArrowLeft", 24), 0);
     assert.equal(trendFocusTarget("bad", "End", 24), 23);
     assert.equal(trendFocusTarget(0, "ArrowRight", "24"), 1);
+  });
+
+  it("maps model families and provider names to bundled vendor logos", () => {
+    const modelPairs = [
+      ["claude", "claude-color"],
+      ["gpt", "openai"],
+      ["o1", "openai"],
+      ["o3", "openai"],
+      ["o4", "openai"],
+      ["codex", "openai"],
+      ["gemini", "gemini-color"],
+      ["gemma", "gemini-color"],
+      ["deepseek", "deepseek-color"],
+      ["grok", "xai"],
+      ["kimi", "kimi"],
+      ["moonshot", "kimi"],
+      ["glm", "zhipu-color"],
+      ["qwen", "qwen-color"],
+      ["qwq", "qwen-color"],
+      ["mistral", "mistral-color"],
+      ["codestral", "mistral-color"],
+      ["devstral", "mistral-color"],
+      ["magistral", "mistral-color"],
+      ["minimax", "minimax-color"],
+      ["mimo", "mimocode"],
+      ["xiaomi", "mimocode"],
+      ["step", "stepfun"],
+    ];
+    for (const [prefix, icon] of modelPairs) {
+      assert.equal(vendorIconForModel(prefix), icon, prefix);
+      assert.equal(vendorIconForModel(`${prefix}-chat`), icon, `${prefix}-chat`);
+      assert.equal(vendorIconForModel(prefix.toUpperCase()), icon, prefix.toUpperCase());
+    }
+
+    // Relay ids match the model segment only, cache the last segment, and are
+    // matched case-insensitively.
+    assert.equal(vendorIconForModel("openrouter/claude-3.7"), "claude-color");
+    assert.equal(vendorIconForModel("relay/vendor/DeepSeek-V3"), "deepseek-color");
+    assert.equal(vendorIconForModel("claude-3.7"), "claude-color");
+    assert.equal(vendorIconForModel("unknown-model"), "");
+    assert.equal(vendorIconForModel(""), "");
+    assert.equal(vendorIconForModel(null), "");
+    assert.equal(vendorIconForModel(undefined), "");
+    assert.equal(vendorIconForModel(42), "");
+
+    const providerPairs = [
+      ["anthropic", "claude-color"],
+      ["openai", "openai"],
+      ["google", "gemini-color"],
+      ["deepseek", "deepseek-color"],
+      ["xai", "xai"],
+      ["kimi", "kimi"],
+      ["moonshot", "kimi"],
+      ["zhipu", "zhipu-color"],
+      ["zai", "zhipu-color"],
+      ["qwen", "qwen-color"],
+      ["alibaba", "qwen-color"],
+      ["mistral", "mistral-color"],
+      ["minimax", "minimax-color"],
+      ["xiaomi", "mimocode"],
+      ["stepfun", "stepfun"],
+      ["groq", "groq"],
+      ["openrouter", "openrouter"],
+      ["azure", "azure-color"],
+      ["bedrock", "bedrock-color"],
+    ];
+    for (const [provider, icon] of providerPairs) {
+      assert.equal(vendorIconForProvider(provider), icon, provider);
+      assert.equal(vendorIconForProvider(provider.toUpperCase()), icon, provider.toUpperCase());
+    }
+
+    // Provider lookup is an exact match, never a prefix or prototype hit.
+    assert.equal(vendorIconForProvider("openai-compatible"), "");
+    assert.equal(vendorIconForProvider("anthropic "), "");
+    assert.equal(vendorIconForProvider(""), "");
+    assert.equal(vendorIconForProvider("__proto__"), "");
+    assert.equal(vendorIconForProvider("constructor"), "");
+    assert.equal(vendorIconForProvider(null), "");
+    assert.equal(vendorIconForProvider(42), "");
   });
 
   it("enforces relative ./ paths and safe DOM rendering in src/ui/app.js", async () => {

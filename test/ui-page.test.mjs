@@ -125,9 +125,41 @@ function makeSummary(range) {
       availability: "ok",
       sources: { verified: 2, stale: 0, unknown: 0 },
     },
-    topModels: [],
+    topModels: [
+      {
+        name: "claude-3.7-sonnet",
+        calls: 4,
+        input: 100,
+        output: 50,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 150,
+        cost: 0.02,
+      },
+      {
+        name: "mystery-model",
+        calls: 1,
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: 0.001,
+      },
+    ],
     topAgents: [],
-    topProviders: [],
+    topProviders: [
+      {
+        name: "openrouter",
+        calls: 2,
+        input: 20,
+        output: 10,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 30,
+        cost: 0.004,
+      },
+    ],
     sync: {
       pushEnabled: false,
       repoConfigured: false,
@@ -328,6 +360,23 @@ describe("real dashboard page controller (offline)", () => {
       clickDevice(1);
       await settleUntil(() => bars().length === 24, { message: "device navigation did not recover" });
       assert.equal(deviceTabs()[1].getAttribute("aria-selected"), "true");
+
+      // Known model and provider rows show the bundled vendor logo; an
+      // unknown model name keeps the generic glyph fallback.
+      const breakdownTabs = () => document.getElementById("breakdown-tabs").children;
+      fireEvent(breakdownTabs()[1], "click");
+      const modelRows = document.getElementById("breakdown-list").children;
+      const modelLogo = findByClass(modelRows[0], "vendor-logo");
+      assert.equal(modelLogo.tagName, "IMG");
+      assert.equal(modelLogo.src, "./icons/claude-color.svg");
+      assert.equal(modelLogo.alt, "");
+      assert.equal(modelLogo.className, "vendor-logo");
+      assert.equal(findByClass(modelRows[1], "vendor-logo"), null);
+      assert.equal(findByClass(modelRows[1], "ic").children[0].tagName, "SVG");
+
+      fireEvent(breakdownTabs()[2], "click");
+      const providerRows = document.getElementById("breakdown-list").children;
+      assert.equal(findByClass(providerRows[0], "vendor-logo").src, "./icons/openrouter.svg");
     } finally {
       restoreGlobals();
     }
