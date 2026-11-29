@@ -389,6 +389,20 @@ describe("github-store failpoint matrix", () => {
         (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
       );
 
+      // Fail-closed: a valid response whose private field is missing or null is unknown,
+      // not private, and must be refused exactly like a confirmed public repository.
+      response = { status: 200, body: { id: 7 } };
+      await assert.rejects(
+        () => store.verifyPrivateRepo(),
+        (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
+      );
+
+      response = { status: 200, body: { id: 7, private: null } };
+      await assert.rejects(
+        () => store.verifyPrivateRepo(),
+        (err) => err instanceof GitHubStoreError && err.code === "PUBLIC_REPO_REFUSED",
+      );
+
       response = { status: 200, body: repoMetadata({ id: 7 }) };
       const first = await store.verifyPrivateRepo();
       assert.equal(first.repoId, "7");
