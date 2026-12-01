@@ -27,7 +27,7 @@
 - **Local HTTP service (`src/http-server.mjs`)**:
   - Binds strictly to `127.0.0.1` and enforces loopback client address, loopback `Host`, and absent/`null`/same-origin `Origin`.
   - Requires `Sec-Fetch-Mode: navigate` (or plain-HTTP `magpie web --lan` HTML navigation) on token-bearing `GET /` and `GET /index.html`, injecting `window.__MULTI_USAGE_TOKEN__` with a per-response CSP nonce and never setting `Set-Cookie` or `Access-Control-Allow-Origin` on HTML.
-  - Lists the validated loopback origin explicitly in `script-src`, `style-src`, and `connect-src` for WebKit versions that fail to match `'self'` in Magpie's opaque-origin iframe.
+  - Lists `127.0.0.1` and `localhost` on the bound service port in `default-src`, `script-src`, `style-src`, `img-src`, and `connect-src` for WebKit versions that fail to match `'self'` in Magpie's opaque-origin iframe.
   - Supports Magpie's sandboxed opaque (`Origin: null`) iframe and `magpie web` response sandbox by handling `OPTIONS /api/*` (`204`) before token auth and returning narrowly scoped `Access-Control-Allow-Origin` (`"null"` or exact validated loopback origin, `Vary: Origin`) on JS modules (`/app.js`, `/view-model.mjs`) and `/api/*`.
   - Authenticates `/api/*` (except anonymous `GET /api/health` and `OPTIONS` preflight) via `X-Multi-Usage-Token` (`crypto.timingSafeEqual`). Consistent with Magpie's own loopback gateway, this boundary assumes a trusted single-user OS account on loopback.
   - Validates both config fields and optional token syntax upfront before writing on `POST /api/config`.

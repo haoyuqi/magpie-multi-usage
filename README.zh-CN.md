@@ -26,6 +26,8 @@ magpie plugin add /path/to/magpie-multi-usage
 
 在 Magpie 侧边栏打开 **Multi-Device Usage**（**多端用量**）——本地用量零配置自动加载。
 
+Magpie 桌面端和 Web 端的模型与供应商标签页均支持加载内置厂商图标。
+
 ## 多端中继配置
 
 ### 1. 创建专用私有 GitHub 仓库

@@ -42,12 +42,14 @@ test("allows dashboard resources and API calls from an opaque WebKit iframe", as
           const [name, ...sources] = directive.split(" ");
           return [name, sources];
         }));
-        const origin = `http://${host}`;
+        const loopbackSources = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
         const nonce = response.body.match(/<script nonce="([^"]+)">/)?.[1];
         assert.ok(nonce);
-        assert.deepEqual(directives.get("script-src"), ["'self'", origin, `'nonce-${nonce}'`]);
-        assert.deepEqual(directives.get("style-src"), ["'self'", origin, "'unsafe-inline'"]);
-        assert.deepEqual(directives.get("connect-src"), ["'self'", origin]);
+        assert.deepEqual(directives.get("default-src"), ["'self'", ...loopbackSources]);
+        assert.deepEqual(directives.get("img-src"), ["'self'", "data:", ...loopbackSources]);
+        assert.deepEqual(directives.get("script-src"), ["'self'", ...loopbackSources, `'nonce-${nonce}'`]);
+        assert.deepEqual(directives.get("style-src"), ["'self'", ...loopbackSources, "'unsafe-inline'"]);
+        assert.deepEqual(directives.get("connect-src"), ["'self'", ...loopbackSources]);
         assert.equal(response.headers["Access-Control-Allow-Origin"], undefined);
       }
     } finally {
