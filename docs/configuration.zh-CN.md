@@ -1,0 +1,121 @@
+# 配置指南
+
+[English](configuration.md) | **简体中文**
+
+[← 返回 README](../README.zh-CN.md)
+
+`magpie-multi-usage` 对本机用量开箱即用，无需任何配置。如需在多台设备（工作站、笔记本、无头 `magpie serve` 节点）之间汇总用量，请配置一个专用的私有 GitHub 仓库作为同步中继。
+
+## 1. 创建专用私有 GitHub 仓库
+
+1. 在 GitHub 上新建一个仅用于存放脱敏用量统计的仓库（例如 `<you>/magpie-usage-stats`）。
+2. 将可见性设为 **Private**（私有）。
+3. 保持完全空仓库即可（无需提前创建 README、`.gitignore` 或许可证）。只要**分支（可选）**留空——或填写仓库的默认分支（如 `main`）——首次同步会自动创建 `<prefix>/README.md` 初始化默认分支，再提交本机快照。
+
+> [!IMPORTANT]
+> 请**不要**复用 Magpie 的配置同步仓库，也**不要**使用公共仓库。本插件在每次读取和 ref 更新前都会直接向 GitHub 元数据校验 `private === true`，并拒绝公共仓库（`PUBLIC_REPO_REFUSED`）。
+
+## 2. 在 GitHub 创建并添加 Fine-grained PAT
+
+创建一个作用域严格限定在专用统计仓库的 GitHub **细粒度个人访问令牌（Fine-grained PAT）**：
+
+1. 登录 GitHub，点击右上角头像 → **Settings**（设置）。
+2. 在左侧栏底部进入 **Developer settings** → **Personal access tokens** → **Fine-grained tokens**。
+3. 点击 **Generate new token**。
+4. 填写 **Token name**（例如 `magpie-usage-workstation` 或 `magpie-usage-viewer`）并选择 **Expiration**（有效期）。
+5. 在 **Resource owner** 中选择拥有该专用统计仓库的账号或组织。
+6. 在 **Repository access** 中选择 **Only select repositories**，仅勾选你的专用私有统计仓库（例如 `<you>/magpie-usage-stats`）。
+7. 在 **Permissions** → **Repository permissions** 中找到 **Contents**，按机器用途选择权限：
+   - **上报本机用量的机器**（工作站、笔记本、无头节点）：选择 **Read and write**（`Contents: Read and write`）。
+   - **仅查看汇总的机器**（不上报本机用量）：选择 **Read-only**（`Contents: Read-only`），并在插件设置中取消勾选 **上报本机用量**。
+   - 其余所有仓库与账号权限保持 **No access**（GitHub 会自动附带 `Metadata: Read-only`）。
+8. 点击 **Generate token**，立即复制生成的令牌（`github_pat_...`）——GitHub 仅显示这一次。
+
+### 在插件中添加令牌
+
+- **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击右上角 **设置**（齿轮图标，或提示条中的 **去配置**）→ 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
+- **无头 `magpie serve` 节点**：通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，或写入 `0600` 权限的 `<dataDir>/credentials.json`。详见下方 [无头 `magpie serve` 配置](#5-无头-magpie-serve-配置)。
+
+> [!CAUTION]
+> 切勿将 GitHub PAT 写入 Magpie 的明文 `plugins.json`（`magpie.options`）。插件会从 `config.json` 中剔除敏感字段，且只从 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 或 `0600` 权限的 `<dataDir>/credentials.json` 读取 PAT。
+
+## 3. 设置页面说明
+
+在 Magpie 侧边栏打开 **多端用量**，点击右上角齿轮图标即可打开 **同步中继设置** 弹窗。
+
+| 界面字段 | 配置键 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| **界面语言** | `lang` | `"auto"` | 界面显示语言：**跟随系统**（`auto`）、**English**（`en`）或 **中文**（`zh`）。切换后立即生效并持久化到 `<dataDir>/config.json`。 |
+| **持久设备 ID** | *（只读）* | *（自动）* | 本机唯一标识（优先读取只读的 Magpie `usage-computer.json`，否则自动生成并保存于 `<dataDir>/state.json`）。决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。 |
+| **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
+| **专用私有 GitHub 仓库** | `repo` | `""` | 专用私有仓库，格式为 `owner/repo`（例如 `owner/magpie-usage-stats`）。留空则保持仅本机模式。 |
+| **分支（可选）** | `branch` | `""` | 可选目标分支名。留空表示使用仓库默认分支；若填写自定义分支，该分支须已在 GitHub 上存在。 |
+| **目录前缀** | `prefix` | `"devices"` | 仓库内目录前缀（`<prefix>/<device-id>/...`）。使用正斜杠分隔路径段，首尾斜杠会自动去除。 |
+| **GitHub Fine-grained PAT** | *（凭据）* | *（无）* | 粘贴 Fine-grained PAT 以保存到 `0600` 权限的 `<dataDir>/credentials.json`。留空可保留已保存的令牌。已配置时下方显示脱敏提示（如 `gith...abcd`）；若由 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，则显示环境变量提示。 |
+| **清除令牌** | *（操作）* | — | 当令牌保存在 `credentials.json` 时显示。点击 **清除令牌** 后，再点击 **保存并同步** 即可删除 `<dataDir>/credentials.json`。 |
+| **上报本机用量** | `pushEnabled` | `true` | 将本机脱敏后的月度快照发布到中继仓库。取消勾选即为只读查看模式。 |
+| **过滤跨 Magpie 转发调用（via）** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
+| **自动上报防抖间隔（秒）** | `pushIntervalSec` | `300` | 钩子触发的自动后台推送之间的最小防抖间隔（`30`–`86400` 秒）。 |
+
+### 操作按钮
+
+- **测试连接**：使用当前表单值向 GitHub 发起只读校验（令牌输入框留空时沿用已保存或环境变量令牌）。校验仓库是否为私有、分支是否可达（空仓库目标为默认分支时会提示 `空仓库，首次同步将自动初始化`），并反馈检测到的令牌权限（`读写权限` 或 `只读权限`）。
+- **保存并同步**：先完整校验所有配置项与令牌格式，再写入 `<dataDir>/config.json`（并更新或清除 `<dataDir>/credentials.json`），随后立即执行本机拉取、可选推送与远端同步。在表单输入框中按 `Enter` 也会触发 **保存并同步**。
+
+## 4. 配置参考
+
+### 插件选项（`magpie plugin options`）
+
+通过 `magpie plugin options` 配置的值作为默认值；`<dataDir>/config.json` 中已保存的值优先级更高。
+
+| 选项 | 默认值 | 约束与说明 |
+| --- | --- | --- |
+| `port` | `18792` | 本地页面服务在 `127.0.0.1` 上的回环端口（`1024`–`65535`）。 |
+| `dataDir` | `""` | 可选：覆盖插件独立数据目录（优先级低于 `MAGPIE_MULTI_USAGE_DATA_DIR`）。 |
+| `deviceName` | `""` | 本机自定义标签（最多 80 字符）。缺省时依次回退到 `usage-computer.json` 名称、OS 主机名、设备 ID。 |
+| `repo` | `""` | 专用私有 GitHub 仓库，`owner/repo` 格式。 |
+| `branch` | `""` | 可选目标分支（默认为仓库默认分支）。 |
+| `prefix` | `"devices"` | 仓库内目录前缀（`<prefix>/<device-id>/...`）。 |
+| `pushEnabled` | `true` | 将本机脱敏快照发布到中继仓库。设为 `false` 即为只读查看模式。 |
+| `pushIntervalSec` | `300` | 钩子触发自动推送之间的最小防抖间隔（秒，`30`–`86400`）。 |
+| `filterForwarded` | `true` | 排除跨 Magpie 转发调用（`via !== ""`），防止重复计数。 |
+| `lang`*（config.json）* | `"auto"` | 界面语言（`auto`、`en` 或 `zh`），持久化于 `<dataDir>/config.json`。 |
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | 细粒度 GitHub PAT，优先级高于 `<dataDir>/credentials.json`。 |
+| `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖插件数据目录。优先级：`MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` 或 `~/.local/share/magpie-multi-usage`（POSIX）/ `%LOCALAPPDATA%\magpie-multi-usage`（Windows）。 |
+| `MAGPIE_ADDR` | 可选的回环 Magpie 网关地址（缺省时依次读取只读的 `<magpieConfigDir>/settings.json`，再回退 `http://127.0.0.1:3425`）。 |
+| `MAGPIE_CONFIG_DIR` | 可选的只读 Magpie 配置目录路径（缺省时依次回退到 `$XDG_CONFIG_HOME/magpie`、`~/.config/magpie`）。 |
+
+## 5. 无头 `magpie serve` 配置
+
+在没有桌面界面的服务器上：
+
+1. 通过 `magpie plugin options` 设置非敏感选项（例如 `repo`、`deviceName`、`pushEnabled`、`pushIntervalSec`）。
+2. 通过以下两种安全方式之一提供 Fine-grained PAT：
+   - **环境变量（推荐用于 systemd / Docker）**：在服务环境中设置 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...`。
+   - **凭据文件**：创建 `0600` 权限（仅属主可读写）的 `<dataDir>/credentials.json`：
+     ```bash
+     mkdir -p ~/.local/share/magpie-multi-usage
+     chmod 700 ~/.local/share/magpie-multi-usage
+     printf '{"githubToken":"github_pat_..."}\n' > ~/.local/share/magpie-multi-usage/credentials.json
+     chmod 600 ~/.local/share/magpie-multi-usage/credentials.json
+     ```
+3. 重启 `magpie serve`。
+
+> [!NOTE]
+> 无头服务器的后台发布由完成的网关请求通过 Magpie 只读钩子（`hooks.mjs`）触发。若某节点没有任何流量经过网关（例如仅有本地 CLI 会话），打开插件页面或手动刷新一次即可发布这些会话。
+
+## 6. 故障排查
+
+- **提示 `PUBLIC_REPO_REFUSED`**：配置的仓库为公共仓库（或 GitHub 未确认 `private === true`）。请改用专用私有仓库。
+- **测试连接提示 `BRANCH_NOT_FOUND`**：填写的自定义分支尚未创建，或空仓库指定了非默认分支。请将**分支（可选）**留空以自动初始化默认分支，或先在 GitHub 上创建该分支。
+- **提示 `CREDENTIALS_INSECURE_PERMISSIONS`**：在 Linux/macOS 上，`<dataDir>/credentials.json` 对组或其他用户有权限。请执行 `chmod 600 <dataDir>/credentials.json` 修复。
+- **轮换或清除令牌**：
+  - **轮换**：在 GitHub 生成新的 Fine-grained PAT，粘贴到设置的 **GitHub Fine-grained PAT** 输入框，点击 **测试连接** 再点击 **保存并同步**（或更新 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 并重启 Magpie）。
+  - **清除**：在设置中点击 **清除令牌**，再点击 **保存并同步** 以删除 `<dataDir>/credentials.json`。若令牌来自 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`，请取消该环境变量并重启 Magpie。
+- **设备名显示为主机名或设备 ID**：在 **设置 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
+- **重置插件本地数据**：删除 `<dataDir>`（POSIX 默认 `~/.local/share/magpie-multi-usage`，Windows 默认 `%LOCALAPPDATA%\magpie-multi-usage`）。Magpie 自身在 `~/.config/magpie` 中的数据不受影响，下次打开会自动重新拉取。

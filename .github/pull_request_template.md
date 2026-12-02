@@ -9,6 +9,7 @@ Keep this aligned with the final code. -->
 
 - [ ] Updated `docs/code-map.md` (modules, routes, or runtime paths)
 - [ ] Updated `docs/code-standards.md` (conventions, security boundaries, or testing rules)
+- [ ] Updated `docs/configuration.md` and `docs/configuration.zh-CN.md` (settings, plugin options, or environment variables), or `N/A`:
 - [ ] Updated `README.md` or other docs, or `N/A` (explain why):
 
 ## Verification
