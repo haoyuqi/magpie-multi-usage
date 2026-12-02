@@ -48,7 +48,7 @@ Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch betw
 | UI Field | Config Key | Default | Description |
 | --- | --- | --- | --- |
 | **Language** | `lang` | `"auto"` | UI language: **Follow system** (`auto`), **English** (`en`), or **中文** (`zh`). Changing it switches the UI immediately and persists to `<dataDir>/config.json`. |
-| **Persistent device ID** | *(read-only)* | *(auto)* | Unique ID for this machine (read from Magpie's `usage-computer.json` when available, or generated and stored in `<dataDir>/state.json`). Determines this machine's `<prefix>/<device-id>/` folder in the relay repo. |
+| **Persistent device ID** | *(read-only)* | *(auto)* | Determines this machine's `<prefix>/<device-id>/` folder in the relay repo. The plugin uses Magpie's ID from `usage-computer.json` when available, then a saved fallback from `<dataDir>/state.json`. If neither is available, the plugin generates and saves a 32-character hexadecimal fallback ID. Existing IDs and their usage history require no migration. |
 | **Device display name** | `deviceName` | `""` | Optional friendly label (up to 80 characters). When blank, falls back to Magpie's `usage-computer.json` name, then OS hostname, then device ID. |
 | **Exclude forwarded requests** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
 | **Automatic sync interval** | `autoSyncIntervalMin` | `3` | Choose **Manual**, **3**, **15**, **30**, or **60 minutes**. See [Scheduled sync](#scheduled-sync). |

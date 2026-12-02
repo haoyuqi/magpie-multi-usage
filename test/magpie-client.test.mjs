@@ -86,7 +86,7 @@ describe("magpie-client", () => {
         hostname: "workstation.local",
       });
       assert.equal(fallback1.source, "fallback");
-      assert.match(fallback1.deviceId, /^[0-9a-f]{16}$/);
+      assert.match(fallback1.deviceId, /^[0-9a-f]{32}$/);
       assert.equal(fallback1.displayName, "workstation");
       assert.deepEqual(await fs.readdir(magpieDir), []);
 
@@ -96,6 +96,18 @@ describe("magpie-client", () => {
         hostname: "other-host",
       });
       assert.equal(fallback2.deviceId, fallback1.deviceId);
+
+      const legacyDataDir = path.join(dir, "legacy-plugin-data");
+      const legacyStatePath = getConfigPaths(legacyDataDir).stateFile;
+      const legacyState = JSON.stringify({ fallbackDeviceId: "0123456789abcdef" });
+      await fs.mkdir(legacyDataDir);
+      await fs.writeFile(legacyStatePath, legacyState);
+      const legacy = await resolveDeviceIdentity({
+        dataDir: legacyDataDir,
+        magpieConfigDir: magpieDir,
+      });
+      assert.equal(legacy.deviceId, "0123456789abcdef");
+      assert.equal(await fs.readFile(legacyStatePath, "utf8"), legacyState);
 
       await fs.writeFile(
         path.join(magpieDir, "usage-computer.json"),
