@@ -32,6 +32,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { DEVICE_ID_PATTERN } from "../../src/magpie-client.mjs";
 import { E2E_RELAY_REPO, E2E_RELAY_TOKEN, startFakeRelay } from "./fake-relay.mjs";
 import { E2E_TOKENS_PER_CALL, startFakeUpstream } from "./fake-upstream.mjs";
 import { configNamesGateway } from "./gateway-match.mjs";
@@ -632,7 +633,7 @@ async function main() {
       "relay push",
       async () => {
         for (const key of relay.files().keys()) {
-          const match = /^devices\/([a-f0-9]{16})\/manifest\.json$/.exec(key);
+          const match = /^devices\/([0-9a-f]{8,64})\/manifest\.json$/.exec(key);
           if (match) {
             const published = readPublishedDevice(relay, { ...deviceA, id: match[1] });
             if (published?.totals.calls > 0 && published.totals.totalTokens > 0) {
@@ -666,7 +667,7 @@ async function main() {
     const configB = await apiB("/api/config");
     assert.equal(configB.status, 200, "Device B: config HTTP status");
     const deviceB = { id: configB.json?.deviceId, name: nodeB.deviceName, calls: 0 };
-    assert.match(deviceB.id, /^[a-f0-9]{16}$/);
+    assert.match(deviceB.id, DEVICE_ID_PATTERN);
     assert.notEqual(deviceA.id, deviceB.id, "isolated nodes must have distinct device IDs");
     await pullPeer(apiB, deviceB, deviceA, publishedA.months);
     await assertPeerCache(nodeB, deviceA);

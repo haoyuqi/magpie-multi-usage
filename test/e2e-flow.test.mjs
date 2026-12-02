@@ -60,7 +60,8 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         },
       });
 
-      // Seed remote Device B in fake private GitHub repository.
+      // Seed a 128-bit fallback device alongside the 64-bit local Magpie device.
+      const devBId = "22222222222222222222222222222222";
       const devBRow = normalizeFeedRow({
         id: "rem_b_1",
         t: "2026-11-28T01:00:00Z",
@@ -75,19 +76,19 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         status: 200,
       }, { timeZone: "UTC" });
       const devBSnap = buildMonthlySnapshot({
-        deviceId: "2222222222222222",
+        deviceId: devBId,
         month: "2026-11",
         rows: [devBRow],
         updatedAt: "2026-11-28T01:05:00.000Z",
       }).snapshot;
       const devBManifest = buildDeviceManifest({
-        deviceId: "2222222222222222",
+        deviceId: devBId,
         displayName: "Headless Node",
         updatedAt: "2026-11-28T01:05:00.000Z",
         snapshots: [devBSnap],
       });
-      fakeGitHub.seedFile("owner/private-stats", "devices/2222222222222222/2026-11.json", devBSnap);
-      fakeGitHub.seedFile("owner/private-stats", "devices/2222222222222222/manifest.json", devBManifest);
+      fakeGitHub.seedFile("owner/private-stats", `devices/${devBId}/2026-11.json`, devBSnap);
+      fakeGitHub.seedFile("owner/private-stats", `devices/${devBId}/manifest.json`, devBManifest);
 
       const fakeMagpie = http.createServer((req, res) => {
         const url = new URL(req.url, "http://127.0.0.1");
@@ -279,7 +280,7 @@ describe("end-to-end HTTP + sync + relay flow", () => {
 
         // 6. Remote failure on Device B preserves cached totals and marks Device B stale.
         fakeGitHub.repoStates.get("owner/private-stats").brokenPaths.set(
-          "devices/2222222222222222/manifest.json",
+          `devices/${devBId}/manifest.json`,
           "error",
         );
         const ref3 = await httpCall({
@@ -291,7 +292,7 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         });
         assert.equal(ref3.status, 200);
         const body3 = JSON.parse(ref3.text);
-        const devB = body3.summary.devices.find((d) => d.deviceId === "2222222222222222");
+        const devB = body3.summary.devices.find((d) => d.deviceId === devBId);
         assert.equal(devB.status, "stale");
         assert.equal(devB.totals.totalTokens, 1000);
         assert.equal(body3.summary.totals.totalTokens, 4400);
