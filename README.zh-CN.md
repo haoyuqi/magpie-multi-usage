@@ -46,7 +46,7 @@ Magpie 桌面端和 Web 端的模型与供应商标签页均支持加载内置�
 
 ### 3. 配置每台机器
 
-- **Magpie 桌面 / `magpie web`**：打开 **多端用量** → **设置**齿轮 → 填写 **设备显示名**（可选）、**私有 GitHub 仓库**（`owner/repo`）与 **PAT** → **测试连接** → **保存并同步**。
+- **Magpie 桌面 / `magpie web`**：打开 **多端用量** → **设置**齿轮 → 填写 **设备显示名**（可选）、**私有 GitHub 仓库**（`owner/repo`）与 **PAT** → **测试连接** → **保存并同步**（保存与同步成功后设置窗口会自动关闭）。
 - **无头 `magpie serve` 节点**：通过 `magpie plugin options` 设置非敏感项（`repo`、`deviceName`、`pushEnabled`、`pushIntervalSec`），PAT 通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`（或 `0600` 权限的 `<dataDir>/credentials.json`）提供——绝不写入明文 `plugins.json`。
 
 > [!NOTE]

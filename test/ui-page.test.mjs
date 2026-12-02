@@ -220,6 +220,10 @@ describe("real dashboard page controller (offline)", () => {
       all: makeSummary("30d"),
     };
     let failSummary = false;
+    let repoConfigured = false;
+    let configPostError = null;
+    let refreshError = null;
+    let refreshPayloadOverride = null;
     const configPosts = [];
     let testConnResponse = {
       ok: true,
@@ -230,12 +234,27 @@ describe("real dashboard page controller (offline)", () => {
     };
     const refreshCalls = [];
 
+    const withRepoConfigured = (summary) => ({
+      ...summary,
+      sync: { ...summary.sync, repoConfigured },
+    });
+
     const fetchImpl = async (input, init = {}) => {
       const url = String(input);
       if (url.startsWith("./api/config")) {
         if ((init.method || "GET") === "POST") {
+          if (configPostError) {
+            return {
+              ok: false,
+              status: 400,
+              async json() {
+                return { error: configPostError };
+              },
+            };
+          }
           const body = JSON.parse(init.body);
           configPosts.push(body);
+          repoConfigured = Boolean(body.repo);
           return response({
             repo: body.repo || "",
             branch: body.branch || "",
@@ -252,7 +271,7 @@ describe("real dashboard page controller (offline)", () => {
           });
         }
         return response({
-          repo: "",
+          repo: repoConfigured ? "alice/private-usage" : "",
           branch: "",
           prefix: "devices",
           deviceId: "1111111111111111",
@@ -271,13 +290,26 @@ describe("real dashboard page controller (offline)", () => {
           throw new Error("offline summary failure");
         }
         const range = new URLSearchParams(url.split("?")[1] || "").get("range") || "7d";
-        return response(summaries[range] || summaries["7d"]);
+        return response(withRepoConfigured(summaries[range] || summaries["7d"]));
       }
       if (url.startsWith("./api/refresh")) {
         refreshCalls.push(init);
+        if (refreshError) {
+          return {
+            ok: false,
+            status: 500,
+            async json() {
+              return { error: refreshError };
+            },
+          };
+        }
         const body = init.body ? JSON.parse(init.body) : {};
+        const summary = withRepoConfigured(summaries[body.range] || summaries["7d"]);
+        if (refreshPayloadOverride) {
+          return response({ summary, ...refreshPayloadOverride });
+        }
         return response({
-          summary: summaries[body.range] || summaries["7d"],
+          summary,
           local: { ok: true },
           push: { ok: true, skipped: true },
           pull: { ok: true, skipped: true },
@@ -409,46 +441,139 @@ describe("real dashboard page controller (offline)", () => {
 
       // Sandboxed iframes without allow-forms drop native form submission before
       // dispatching submit in Chromium, so Save & Sync must work via button click
-      // and explicit Enter key handling.
+      // and explicit Enter key handling. Save & Sync keeps Settings open on any
+      // save or sync failure and auto-closes with focus restoration on success.
       const saveBtn = document.getElementById("save-cfg-btn");
       assert.equal(saveBtn.getAttribute("type"), "button");
 
-      fireEvent(document.getElementById("settings-btn"), "click");
+      const drawer = document.getElementById("settings-drawer");
+      const backdrop = document.getElementById("drawer-backdrop");
+      const feedback = document.getElementById("drawer-feedback");
+      const settingsBtn = document.getElementById("settings-btn");
+
+      // Open Settings from the not-configured banner button.
+      const bannerBtn = findByClass(document.getElementById("banners"), "banner-action");
+      assert.ok(bannerBtn, "expected Configure button in not-configured banner");
+      bannerBtn.focus();
+      fireEvent(bannerBtn, "click");
       await settleUntil(
         () => document.getElementById("cfg-device-id").value === "1111111111111111",
         { message: "settings drawer did not populate" },
       );
+      assert.equal(drawer.classList.contains("hidden"), false);
 
+      // 1) POST /api/config failure keeps Settings open and displays the error.
+      configPostError = "Invalid repository format";
+      document.getElementById("cfg-repo").value = "bad-repo";
+      fireEvent(saveBtn, "click");
+      await settleUntil(
+        () => !saveBtn.disabled && feedback.textContent.includes("Invalid repository format"),
+        { message: "config error feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when config save fails");
+      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.ok(feedback.classList.contains("err"));
+
+      // 2) Post-save /api/refresh HTTP error keeps Settings open and displays the error.
+      configPostError = null;
+      refreshError = "Gateway unreachable";
       document.getElementById("cfg-repo").value = "alice/private-usage";
       document.getElementById("cfg-device-name").value = "dev-service";
-
       fireEvent(saveBtn, "click");
-      await settleUntil(() => configPosts.length === 1 && !saveBtn.disabled, {
+      await settleUntil(
+        () => !saveBtn.disabled && feedback.textContent.includes("Gateway unreachable"),
+        { message: "refresh error feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when refresh fails");
+      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.ok(feedback.classList.contains("err"));
+
+      // 3) Post-save push error in 200 /api/refresh keeps Settings open.
+      refreshError = null;
+      refreshPayloadOverride = {
+        local: { ok: true },
+        push: { ok: false, error: "GitHub 403 Forbidden" },
+        pull: { ok: true, skipped: false },
+      };
+      fireEvent(saveBtn, "click");
+      await settleUntil(
+        () => !saveBtn.disabled && feedback.textContent.includes("GitHub 403 Forbidden"),
+        { message: "push error feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when push fails");
+      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.ok(feedback.classList.contains("err"));
+
+      // 4) Per-device pull error without top-level pull.error keeps Settings open.
+      refreshPayloadOverride = {
+        local: { ok: true },
+        push: { ok: true, skipped: false },
+        pull: {
+          ok: false,
+          skipped: false,
+          devices: {
+            "2222222222222222": { ok: false, status: "error", error: "Remote manifest hash mismatch" },
+          },
+        },
+      };
+      fireEvent(saveBtn, "click");
+      await settleUntil(
+        () => !saveBtn.disabled && feedback.textContent.includes("Remote manifest hash mismatch"),
+        { message: "per-device pull error feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open on per-device pull failure");
+      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.ok(feedback.classList.contains("err"));
+
+      // 5) Successful Save & Sync click auto-closes Settings and falls back focus
+      // to #settings-btn because the original banner button was removed.
+      refreshPayloadOverride = null;
+      const postsBeforeSuccess = configPosts.length;
+      fireEvent(saveBtn, "click");
+      await settleUntil(() => configPosts.length === postsBeforeSuccess + 1 && !saveBtn.disabled, {
         message: "direct Save & Sync click did not persist config",
       });
-      assert.equal(configPosts[0].repo, "alice/private-usage");
-      assert.equal(configPosts[0].deviceName, "dev-service");
-      assert.match(document.getElementById("drawer-feedback").textContent, /Settings saved/);
+      assert.equal(configPosts.at(-1).repo, "alice/private-usage");
+      assert.equal(configPosts.at(-1).deviceName, "dev-service");
+      assert.equal(drawer.classList.contains("hidden"), true, "settings drawer should auto-close after save & sync");
+      assert.equal(backdrop.classList.contains("hidden"), true, "settings backdrop should auto-close after save & sync");
+      assert.equal(document.activeElement, settingsBtn, "focus must fall back to settings button when opener is detached");
 
+      // 6) Reopen via #settings-btn and save via Enter key in input.
+      settingsBtn.focus();
+      fireEvent(settingsBtn, "click");
+      await settleUntil(() => !drawer.classList.contains("hidden"), {
+        message: "settings drawer did not reopen for Enter-key test",
+      });
       document.getElementById("cfg-device-name").value = "dev-service-2";
+      const postsBeforeEnter = configPosts.length;
       const enterEvent = fireEvent(document.getElementById("settings-form"), "keydown", {
         key: "Enter",
         target: document.getElementById("cfg-device-name"),
       });
       assert.equal(enterEvent.defaultPrevented, true);
-      await settleUntil(() => configPosts.length === 2 && !saveBtn.disabled, {
+      await settleUntil(() => configPosts.length === postsBeforeEnter + 1 && !saveBtn.disabled, {
         message: "Enter key in settings input did not persist config",
       });
-      assert.equal(configPosts[1].deviceName, "dev-service-2");
+      assert.equal(configPosts.at(-1).deviceName, "dev-service-2");
+      assert.equal(drawer.classList.contains("hidden"), true, "settings drawer should auto-close after Enter save");
+      assert.equal(backdrop.classList.contains("hidden"), true);
+      assert.equal(document.activeElement, settingsBtn, "focus should return to settings button after Enter save");
 
       // Test connection must read top-level canPush from /api/test-connection
-      // (true -> read/write, false -> read-only, null -> omitted).
+      // (true -> read/write, false -> read-only, null -> omitted) and keep the
+      // Settings drawer open.
+      fireEvent(settingsBtn, "click");
+      await settleUntil(() => !drawer.classList.contains("hidden"), {
+        message: "settings drawer did not reopen for test-connection test",
+      });
       const testConnBtn = document.getElementById("test-conn-btn");
       fireEvent(testConnBtn, "click");
       await settleUntil(
         () => !testConnBtn.disabled && document.getElementById("drawer-feedback").textContent.includes("Private repository verified"),
         { message: "test-connection feedback did not render (canPush: true)" },
       );
+      assert.equal(drawer.classList.contains("hidden"), false, "test connection must keep settings drawer open");
       assert.equal(
         document.getElementById("drawer-feedback").textContent,
         "Private repository verified: alice/private-usage [main, read/write token]",
