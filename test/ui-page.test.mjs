@@ -220,11 +220,30 @@ describe("real dashboard page controller (offline)", () => {
       all: makeSummary("30d"),
     };
     let failSummary = false;
+    const configPosts = [];
     const refreshCalls = [];
 
     const fetchImpl = async (input, init = {}) => {
       const url = String(input);
       if (url.startsWith("./api/config")) {
+        if ((init.method || "GET") === "POST") {
+          const body = JSON.parse(init.body);
+          configPosts.push(body);
+          return response({
+            repo: body.repo || "",
+            branch: body.branch || "",
+            prefix: body.prefix || "devices",
+            deviceId: "1111111111111111",
+            deviceName: body.deviceName || "Local",
+            lang: body.lang || "en",
+            pushEnabled: body.pushEnabled !== false,
+            filterForwarded: body.filterForwarded !== false,
+            pushIntervalSec: body.pushIntervalSec || 300,
+            tokenConfigured: Boolean(body.githubToken),
+            tokenSource: body.githubToken ? "file" : "none",
+            tokenHint: body.githubToken ? "ghp_...1234" : "",
+          });
+        }
         return response({
           repo: "",
           branch: "",
@@ -377,6 +396,40 @@ describe("real dashboard page controller (offline)", () => {
       fireEvent(breakdownTabs()[2], "click");
       const providerRows = document.getElementById("breakdown-list").children;
       assert.equal(findByClass(providerRows[0], "vendor-logo").src, "./icons/openrouter.svg");
+
+      // Sandboxed iframes without allow-forms drop native form submission before
+      // dispatching submit in Chromium, so Save & Sync must work via button click
+      // and explicit Enter key handling.
+      const saveBtn = document.getElementById("save-cfg-btn");
+      assert.equal(saveBtn.getAttribute("type"), "button");
+
+      fireEvent(document.getElementById("settings-btn"), "click");
+      await settleUntil(
+        () => document.getElementById("cfg-device-id").value === "1111111111111111",
+        { message: "settings drawer did not populate" },
+      );
+
+      document.getElementById("cfg-repo").value = "alice/private-usage";
+      document.getElementById("cfg-device-name").value = "dev-service";
+
+      fireEvent(saveBtn, "click");
+      await settleUntil(() => configPosts.length === 1 && !saveBtn.disabled, {
+        message: "direct Save & Sync click did not persist config",
+      });
+      assert.equal(configPosts[0].repo, "alice/private-usage");
+      assert.equal(configPosts[0].deviceName, "dev-service");
+      assert.match(document.getElementById("drawer-feedback").textContent, /Settings saved/);
+
+      document.getElementById("cfg-device-name").value = "dev-service-2";
+      const enterEvent = fireEvent(document.getElementById("settings-form"), "keydown", {
+        key: "Enter",
+        target: document.getElementById("cfg-device-name"),
+      });
+      assert.equal(enterEvent.defaultPrevented, true);
+      await settleUntil(() => configPosts.length === 2 && !saveBtn.disabled, {
+        message: "Enter key in settings input did not persist config",
+      });
+      assert.equal(configPosts[1].deviceName, "dev-service-2");
     } finally {
       restoreGlobals();
     }
