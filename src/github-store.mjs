@@ -179,6 +179,18 @@ export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expected
   return snapshot;
 }
 
+function isEmptyRepoResponse(status, bodyText) {
+  if (status !== 409 || !bodyText) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(bodyText);
+    return parsed?.message === "Git Repository is empty.";
+  } catch {
+    return false;
+  }
+}
+
 function sanitizeGitHubErrorMessage(status, bodyText) {
   let detail = "";
   if (bodyText) {
@@ -330,7 +342,8 @@ export function createGitHubRelayStore({
     }
     verifiedRepoId = repoId;
 
-    const resolvedBranch = configuredBranch || (typeof meta.default_branch === "string" && meta.default_branch.trim()) || "main";
+    const defaultBranch = (typeof meta.default_branch === "string" && meta.default_branch.trim()) || "main";
+    const resolvedBranch = configuredBranch || defaultBranch;
     const canPush = typeof meta?.permissions?.push === "boolean" ? meta.permissions.push : null;
 
     if (requirePush && canPush === false) {
@@ -346,6 +359,7 @@ export function createGitHubRelayStore({
       repoId,
       private: true,
       branch: resolvedBranch,
+      defaultBranch,
       prefix: normalizedPrefix,
       canPush,
     };
@@ -361,8 +375,7 @@ export function createGitHubRelayStore({
     }
   }
 
-  async function requestJsonOrThrow(method, apiPath, { body, label }) {
-    const res = await request(method, apiPath, { body });
+  function parseJsonResponseOrThrow(res, label) {
     if (!res.ok) {
       throw new GitHubStoreError(
         res.status === 409 || res.status === 422 ? "GITHUB_CONFLICT" : res.status === 403 ? "GITHUB_FORBIDDEN" : "GITHUB_HTTP_ERROR",
@@ -377,6 +390,42 @@ export function createGitHubRelayStore({
         cause: error,
       });
     }
+  }
+
+  async function requestJsonOrThrow(method, apiPath, { body, label }) {
+    const res = await request(method, apiPath, { body });
+    return parseJsonResponseOrThrow(res, label);
+  }
+
+  async function initializeEmptyRepo(verified) {
+    if (verified.branch !== verified.defaultBranch) {
+      throw new GitHubStoreError(
+        "BRANCH_NOT_FOUND",
+        `Repository ${verified.repo} is empty; leave branch blank or use its default branch "${verified.defaultBranch}" for the first sync.`,
+        { status: 409 },
+      );
+    }
+    const readmePath = `${normalizedPrefix}/README.md`;
+    const note = "This folder holds magpie-multi-usage sanitized usage snapshots.\n";
+    // Omitting `branch` lets GitHub Contents API create the default branch's initial commit.
+    const initRes = await request(
+      "PUT",
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(readmePath)}`,
+      {
+        body: {
+          message: "chore(usage): initialize relay repository",
+          content: Buffer.from(note, "utf8").toString("base64"),
+        },
+      },
+    );
+    if (initRes.ok || initRes.status === 409 || initRes.status === 422) {
+      return;
+    }
+    throw new GitHubStoreError(
+      initRes.status === 403 ? "GITHUB_FORBIDDEN" : "GITHUB_HTTP_ERROR",
+      sanitizeGitHubErrorMessage(initRes.status, initRes.text),
+      { status: initRes.status },
+    );
   }
 
   async function fetchBlobJson(sha, label) {
@@ -408,28 +457,55 @@ export function createGitHubRelayStore({
 
     async testConnection() {
       const verified = await verifyPrivateRepo({ requirePush: false });
-      const branchRes = await request(
+      const refRes = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/branches/${encodeURIComponent(verified.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/git/ref/heads/${encodeRepoPath(verified.branch)}`,
       );
-      if (branchRes.status === 404) {
+      if (isEmptyRepoResponse(refRes.status, refRes.text)) {
+        if (verified.branch !== verified.defaultBranch) {
+          return {
+            ok: false,
+            code: "BRANCH_NOT_FOUND",
+            error: `Repository ${verified.repo} is empty; leave branch blank or use its default branch "${verified.defaultBranch}" for the first sync.`,
+            repo: verified.repo,
+            repoId: verified.repoId,
+            private: true,
+            branch: verified.branch,
+            branchExists: false,
+            emptyRepo: true,
+            canPush: verified.canPush,
+          };
+        }
         return {
-          ok: false,
-          code: "BRANCH_NOT_FOUND",
-          error: `Branch "${verified.branch}" does not exist yet in ${verified.repo}. Initialize the repository with a commit first.`,
+          ok: true,
           repo: verified.repo,
           repoId: verified.repoId,
           private: true,
           branch: verified.branch,
           branchExists: false,
+          emptyRepo: true,
           canPush: verified.canPush,
         };
       }
-      if (!branchRes.ok) {
+      if (refRes.status === 404) {
+        return {
+          ok: false,
+          code: "BRANCH_NOT_FOUND",
+          error: `Branch "${verified.branch}" does not exist yet in ${verified.repo}. Create the branch first or leave branch blank to use "${verified.defaultBranch}".`,
+          repo: verified.repo,
+          repoId: verified.repoId,
+          private: true,
+          branch: verified.branch,
+          branchExists: false,
+          emptyRepo: false,
+          canPush: verified.canPush,
+        };
+      }
+      if (!refRes.ok) {
         throw new GitHubStoreError(
           "GITHUB_HTTP_ERROR",
-          sanitizeGitHubErrorMessage(branchRes.status, branchRes.text),
-          { status: branchRes.status },
+          sanitizeGitHubErrorMessage(refRes.status, refRes.text),
+          { status: refRes.status },
         );
       }
 
@@ -440,6 +516,7 @@ export function createGitHubRelayStore({
         private: true,
         branch: verified.branch,
         branchExists: true,
+        emptyRepo: false,
         canPush: verified.canPush,
       };
     },
@@ -491,7 +568,12 @@ export function createGitHubRelayStore({
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const verified = await verifyPrivateRepo({ requirePush: true });
         const refPath = `${repoApiBase}/git/ref/heads/${encodeRepoPath(verified.branch)}`;
-        const refObj = await requestJsonOrThrow("GET", refPath, { label: `ref heads/${verified.branch}` });
+        let refRes = await request("GET", refPath);
+        if (isEmptyRepoResponse(refRes.status, refRes.text)) {
+          await initializeEmptyRepo(verified);
+          refRes = await request("GET", refPath);
+        }
+        const refObj = parseJsonResponseOrThrow(refRes, `ref heads/${verified.branch}`);
         const headSha = refObj?.object?.sha;
         if (typeof headSha !== "string" || !headSha) {
           throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Branch reference response is missing head SHA.");

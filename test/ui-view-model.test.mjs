@@ -455,11 +455,11 @@ describe("ui view-model and safety invariants", () => {
     // Intentional zh assertion for the localized feedback string.
     assert.equal(
       formatTestConnectionFeedback({ repo: "a/b", branch: "main", branchExists: false, canPush: true }, "zh"),
-      "私有仓库校验通过: a/b [main (分支尚未初始化), 读写权限]",
+      "私有仓库校验通过: a/b [main (空仓库，首次同步将自动初始化), 读写权限]",
     );
     assert.equal(
       formatTestConnectionFeedback(null, "en"),
-      "Private repository verified:  [ (branch not initialized yet)]",
+      "Private repository verified:  [ (empty repo, will initialize on first sync)]",
     );
   });
 });

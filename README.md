@@ -32,7 +32,7 @@ Bundled vendor logos load in the Models and Providers tabs in Magpie Desktop and
 
 ### 1. Create a dedicated private GitHub repository
 
-Create a new **Private** repository solely for sanitized usage stats (for example, `<you>/magpie-usage-stats`) and initialize its default branch (such as `main` with a README).
+Create a new **Private** repository solely for sanitized usage stats (for example, `<you>/magpie-usage-stats`). Leaving it completely empty is fine — the first sync automatically initializes its default branch (such as `main`) when **Branch** is left blank or set to the default branch.
 
 > [!IMPORTANT]
 > Do **not** reuse your Magpie configuration sync repository, and do **not** use a public repository. This plugin verifies `private === true` before every read and ref update, and refuses public repositories (`PUBLIC_REPO_REFUSED`).
@@ -112,7 +112,7 @@ Only aggregate counters (`calls`, `errors`, `excludedForwarded`, `input`, `outpu
 ## FAQ
 
 - **`PUBLIC_REPO_REFUSED`**: the configured repository is public; switch to a dedicated private one.
-- **`BRANCH_NOT_FOUND` on Test connection**: the target branch isn't initialized yet; create it on GitHub first (for example, add a README when creating the repo).
+- **`BRANCH_NOT_FOUND` on Test connection**: the configured custom branch does not exist yet (or the repository is empty and a non-default branch was specified); leave **Branch** blank to use the repository's default branch, or create the custom branch on GitHub first.
 - **Device name shows the hostname**: set a friendly name in **Settings → Device display name**, then save and sync.
 - **Want to reset local plugin state**: remove `<dataDir>` (default `~/.local/share/magpie-multi-usage`); Magpie's own data is untouched and re-ingests cleanly on next open.
 
