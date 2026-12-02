@@ -172,16 +172,19 @@ describe("atomic-fs", () => {
 
   it("propagates non-EEXIST open failures and serializes JSON without indentation", async () => {
     await withTempDir(async (dir) => {
-      const readOnlyDir = path.join(dir, "readonly");
-      await fs.mkdir(readOnlyDir);
-      await fs.chmod(readOnlyDir, 0o500);
-      try {
-        await assert.rejects(
-          () => withFileLock(path.join(readOnlyDir, ".lock"), async () => "never", { timeoutMs: 50 }),
-          (err) => err && err.code === "EACCES",
-        );
-      } finally {
-        await fs.chmod(readOnlyDir, 0o700);
+      // POSIX-only: chmod-based read-only enforcement is a no-op on Windows.
+      if (process.platform !== "win32") {
+        const readOnlyDir = path.join(dir, "readonly");
+        await fs.mkdir(readOnlyDir);
+        await fs.chmod(readOnlyDir, 0o500);
+        try {
+          await assert.rejects(
+            () => withFileLock(path.join(readOnlyDir, ".lock"), async () => "never", { timeoutMs: 50 }),
+            (err) => err && err.code === "EACCES",
+          );
+        } finally {
+          await fs.chmod(readOnlyDir, 0o700);
+        }
       }
 
       const target = path.join(dir, "compact.json");

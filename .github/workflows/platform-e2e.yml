@@ -91,7 +91,9 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/magpie.exe" https://github.com/yetone/magpie-releases/releases/latest/download/magpie-cli-windows-amd64.exe
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # Git Bash must contribute a Windows-style path here: a POSIX-style
+          # /c/... entry resolves inside bash but breaks native Node spawn().
+          cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install agent CLIs (claude, codex, opencode)
         shell: bash

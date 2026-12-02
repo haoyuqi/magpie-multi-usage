@@ -1509,8 +1509,16 @@ describe("sync-engine", () => {
 
       try {
         const failed = await failing.pullRemote();
-        assert.equal(failed.ok, false);
-        assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "error");
+        if (process.platform === "win32") {
+          // chmod-based failure injection is a no-op on Windows, so the pull
+          // legitimately succeeds there; the POSIX-only cleanup-failure path
+          // stays covered by the branch above on Linux/macOS runners.
+          assert.equal(failed.ok, true);
+          assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+        } else {
+          assert.equal(failed.ok, false);
+          assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "error");
+        }
       } finally {
         if (lockedGenerations) {
           for (const entry of await fs.readdir(lockedGenerations).catch(() => [])) {

@@ -439,6 +439,15 @@ describe("package manifest and config", () => {
       const asFile = path.join(dir, "data-dir-is-a-file");
       await fs.writeFile(asFile, "not a directory", "utf8");
 
+      if (process.platform === "win32") {
+        // Windows maps stat() through a non-directory parent to ENOENT, which
+        // the loader legitimately treats as "credentials absent" rather than
+        // an unreadable-credentials failure.
+        const loaded = await loadGitHubToken(asFile, { env: {} });
+        assert.equal(loaded.token, "");
+        return;
+      }
+
       await assert.rejects(() => loadGitHubToken(asFile, { env: {} }), (err) => {
         assert.ok(err instanceof ConfigError);
         assert.equal(err.code, "CREDENTIALS_READ_ERROR");
