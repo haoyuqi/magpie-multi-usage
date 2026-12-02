@@ -26,7 +26,7 @@ magpie plugin add /path/to/magpie-multi-usage
 
 Open **Multi-Device Usage** (**多端用量**) in the Magpie sidebar — local usage loads automatically with zero setup.
 
-Bundled vendor logos load in the Models and Providers tabs in Magpie Desktop and Magpie Web.
+Bundled agent, model, and provider logos load in the Agents, Models, and Providers tabs in Magpie Desktop and Magpie Web.
 
 ## Multi-device relay setup
 
@@ -41,7 +41,7 @@ See the full **[Configuration Guide](docs/configuration.md)** for step-by-step G
 ## How it works
 
 1. Each device incrementally pulls its own usage from Magpie's loopback API and publishes sanitized monthly snapshots into its own `<prefix>/<device-id>/` folder — one atomic commit per device, no cross-machine conflicts.
-2. Any machine aggregates on read: combined and per-device totals, two-tone token bars (hourly slots for **Today**, consecutive daily slots for **7d/30d**, active days for **All**), clickable device filters, and tabbed **Agents / Models / Providers** breakdowns. Today's local usage is bucketed by civil hour in the reporting timezone; remote devices only publish daily totals, so their contribution appears as a separate daily-only total instead of invented hours. Today keeps all 24 hourly bars while the axis labels every two hours (compact on narrow screens). Hover a bar, or focus the chart and use the arrow keys, for the same per-bucket detail. Offline devices keep their last hash-verified cached snapshot, flagged as cached, and unavailable sources never render as false zeros. Recognized models and providers also show their real vendor logo in the breakdown lists — bundled with the plugin and served offline, with no external requests — and fall back to a neutral glyph otherwise.
+2. Any machine aggregates on read: combined and per-device totals, two-tone token bars (hourly slots for **Today**, consecutive daily slots for **7d/30d**, active days for **All**), clickable device filters, and tabbed **Agents / Models / Providers** breakdowns. Today's local usage is bucketed by civil hour in the reporting timezone; remote devices only publish daily totals, so their contribution appears as a separate daily-only total instead of invented hours. Today keeps all 24 hourly bars while the axis labels every two hours (compact on narrow screens). Hover a bar, or focus the chart and use the arrow keys, for the same per-bucket detail. Offline devices keep their last hash-verified cached snapshot, flagged as cached, and unavailable sources never render as false zeros. Recognized agents, models, and providers also show their real logos in the breakdown lists — bundled with the plugin and served offline, with no external requests — and fall back to a neutral glyph otherwise.
 
 ## Relay repository layout
 

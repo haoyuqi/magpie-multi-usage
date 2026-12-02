@@ -32,6 +32,7 @@
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --ease: cubic-bezier(.23, 1, .32, 1);
+  --logo-invert: 0;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -61,6 +62,7 @@
     --amber: #f2b544;
     --amber-soft: #3f3220;
     --shadow: 0 16px 44px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .3), 0 0 0 .5px rgba(255, 255, 255, .1);
+    --logo-invert: 1;
   }
 }
 
@@ -90,6 +92,7 @@
   --amber: #f2b544;
   --amber-soft: #3f3220;
   --shadow: 0 16px 44px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .3), 0 0 0 .5px rgba(255, 255, 255, .1);
+  --logo-invert: 1;
 }
 
 * {
@@ -586,6 +589,13 @@ select:focus-visible {
   height: 16px;
   border-radius: 3px;
   display: block;
+  object-fit: contain;
+}
+
+/* Monochrome brand SVGs (no -color suffix) invert to light ink on dark themes,
+   matching Magpie's --logo-invert convention. */
+.vendor-logo:not([src$="-color.svg"]) {
+  filter: invert(var(--logo-invert, 0));
 }
 
 .row.stat .who {

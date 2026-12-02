@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  BUNDLED_ICON_KEYS,
   MESSAGES,
   buildDailyChartModel,
   buildTokenMix,
@@ -24,6 +25,7 @@ import {
   trendFocusTarget,
   trendLabelEvery,
   trendShowLabel,
+  vendorIconForAgent,
   vendorIconForModel,
   vendorIconForProvider,
 } from "../src/ui/view-model.mjs";
@@ -388,24 +390,98 @@ describe("ui view-model and safety invariants", () => {
 
     const providerPairs = [
       ["anthropic", "claude-color"],
+      ["claude", "claude-color"],
       ["openai", "openai"],
+      ["codex", "codex-color"],
+      ["chatgpt", "codex-color"],
       ["google", "gemini-color"],
+      ["gemini", "gemini-color"],
+      ["vertex", "vertexai-color"],
+      ["vertexai", "vertexai-color"],
+      ["google-vertex", "vertexai-color"],
+      ["antigravity", "antigravity-color"],
+      ["agy", "antigravity-color"],
+      ["copilot", "githubcopilot"],
+      ["github-copilot", "githubcopilot"],
+      ["kiro", "kiro-color"],
       ["deepseek", "deepseek-color"],
       ["xai", "xai"],
       ["kimi", "kimi"],
       ["moonshot", "kimi"],
+      ["moonshot-cn", "kimi"],
+      ["kimi-code", "kimi"],
+      ["kimi-code-cn", "kimi"],
       ["zhipu", "zhipu-color"],
       ["zai", "zhipu-color"],
       ["qwen", "qwen-color"],
+      ["qwen-cn", "qwen-color"],
+      ["qwen-token-plan", "qwen-color"],
+      ["qwencloud", "qwen-color"],
+      ["qwencloud-token-plan", "qwen-color"],
+      ["qwen-decision", "qwen-color"],
       ["alibaba", "qwen-color"],
+      ["bailian", "bailian-color"],
+      ["bailian-token-plan", "bailian-color"],
+      ["alibaba-token-plan", "bailian-color"],
+      ["bailian-decision", "bailian-color"],
+      ["baidu-qianfan", "baiducloud-color"],
+      ["qianfan", "baiducloud-color"],
+      ["tencent-cloud", "tencentcloud-color"],
+      ["tencentcloud", "tencentcloud-color"],
+      ["huaweicloud", "huaweicloud-color"],
+      ["huawei-cloud", "huaweicloud-color"],
+      ["volcengine", "volcengine-color"],
+      ["volcengine-decision", "volcengine-color"],
+      ["ark", "volcengine-color"],
       ["mistral", "mistral-color"],
       ["minimax", "minimax-color"],
+      ["minimax-cn", "minimax-color"],
       ["xiaomi", "mimocode"],
       ["stepfun", "stepfun"],
+      ["stepfun-cn", "stepfun"],
       ["groq", "groq"],
       ["openrouter", "openrouter"],
       ["azure", "azure-color"],
+      ["azure-openai", "azure-color"],
       ["bedrock", "bedrock-color"],
+      ["bedrock-mantle", "bedrock-color"],
+      ["ollama", "ollama"],
+      ["ollama-cloud", "ollama"],
+      ["lmstudio", "lmstudio"],
+      ["lm-studio", "lmstudio"],
+      ["vercel", "vercel"],
+      ["vercel-jev", "vercel"],
+      ["together", "together-color"],
+      ["togetherai", "together-color"],
+      ["fireworks", "fireworks-color"],
+      ["fireworks-nexus", "fireworks-color"],
+      ["siliconflow", "siliconcloud-color"],
+      ["siliconcloud", "siliconcloud-color"],
+      ["nvidia", "nvidia-color"],
+      ["nvidia-nim", "nvidia-color"],
+      ["cloudflare", "cloudflare-color"],
+      ["cloudflare-jev", "cloudflare-color"],
+      ["workersai", "cloudflare-color"],
+      ["modelscope", "modelscope-color"],
+      ["aihubmix", "aihubmix-color"],
+      ["302ai", "ai302-color"],
+      ["voyage", "voyage-color"],
+      ["voyageai", "voyage-color"],
+      ["opencode", "opencode"],
+      ["opencode-go", "opencode"],
+      ["opencode-zen", "opencode"],
+      ["cline", "cline"],
+      ["clinepass", "cline"],
+      ["kilo", "kilo"],
+      ["nebius", "nebius"],
+      ["perplexity", "perplexity-color"],
+      ["cohere", "cohere-color"],
+      ["huggingface", "huggingface-color"],
+      ["github", "github"],
+      ["magpie", "magpie"],
+      ["remote-magpie", "magpie"],
+      ["qoder", "qoder"],
+      ["qoder-cn", "qoder"],
     ];
     for (const [provider, icon] of providerPairs) {
       assert.equal(vendorIconForProvider(provider), icon, provider);
@@ -420,6 +496,101 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(vendorIconForProvider("constructor"), "");
     assert.equal(vendorIconForProvider(null), "");
     assert.equal(vendorIconForProvider(42), "");
+
+    const agentPairs = [
+      ["claude", "claudecode-color"],
+      ["claude-code", "claudecode-color"],
+      ["Claude Code", "claudecode-color"],
+      ["cc", "claudecode-color"],
+      ["claude-desktop", "claudecode-color"],
+      ["codex", "codex-color"],
+      ["codex-cli", "codex-color"],
+      ["gemini", "geminicli-color"],
+      ["gemini-cli", "geminicli-color"],
+      ["Gemini CLI", "geminicli-color"],
+      ["agy", "antigravity-color"],
+      ["antigravity", "antigravity-color"],
+      ["antigravity-cli", "antigravity-color"],
+      ["opencode", "opencode"],
+      ["cursor", "cursor"],
+      ["cursor-agent", "cursor"],
+      ["zed", "zed"],
+      ["vscode", "vscode"],
+      ["vscodium", "vscode"],
+      ["copilot", "githubcopilot"],
+      ["gh-copilot", "githubcopilot"],
+      ["cline", "cline"],
+      ["roo", "roocode"],
+      ["roocode", "roocode"],
+      ["kilo", "kilo"],
+      ["kilocode", "kilo"],
+      ["windsurf", "windsurf"],
+      ["trae", "trae"],
+      ["kiro", "kiro-color"],
+      ["amp", "amp-color"],
+      ["goose", "goose"],
+      ["pi", "pi"],
+      ["devin", "devin"],
+      ["droid", "factory"],
+      ["factory", "factory"],
+      ["hermes", "hermes"],
+      ["hermes-agent", "hermes"],
+      ["kimi", "kimi"],
+      ["kimi-code", "kimi"],
+      ["qwen", "qwen-color"],
+      ["qwen-code", "qwen-color"],
+      ["mimocode", "mimocode"],
+      ["stepcode", "stepfun"],
+      ["qoder", "qoder"],
+      ["codebuddy", "codebuddy-color"],
+      ["openclaw", "openclaw"],
+      ["cherrystudio", "cherrystudio-color"],
+      ["Cherry Studio", "cherrystudio-color"],
+      ["lobehub", "lobehub-color"],
+      ["raycast", "raycast"],
+      ["obsidian", "obsidian"],
+      ["grok", "xai"],
+      ["magpie", "magpie"],
+      ["curl", "curl"],
+      ["memory", "memory"],
+    ];
+    for (const [agent, icon] of agentPairs) {
+      assert.equal(vendorIconForAgent(agent), icon, agent);
+      assert.equal(vendorIconForAgent(agent.toUpperCase()), icon, agent.toUpperCase());
+    }
+
+    // Profile-scoped Magpie agent ids resolve by their base id; unknown,
+    // prefix-only, prototype, and non-string inputs return "".
+    assert.equal(vendorIconForAgent("hermes#work"), "hermes");
+    assert.equal(vendorIconForAgent("claude#personal"), "claudecode-color");
+    assert.equal(vendorIconForAgent("#only-profile"), "");
+    assert.equal(vendorIconForAgent("claude-custom"), "");
+    assert.equal(vendorIconForAgent("claude "), "");
+    assert.equal(vendorIconForAgent(""), "");
+    assert.equal(vendorIconForAgent("__proto__"), "");
+    assert.equal(vendorIconForAgent("constructor"), "");
+    assert.equal(vendorIconForAgent(null), "");
+    assert.equal(vendorIconForAgent(42), "");
+  });
+
+  it("keeps bundled SVG icon files in sync with view-model mappings and free of scripts or external URLs", async () => {
+    const iconsDir = path.resolve(import.meta.dirname, "..", "src", "ui", "icons");
+    const diskEntries = (await fs.readdir(iconsDir)).sort();
+    const expectedEntries = BUNDLED_ICON_KEYS.map((key) => `${key}.svg`).sort();
+
+    assert.deepEqual(diskEntries, expectedEntries, "src/ui/icons/ must match BUNDLED_ICON_KEYS 1-to-1");
+    for (const key of BUNDLED_ICON_KEYS) {
+      assert.match(key, /^[a-z0-9-]+$/, `invalid icon key: ${key}`);
+      const content = await fs.readFile(path.join(iconsDir, `${key}.svg`), "utf8");
+      assert.match(content, /<svg[\s>]/i, `${key}.svg must be an SVG document`);
+      assert.doesNotMatch(content, /<script\b/i, `${key}.svg must not contain <script>`);
+      assert.doesNotMatch(content, /\bon[a-z]+\s*=/i, `${key}.svg must not contain inline event handlers`);
+      assert.doesNotMatch(content, /<foreignObject\b/i, `${key}.svg must not contain <foreignObject>`);
+      const withoutXmlns = content.replace(/http:\/\/www\.w3\.org\/(2000\/svg|1999\/xlink)/g, "");
+      assert.doesNotMatch(withoutXmlns, /https?:\/\//i, `${key}.svg must not reference external URLs`);
+      assert.doesNotMatch(withoutXmlns, /url\(\s*["']?(?!#)/i, `${key}.svg must not contain external url()`);
+      assert.doesNotMatch(withoutXmlns, /\b(?:xlink:)?href\s*=\s*["']?(?!#)/i, `${key}.svg must not contain external href`);
+    }
   });
 
   it("enforces relative ./ paths and safe DOM rendering in src/ui/app.js", async () => {
