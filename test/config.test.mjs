@@ -7,8 +7,10 @@ import {
   clearGitHubToken,
   ConfigError,
   DEFAULT_CONFIG,
+  DEFAULT_GITHUB_API_BASE_URL,
   getConfigPaths,
   getPublicConfigView,
+  GITHUB_API_BASE_ENV,
   GITHUB_TOKEN_ENV,
   loadConfig,
   loadGitHubToken,
@@ -22,6 +24,7 @@ import {
   normalizePushIntervalSec,
   normalizeRepo,
   resolveDataDir,
+  resolveGitHubApiBaseUrl,
   resolveMagpieConfigDir,
   sanitizeConfig,
   saveConfig,
@@ -441,6 +444,49 @@ describe("package manifest and config", () => {
         assert.equal(err.code, "CREDENTIALS_READ_ERROR");
         return true;
       });
+    });
+  });
+});
+
+describe("resolveGitHubApiBaseUrl", () => {
+  it("prefers the explicit argument over the env var and the default", () => {
+    const env = { [GITHUB_API_BASE_ENV]: "http://env.example" };
+    assert.equal(
+      resolveGitHubApiBaseUrl(env, "  http://explicit.example  "),
+      "http://explicit.example",
+    );
+  });
+
+  it("resolves the env override as an absolute http or https URL", () => {
+    assert.equal(resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "http://127.0.0.1:8089" }), "http://127.0.0.1:8089/");
+    assert.equal(
+      resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "https://ghe.example.com/api/v3" }),
+      "https://ghe.example.com/api/v3",
+    );
+  });
+
+  it("falls back to the public GitHub default when unset, empty, or non-string", () => {
+    assert.equal(resolveGitHubApiBaseUrl({}), DEFAULT_GITHUB_API_BASE_URL);
+    assert.equal(resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "" }), DEFAULT_GITHUB_API_BASE_URL);
+    assert.equal(resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "   " }), DEFAULT_GITHUB_API_BASE_URL);
+    assert.equal(resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: 42 }), DEFAULT_GITHUB_API_BASE_URL);
+    assert.equal(resolveGitHubApiBaseUrl(undefined), DEFAULT_GITHUB_API_BASE_URL);
+  });
+
+  it("rejects an unparseable override with GITHUB_API_BASE_INVALID", () => {
+    assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "not a url" }), (err) => {
+      assert.ok(err instanceof ConfigError);
+      assert.equal(err.code, "GITHUB_API_BASE_INVALID");
+      assert.ok(err.message.includes(GITHUB_API_BASE_ENV));
+      return true;
+    });
+  });
+
+  it("rejects non-http(s) protocols with GITHUB_API_BASE_INVALID", () => {
+    assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "ftp://example.com" }), (err) => {
+      assert.ok(err instanceof ConfigError);
+      assert.equal(err.code, "GITHUB_API_BASE_INVALID");
+      return true;
     });
   });
 });

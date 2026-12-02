@@ -7,6 +7,8 @@ export const PLUGIN_ID = "magpie-multi-usage";
 export const GITHUB_TOKEN_ENV = "MAGPIE_MULTI_USAGE_GITHUB_TOKEN";
 export const DATA_DIR_ENV = "MAGPIE_MULTI_USAGE_DATA_DIR";
 export const MAGPIE_CONFIG_DIR_ENV = "MAGPIE_CONFIG_DIR";
+export const GITHUB_API_BASE_ENV = "MAGPIE_MULTI_USAGE_GITHUB_API_BASE";
+export const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
 
 export const DEFAULT_CONFIG = Object.freeze({
   port: 18792,
@@ -34,6 +36,42 @@ export class ConfigError extends Error {
     this.name = "ConfigError";
     this.code = code;
   }
+}
+
+/**
+ * Resolve the GitHub REST API base URL used by the relay store.
+ *
+ * Precedence: an explicitly injected `explicitApiBaseUrl` (internal callers and
+ * tests) beats `MAGPIE_MULTI_USAGE_GITHUB_API_BASE`, which beats the public
+ * GitHub default. The env override exists for GitHub Enterprise Server hosts
+ * and offline test relays. A configured value that is not an absolute http(s)
+ * URL throws `GITHUB_API_BASE_INVALID` instead of silently falling back to
+ * https://api.github.com — an invalid override must never redirect sanitized
+ * usage data to the real GitHub API.
+ */
+export function resolveGitHubApiBaseUrl(env, explicitApiBaseUrl) {
+  const explicit = typeof explicitApiBaseUrl === "string" ? explicitApiBaseUrl.trim() : "";
+  if (explicit) {
+    return explicit;
+  }
+  const raw = typeof env?.[GITHUB_API_BASE_ENV] === "string" ? env[GITHUB_API_BASE_ENV].trim() : "";
+  if (!raw) {
+    return DEFAULT_GITHUB_API_BASE_URL;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (error) {
+    throw new ConfigError(
+      "GITHUB_API_BASE_INVALID",
+      `Invalid ${GITHUB_API_BASE_ENV}: ${raw}`,
+      { cause: error },
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must use http or https.`);
+  }
+  return parsed.href;
 }
 
 /**

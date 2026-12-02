@@ -4,10 +4,9 @@ import {
   isValidCalendarMonth,
   SCHEMA_VERSION,
 } from "./aggregator.mjs";
-import { normalizeBranch, normalizePrefix, normalizeRepo } from "./config.mjs";
+import { DEFAULT_GITHUB_API_BASE_URL, normalizeBranch, normalizePrefix, normalizeRepo } from "./config.mjs";
 import { DEVICE_ID_PATTERN } from "./magpie-client.mjs";
 
-const DEFAULT_API_BASE_URL = "https://api.github.com";
 const DAY_NUMERIC_FIELDS = [
   "calls",
   "errors",
@@ -233,7 +232,7 @@ export function createGitHubRelayStore({
   branch = "",
   prefix = "devices",
   token,
-  apiBaseUrl = DEFAULT_API_BASE_URL,
+  apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
   fetchImpl = globalThis.fetch,
   timeoutMs = 15000,
   pluginVersion = "0.3.6",

@@ -23,6 +23,7 @@ import {
   loadConfig,
   loadGitHubToken,
   resolveDataDir,
+  resolveGitHubApiBaseUrl,
 } from "./config.mjs";
 import { createGitHubRelayStore } from "./github-store.mjs";
 import {
@@ -282,12 +283,16 @@ export function createSyncEngine({
     if (!config.repo || !token) {
       return { store: null, token: "" };
     }
+    // Resolved after the not-configured early return: local-only mode never
+    // depends on the relay API base, and an invalid MAGPIE_MULTI_USAGE_GITHUB_API_BASE
+    // only surfaces on paths that would actually talk to the relay.
+    const resolvedApiBaseUrl = resolveGitHubApiBaseUrl(env, apiBaseUrl);
     const store = storeFactory({
       repo: config.repo,
       branch: config.branch,
       prefix: config.prefix,
       token,
-      apiBaseUrl,
+      apiBaseUrl: resolvedApiBaseUrl,
       fetchImpl,
       pluginVersion,
     });
@@ -300,7 +305,26 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "push_disabled", writtenMonths: [] };
     }
 
-    const { store, token } = await resolveStore(config);
+    let store;
+    let token = "";
+    try {
+      ({ store, token } = await resolveStore(config));
+    } catch (error) {
+      const safeMessage = sanitizeErrorForUi(error, token);
+      await updateState((prev) => ({
+        ...prev,
+        lastPushAttemptAt: new Date(now()).toISOString(),
+        lastPushError: safeMessage,
+      }));
+      return {
+        ok: false,
+        skipped: false,
+        pushed: false,
+        code: error?.code || "PUSH_FAILED",
+        error: safeMessage,
+        writtenMonths: [],
+      };
+    }
     if (!store) {
       return { ok: true, skipped: true, reason: "not_configured", writtenMonths: [] };
     }
@@ -608,7 +632,26 @@ export function createSyncEngine({
       env,
       homeDir,
     });
-    const { store, token } = await resolveStore(config);
+    let store;
+    let token = "";
+    try {
+      ({ store, token } = await resolveStore(config));
+    } catch (error) {
+      const safeMessage = sanitizeErrorForUi(error, token);
+      const attemptIso = new Date(now()).toISOString();
+      await updateState((prev) => ({
+        ...prev,
+        lastPullAttemptAt: attemptIso,
+        lastPullError: safeMessage,
+      }));
+      return {
+        ok: false,
+        skipped: false,
+        code: error?.code || "REMOTE_LIST_FAILED",
+        error: safeMessage,
+        devices: {},
+      };
+    }
     if (!store) {
       return { ok: true, skipped: true, reason: "not_configured", devices: {} };
     }
@@ -848,7 +891,7 @@ export function createSyncEngine({
           branch: effectiveBranch,
           prefix: effectivePrefix,
           token: effectiveToken,
-          apiBaseUrl,
+          apiBaseUrl: resolveGitHubApiBaseUrl(env, apiBaseUrl),
           fetchImpl,
           pluginVersion,
         });

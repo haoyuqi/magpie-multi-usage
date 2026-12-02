@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
-import { getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
+import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import { createSyncEngine, getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
@@ -1538,6 +1538,119 @@ describe("sync-engine", () => {
       } finally {
         resetSharedSyncEngines();
       }
+    });
+  });
+});
+
+describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () => {
+  it("passes the env override to the relay store with explicit-argument precedence", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const captured = [];
+      const recordingFactory = (options) => {
+        captured.push(options.apiBaseUrl);
+        return createStubStoreFactory()({ repo: options.repo, branch: options.branch, prefix: options.prefix });
+      };
+
+      const envEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "http://127.0.0.1:8089" },
+        storeFactory: recordingFactory,
+      });
+      await envEngine.pushLocal({ force: true, skipIngest: true });
+      assert.deepEqual(captured, ["http://127.0.0.1:8089/"]);
+
+      const explicitEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        apiBaseUrl: "http://explicit.example",
+        env: { [GITHUB_API_BASE_ENV]: "http://127.0.0.1:8089" },
+        storeFactory: recordingFactory,
+      });
+      await explicitEngine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(captured[1], "http://explicit.example");
+
+      const defaultEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: {},
+        storeFactory: recordingFactory,
+      });
+      await defaultEngine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(captured[2], "https://api.github.com");
+    });
+  });
+
+  it("surfaces GITHUB_API_BASE_INVALID on push, pull, and test-connection without building a store", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+
+      let factoryCalls = 0;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "ftp://relay.example" },
+        storeFactory: () => {
+          factoryCalls += 1;
+          return createStubStoreFactory()();
+        },
+      });
+
+      const pushed = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.code, "GITHUB_API_BASE_INVALID");
+      assert.ok(pushed.error.includes(GITHUB_API_BASE_ENV));
+      let state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPushError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPushAttemptAt);
+
+      const pulled = await engine.pullRemote();
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.code, "GITHUB_API_BASE_INVALID");
+      state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPullError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPullAttemptAt);
+
+      const tested = await engine.testConnection({});
+      assert.equal(tested.ok, false);
+      assert.equal(tested.code, "GITHUB_API_BASE_INVALID");
+
+      assert.equal(factoryCalls, 0);
+    });
+  });
+
+  it("records the typed failure on the headless debounced push path", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "not a url" },
+        storeFactory: () => {
+          throw new Error("store must not be constructed");
+        },
+      });
+
+      const scheduled = await engine.scheduleDebouncedPush();
+      assert.equal(scheduled.ok, false);
+      assert.equal(scheduled.code, "GITHUB_API_BASE_INVALID");
+      const state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPushError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPushAttemptAt);
     });
   });
 });
