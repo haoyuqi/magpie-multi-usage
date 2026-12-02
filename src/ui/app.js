@@ -1005,8 +1005,11 @@ async function handleTestConnection() {
 }
 
 async function handleSaveSettings(event) {
-  event.preventDefault();
+  event?.preventDefault?.();
   const btn = document.getElementById("save-cfg-btn");
+  if (btn.disabled) {
+    return;
+  }
   btn.disabled = true;
   btn.textContent = t(state.lang, "saving");
   setFeedback("");
@@ -1084,7 +1087,17 @@ function wireEvents() {
     document.getElementById("clear-token-btn").classList.add("hidden");
   });
   document.getElementById("test-conn-btn").addEventListener("click", handleTestConnection);
+  document.getElementById("save-cfg-btn").addEventListener("click", handleSaveSettings);
   document.getElementById("settings-form").addEventListener("submit", handleSaveSettings);
+  document.getElementById("settings-form").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") {
+      return;
+    }
+    const tag = event.target?.tagName?.toUpperCase();
+    if (tag === "INPUT") {
+      handleSaveSettings(event);
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       closeSettingsDrawer();
