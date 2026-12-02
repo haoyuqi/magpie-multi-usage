@@ -1,0 +1,121 @@
+# Configuration Guide
+
+**English** | [简体中文](configuration.zh-CN.md)
+
+[← Back to README](../README.md)
+
+`magpie-multi-usage` works out of the box for local usage with zero configuration. To aggregate usage across multiple machines (workstations, laptops, and headless `magpie serve` nodes), configure a dedicated private GitHub repository as a sync relay.
+
+## 1. Create a dedicated private GitHub repository
+
+1. On GitHub, create a new repository solely for sanitized usage statistics (for example, `<you>/magpie-usage-stats`).
+2. Set visibility to **Private**.
+3. You can leave the repository completely empty (no README, `.gitignore`, or license required). When **Branch (optional)** is left blank — or set to the repository's default branch (such as `main`) — the first sync automatically initializes the default branch with `<prefix>/README.md` before committing your device snapshot.
+
+> [!IMPORTANT]
+> Do **not** reuse your Magpie configuration sync repository, and do **not** use a public repository. This plugin verifies `private === true` directly against GitHub metadata before every read and ref update, and refuses public repositories with `PUBLIC_REPO_REFUSED`.
+
+## 2. Create a GitHub Fine-grained PAT
+
+Create a GitHub **Fine-grained personal access token** scoped strictly to your dedicated stats repository:
+
+1. Sign in to GitHub and click your profile avatar in the top-right corner → **Settings**.
+2. In the left sidebar, scroll down and open **Developer settings** → **Personal access tokens** → **Fine-grained tokens**.
+3. Click **Generate new token**.
+4. Fill in **Token name** (for example, `magpie-usage-workstation` or `magpie-usage-viewer`) and choose an **Expiration**.
+5. Under **Resource owner**, select the account or organization that owns your dedicated stats repository.
+6. Under **Repository access**, select **Only select repositories** and choose only your dedicated private stats repository (for example, `<you>/magpie-usage-stats`).
+7. Under **Permissions** → **Repository permissions**, find **Contents** and choose access based on the machine's role:
+   - **Publishing machines** (workstations, laptops, headless nodes that upload their own usage): **Read and write** (`Contents: Read and write`).
+   - **Viewer-only machines** (dashboards that only read combined stats): **Read-only** (`Contents: Read-only`). Also uncheck **Publish this machine's usage** in Settings.
+   - Leave all other repository and account permissions set to **No access** (GitHub automatically includes `Metadata: Read-only`).
+8. Click **Generate token** and copy the token immediately (`github_pat_...`) — GitHub displays it only once.
+
+### Where to add the token
+
+- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → click the **Settings** (gear) icon in the top-right toolbar (or **Configure** in the banner) → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
+- **Headless `magpie serve` nodes**: pass the token via the `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` environment variable, or place it in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
+
+> [!CAUTION]
+> Never put a GitHub PAT in Magpie's `plugins.json` (`magpie.options`). The plugin strips secret keys from `config.json` and only reads PATs from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` or `0600`-mode `<dataDir>/credentials.json`.
+
+## 3. Settings page walkthrough
+
+Open **Multi-Device Usage** in the Magpie sidebar and click the **Settings** gear icon in the top-right corner to open the **Relay settings** modal.
+
+| UI Field | Config Key | Default | Description |
+| --- | --- | --- | --- |
+| **Language** | `lang` | `"auto"` | UI language: **Follow system** (`auto`), **English** (`en`), or **中文** (`zh`). Changing it switches the UI immediately and persists to `<dataDir>/config.json`. |
+| **Persistent device ID** | *(read-only)* | *(auto)* | Unique ID for this machine (read from Magpie's `usage-computer.json` when available, or generated and stored in `<dataDir>/state.json`). Determines this machine's `<prefix>/<device-id>/` folder in the relay repo. |
+| **Device display name** | `deviceName` | `""` | Optional friendly label (up to 80 characters). When blank, falls back to Magpie's `usage-computer.json` name, then OS hostname, then device ID. |
+| **Private GitHub repository** | `repo` | `""` | Dedicated private repository in `owner/repo` format (for example, `owner/magpie-usage-stats`). Leave blank for local-only mode. |
+| **Branch (optional)** | `branch` | `""` | Optional target branch name. Leave blank to use the repository's default branch. Custom branches must already exist on GitHub. |
+| **Folder prefix** | `prefix` | `"devices"` | Folder prefix inside the repository (`<prefix>/<device-id>/...`). Forward-slash separated path segments; leading/trailing slashes are trimmed. |
+| **GitHub Fine-grained PAT** | *(credentials)* | *(none)* | Paste a Fine-grained PAT to store it in `0600` `<dataDir>/credentials.json`. Leave blank to keep an already saved token. When configured, a masked hint (e.g., `gith...abcd`) is shown below the input; if supplied by `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, an env-var notice is shown instead. |
+| **Clear token** | *(action)* | — | Shown when a token is saved in `credentials.json`. Click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. |
+| **Publish this machine's usage** | `pushEnabled` | `true` | Upload this machine's sanitized monthly snapshots to the relay repo. Uncheck for read-only viewer mode. |
+| **Exclude cross-Magpie forwarded calls (via)** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
+| **Auto-push cooldown (seconds)** | `pushIntervalSec` | `300` | Minimum debounce interval (`30`–`86400` seconds) between automatic hook-triggered background pushes. |
+
+### Actions
+
+- **Test connection**: Performs a non-mutating check against GitHub using the current form values (falling back to the saved or environment token if the PAT field is blank). Verifies that the repository is private, checks branch reachability (noting `empty repo, will initialize on first sync` for an empty repo targeting its default branch), and reports detected token permissions (`read/write token` or `read-only token`).
+- **Save and sync**: Validates all settings and the token upfront, saves `<dataDir>/config.json` (and updates or clears `<dataDir>/credentials.json`), then immediately runs local ingest, optional push, and remote pull. Pressing `Enter` inside a form input also triggers **Save and sync**.
+
+## 4. Configuration reference
+
+### Plugin options (`magpie plugin options`)
+
+Options configured via `magpie plugin options` act as defaults; values saved in `<dataDir>/config.json` override them.
+
+| Option | Default | Constraints / Notes |
+| --- | --- | --- |
+| `port` | `18792` | Loopback port for the local page service on `127.0.0.1` (`1024`–`65535`). |
+| `dataDir` | `""` | Optional override for the plugin's isolated data directory (overridden by `MAGPIE_MULTI_USAGE_DATA_DIR`). |
+| `deviceName` | `""` | Custom label for this machine (max 80 chars). Falls back to `usage-computer.json` name, OS hostname, then device ID. |
+| `repo` | `""` | Dedicated private GitHub repository in `owner/repo` format. |
+| `branch` | `""` | Optional target branch (defaults to the repository's default branch). |
+| `prefix` | `"devices"` | Folder prefix inside the repository (`<prefix>/<device-id>/...`). |
+| `pushEnabled` | `true` | Publish this machine's sanitized snapshots to the relay repo. Set `false` for viewer-only mode. |
+| `pushIntervalSec` | `300` | Minimum debounce interval in seconds (`30`–`86400`) between automatic hook-triggered pushes. |
+| `filterForwarded` | `true` | Exclude cross-Magpie forwarded calls (`via !== ""`) to prevent double-counting. |
+| `lang` *(config.json)* | `"auto"` | UI language (`auto`, `en`, or `zh`), persisted in `<dataDir>/config.json`. |
+
+### Environment variables
+
+| Variable | Description |
+| --- | --- |
+| `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | Fine-grained GitHub PAT. Takes precedence over `<dataDir>/credentials.json`. |
+| `MAGPIE_MULTI_USAGE_DATA_DIR` | Override plugin data directory. Precedence: `MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` or `~/.local/share/magpie-multi-usage` (POSIX) / `%LOCALAPPDATA%\magpie-multi-usage` (Windows). |
+| `MAGPIE_ADDR` | Optional loopback Magpie gateway address (falls back to read-only `<magpieConfigDir>/settings.json`, then `http://127.0.0.1:3425`). |
+| `MAGPIE_CONFIG_DIR` | Optional read-only Magpie configuration directory path (falls back to `$XDG_CONFIG_HOME/magpie`, then `~/.config/magpie`). |
+
+## 5. Headless `magpie serve` setup
+
+On servers without a desktop UI:
+
+1. Configure non-sensitive options via `magpie plugin options` (for example, `repo`, `deviceName`, `pushEnabled`, `pushIntervalSec`).
+2. Supply the Fine-grained PAT using one of two secure methods:
+   - **Environment variable (recommended for systemd/Docker)**: set `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...` in the service environment.
+   - **Credentials file**: create `<dataDir>/credentials.json` with mode `0600` (owner read/write only):
+     ```bash
+     mkdir -p ~/.local/share/magpie-multi-usage
+     chmod 700 ~/.local/share/magpie-multi-usage
+     printf '{"githubToken":"github_pat_..."}\n' > ~/.local/share/magpie-multi-usage/credentials.json
+     chmod 600 ~/.local/share/magpie-multi-usage/credentials.json
+     ```
+3. Restart `magpie serve`.
+
+> [!NOTE]
+> Background publishing on headless servers is triggered by completed gateway requests via Magpie's read-only hook (`hooks.mjs`). If a node routes zero traffic through the gateway (for example, local CLI sessions only), open the plugin page or trigger a refresh once to publish those sessions.
+
+## 6. Troubleshooting
+
+- **`PUBLIC_REPO_REFUSED`**: The configured repository is public (or GitHub did not confirm `private === true`). Switch to a dedicated private repository.
+- **`BRANCH_NOT_FOUND` on Test connection**: The configured custom branch does not exist yet, or the repository is empty and a non-default branch was specified. Leave **Branch (optional)** blank to use and auto-initialize the default branch, or create the custom branch on GitHub first.
+- **`CREDENTIALS_INSECURE_PERMISSIONS`**: On Linux/macOS, `<dataDir>/credentials.json` is readable by group or others. Restrict permissions with `chmod 600 <dataDir>/credentials.json`.
+- **Rotating or clearing a token**:
+  - **Rotate**: generate a new Fine-grained PAT on GitHub, paste it into **GitHub Fine-grained PAT** in Settings, click **Test connection**, then **Save and sync** (or update `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` and restart Magpie).
+  - **Clear**: in Settings, click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. If the token comes from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, unset the variable and restart Magpie.
+- **Device name shows the hostname or device ID**: Set a friendly label in **Settings → Device display name**, then click **Save and sync**.
+- **Resetting local plugin state**: Remove `<dataDir>` (default `~/.local/share/magpie-multi-usage` on POSIX or `%LOCALAPPDATA%\magpie-multi-usage` on Windows). Magpie's own data in `~/.config/magpie` is never modified and re-ingests cleanly on next open.

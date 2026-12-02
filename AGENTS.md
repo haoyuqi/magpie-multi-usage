@@ -5,10 +5,11 @@ This guide supplements global instructions. Follow the user's requirements for t
 ## Reading order
 
 - [README.md](README.md): user-facing overview, setup, and usage.
+- [docs/configuration.md](docs/configuration.md) / [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md): user-facing configuration guide, GitHub PAT setup, Settings UI walkthrough, plugin options, and environment variables.
 - [docs/code-map.md](docs/code-map.md): locate features, modules, routes, schemas, and runtime paths.
 - [docs/code-standards.md](docs/code-standards.md): runtime, security, coding style, error-handling, and testing rules.
 
-Read the owning reference and verify it against the source before changing code. **Every code change must synchronously update the corresponding documentation** (`docs/code-map.md`, `docs/code-standards.md`, and `README.md` when user-facing behavior changes) in the same change or PR. If no documentation update is needed, state why (`N/A`) explicitly. Keep each fact in one place.
+Read the owning reference and verify it against the source before changing code. **Every code change must synchronously update the corresponding documentation** (`docs/code-map.md`, `docs/code-standards.md`, both `docs/configuration.md` and `docs/configuration.zh-CN.md` whenever settings, plugin options, or environment variables change, and `README.md` / `README.zh-CN.md` when user-facing behavior changes) in the same change or PR. If no documentation update is needed, state why (`N/A`) explicitly. Keep each fact in one place.
 
 ## Boundaries
 
