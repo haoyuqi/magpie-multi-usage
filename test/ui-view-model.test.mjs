@@ -12,6 +12,7 @@ import {
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
+  formatTestConnectionFeedback,
   formatTimestamp,
   formatTrendPointLabel,
   formatTrendPointTitle,
@@ -436,5 +437,29 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(appJs.includes("./api/test-connection"), true);
     assert.equal(indexHtml.includes('href="./app.css"'), true);
     assert.equal(indexHtml.includes('src="./app.js"'), true);
+  });
+
+  it("formats test-connection feedback from top-level canPush without mislabeling unknown permissions", () => {
+    assert.equal(
+      formatTestConnectionFeedback({ repo: "a/b", branch: "main", branchExists: true, canPush: true }),
+      "Private repository verified: a/b [main, read/write token]",
+    );
+    assert.equal(
+      formatTestConnectionFeedback({ repo: "a/b", branch: "main", branchExists: true, canPush: false }, "en"),
+      "Private repository verified: a/b [main, read-only token]",
+    );
+    assert.equal(
+      formatTestConnectionFeedback({ repo: "a/b", branch: "main", branchExists: true, canPush: null }, "en"),
+      "Private repository verified: a/b [main]",
+    );
+    // Intentional zh assertion for the localized feedback string.
+    assert.equal(
+      formatTestConnectionFeedback({ repo: "a/b", branch: "main", branchExists: false, canPush: true }, "zh"),
+      "私有仓库校验通过: a/b [main (分支尚未初始化), 读写权限]",
+    );
+    assert.equal(
+      formatTestConnectionFeedback(null, "en"),
+      "Private repository verified:  [ (branch not initialized yet)]",
+    );
   });
 });

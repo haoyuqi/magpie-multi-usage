@@ -652,3 +652,22 @@ export function isUnverifiedEmptyTrendPoint(point, availability = "ok") {
   return ["totalTokens", "calls", "errors", "cost", "input", "output", "cacheRead", "cacheWrite"]
     .every((key) => !Number(point[key]));
 }
+
+/**
+ * Format /api/test-connection success feedback using top-level canPush
+ * (true -> read/write, false -> read-only, null/absent -> omitted so unknown
+ * permissions are never mislabeled as read-only).
+ */
+export function formatTestConnectionFeedback(res, lang = "en") {
+  const branch = res?.branch || "";
+  const branchNote = res?.branchExists
+    ? branch
+    : `${branch} (${t(lang, "branchMissingWarning")})`;
+  const parts = [branchNote];
+  if (res?.canPush === true) {
+    parts.push(t(lang, "readWriteNote"));
+  } else if (res?.canPush === false) {
+    parts.push(t(lang, "readOnlyNote"));
+  }
+  return `${t(lang, "testSuccess")}: ${res?.repo || ""} [${parts.join(", ")}]`;
+}

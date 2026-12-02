@@ -10,6 +10,7 @@ import {
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
+  formatTestConnectionFeedback,
   formatTimestamp,
   formatTrendPointTitle,
   formatUsd,
@@ -989,13 +990,7 @@ async function handleTestConnection() {
         githubToken: payload.githubToken,
       },
     });
-    const permNote = res.permissions?.canPush
-      ? t(state.lang, "readWriteNote")
-      : t(state.lang, "readOnlyNote");
-    const branchNote = res.branchExists
-      ? `${res.branch}`
-      : `${res.branch} (${t(state.lang, "branchMissingWarning")})`;
-    setFeedback(`${t(state.lang, "testSuccess")}: ${res.repo} [${branchNote}, ${permNote}]`, "ok");
+    setFeedback(formatTestConnectionFeedback(res, state.lang), "ok");
   } catch (err) {
     setFeedback(err.message, "err");
   } finally {
