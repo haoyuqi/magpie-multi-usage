@@ -1,0 +1,106 @@
+name: Platform e2e
+
+# Real-environment end-to-end verification on all three officially supported
+# platforms (Linux, Windows, macOS) using GitHub-hosted runners:
+#
+# - offline-suite: the existing offline unit suite (Node + Bun) run on every
+#   platform with an isolated throwaway HOME, with the existing ubuntu CI
+#   (ci.yml) untouched;
+# - platform-e2e: the real magpie-multi-usage plugin inside a real Magpie
+#   instance against an in-process fake LLM upstream and the offline suite's
+#   fake GitHub relay (loopback only, no vendor keys, no real GitHub), driven
+#   by .github/e2e/run.mjs. Asserts real gateway usage ingestion, agent wiring
+#   at OS-correct config paths, per-OS dataDir resolution, POSIX 0600 modes,
+#   hooks.mjs debounced background publish, and the manifest platform field.
+#
+# Triggers: runs on pull requests (this is the PR-level three-platform
+# verification), plus workflow_dispatch for manual runs. Note GitHub only
+# registers a workflow_dispatch after the file exists on the default branch.
+#
+# Windows uses the terminal-only magpie CLI build (magpie-cli-windows-amd64.exe
+# from the latest yetone/magpie-releases release); POSIX installs via the
+# official install.sh --tui. macOS runners are Apple Silicon and install.sh
+# ships the arm64 build.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-suite:
+    name: Offline suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Node offline test suite with isolated HOME
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          node --test test/*.test.mjs
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Run Bun offline test suite with isolated HOME
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          bun test test/
+
+  platform-e2e:
+    name: Real magpie e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Magpie (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://usemagpie.ai/install.sh | sh -s -- --tui
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Magpie (Windows, terminal-only build)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/magpie.exe" https://github.com/yetone/magpie-releases/releases/latest/download/magpie-cli-windows-amd64.exe
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install agent CLIs (claude, codex, opencode)
+        shell: bash
+        run: npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai
+
+      - name: Verify magpie is on PATH
+        shell: bash
+        run: magpie --version
+
+      - name: Run platform e2e driver
+        shell: bash
+        run: node .github/e2e/run.mjs --repo "$GITHUB_WORKSPACE" --platform "${{ matrix.os }}"
