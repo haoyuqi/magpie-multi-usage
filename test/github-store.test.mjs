@@ -431,14 +431,14 @@ describe("github-store failpoint matrix", () => {
   });
 
   it("reports branch probe failures and resolves the default branch", async () => {
-    let branchResponse = { status: 200, body: { name: "main" } };
+    let refResponse = { status: 200, body: { ref: "refs/heads/main", object: { sha: "abc123" } } };
     let metaWithoutDefault = repoMetadata({ default_branch: undefined });
     const fake = createScriptedGitHub((op) => {
       if (op.path === "/repos/owner/repo") {
         return { status: 200, body: metaWithoutDefault };
       }
-      if (op.path.startsWith("/repos/owner/repo/branches/")) {
-        return branchResponse;
+      if (op.path.startsWith("/repos/owner/repo/git/ref/heads/")) {
+        return refResponse;
       }
       return { status: 404, body: {} };
     });
@@ -448,8 +448,22 @@ describe("github-store failpoint matrix", () => {
       const ok = await store.testConnection();
       assert.equal(ok.ok, true);
       assert.equal(ok.branch, "main");
+      assert.equal(ok.emptyRepo, false);
 
-      branchResponse = { status: 500, raw: "boom" };
+      // Non-empty-repo 409 responses (different message or invalid JSON) must still error.
+      refResponse = { status: 409, body: { message: "Other conflict" } };
+      await assert.rejects(
+        () => store.testConnection(),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 409,
+      );
+
+      refResponse = { status: 409, raw: "not-json" };
+      await assert.rejects(
+        () => store.testConnection(),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 409,
+      );
+
+      refResponse = { status: 500, raw: "boom" };
       await assert.rejects(
         () => store.testConnection(),
         (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 500,
@@ -910,6 +924,171 @@ describe("github-store failpoint matrix", () => {
       const plain = await store.fetchDeviceMonth("aaaaaaaaaaaaaaaa", "2026-10");
       assert.equal(plain.etag, null);
       assert.equal(plain.sha, null);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("accepts an empty private repo on its default branch and auto-initializes on first publish", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/empty-stats": { private: true, empty: true, defaultBranch: "main" },
+      },
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const customBranchStore = createGitHubRelayStore({
+        repo: "owner/empty-stats",
+        branch: "dev",
+        token: TOKEN,
+        apiBaseUrl,
+      });
+      const customConn = await customBranchStore.testConnection();
+      assert.equal(customConn.ok, false);
+      assert.equal(customConn.code, "BRANCH_NOT_FOUND");
+      assert.equal(customConn.emptyRepo, true);
+
+      const oct = buildMonthlySnapshot({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        month: "2026-10",
+        rows: [
+          normalizeFeedRow({
+            id: "r1",
+            t: "2026-10-20T10:00:00Z",
+            agent: "claude",
+            provider: "anthropic",
+            model: "claude-sonnet-4",
+            in: 100,
+            out: 50,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.01,
+            status: 200,
+          }, { timeZone: "UTC" }),
+        ],
+      });
+      const manifest = buildDeviceManifest({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        displayName: "Fresh Machine",
+        snapshots: [oct.snapshot],
+      });
+
+      await assert.rejects(
+        () => customBranchStore.publishDevice({
+          deviceId: "aaaaaaaaaaaaaaaa",
+          manifest,
+          changedMonths: [{ month: "2026-10", snapshot: oct.snapshot }],
+        }),
+        (err) => err instanceof GitHubStoreError && err.code === "BRANCH_NOT_FOUND",
+      );
+      assert.equal(fake.operations.some((op) => op.method === "PUT"), false);
+
+      // Default branch on empty repo passes testConnection without mutating the repo.
+      const store = createGitHubRelayStore({ repo: "owner/empty-stats", token: TOKEN, apiBaseUrl });
+      const connBefore = await store.testConnection();
+      assert.equal(connBefore.ok, true);
+      assert.equal(connBefore.branch, "main");
+      assert.equal(connBefore.branchExists, false);
+      assert.equal(connBefore.emptyRepo, true);
+      assert.equal(fake.operations.some((op) => op.method === "PUT"), false);
+
+      // Listing devices on an empty repo returns empty rather than failing.
+      const listedBefore = await store.listDeviceIds();
+      assert.deepEqual(listedBefore.deviceIds, []);
+
+      // First publish initializes via Contents API (omitting branch), then commits atomically.
+      const published = await store.publishDevice({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        manifest,
+        changedMonths: [{ month: "2026-10", snapshot: oct.snapshot }],
+      });
+      assert.deepEqual(published.publishedMonths, ["2026-10"]);
+      assert.ok(published.commitSha);
+      assert.equal(
+        fake.operations.some((op) => op.method === "PUT" && op.path === "/repos/owner/empty-stats/contents/devices/README.md"),
+        true,
+      );
+
+      const connAfter = await store.testConnection();
+      assert.equal(connAfter.ok, true);
+      assert.equal(connAfter.branchExists, true);
+      assert.equal(connAfter.emptyRepo, false);
+
+      const listedAfter = await store.listDeviceIds();
+      assert.deepEqual(listedAfter.deviceIds, ["aaaaaaaaaaaaaaaa"]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("handles concurrent empty-repo initialization races and surfaces init write errors", async () => {
+    let refCalls = 0;
+    let initStatus = 409;
+    let initBody = { message: "Conflict" };
+    const fake = createScriptedGitHub((op) => {
+      if (op.path === "/repos/owner/repo") {
+        return { status: 200, body: repoMetadata() };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/ref/heads/main") {
+        refCalls += 1;
+        if (refCalls === 1) {
+          return { status: 409, body: { message: "Git Repository is empty." } };
+        }
+        return { status: 200, body: { object: { sha: "head-after-race" } } };
+      }
+      if (op.method === "PUT" && op.path === "/repos/owner/repo/contents/devices/README.md") {
+        assert.equal(JSON.parse(op.rawBody).branch, undefined, "PUT /contents must omit branch when initializing an empty repo");
+        return { status: initStatus, body: initBody };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/commits/head-after-race") {
+        return { status: 200, body: { tree: { sha: "tree-after-race" } } };
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/blobs") {
+        return { status: 201, body: { sha: "blob-sha" } };
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/trees") {
+        return { status: 201, body: { sha: "new-tree" } };
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/commits") {
+        return { status: 201, body: { sha: "new-commit" } };
+      }
+      if (op.method === "PATCH" && op.path === "/repos/owner/repo/git/refs/heads/main") {
+        return { status: 200, body: { object: { sha: "new-commit" } } };
+      }
+      return { status: 404, body: {} };
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/repo", token: "ghp_race", apiBaseUrl });
+      const manifest = { schemaVersion: 1, deviceId: "aaaaaaaaaaaaaaaa", revision: 1, months: {} };
+
+      // 409/422 from concurrent initialization should fall through to Git Data API publish.
+      const raced409 = await store.publishDevice({ deviceId: "aaaaaaaaaaaaaaaa", manifest });
+      assert.equal(raced409.commitSha, "new-commit");
+
+      refCalls = 0;
+      initStatus = 422;
+      initBody = { message: 'Invalid request.\n\n"sha" wasn\'t supplied.' };
+      const raced422 = await store.publishDevice({ deviceId: "aaaaaaaaaaaaaaaa", manifest });
+      assert.equal(raced422.commitSha, "new-commit");
+
+      // 403 and 500 during initialization must fail explicitly.
+      refCalls = 0;
+      initStatus = 403;
+      initBody = { message: "Resource not accessible by personal access token" };
+      await assert.rejects(
+        () => store.publishDevice({ deviceId: "aaaaaaaaaaaaaaaa", manifest }),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_FORBIDDEN" && err.status === 403,
+      );
+
+      refCalls = 0;
+      initStatus = 500;
+      initBody = { message: "Internal Server Error" };
+      await assert.rejects(
+        () => store.publishDevice({ deviceId: "aaaaaaaaaaaaaaaa", manifest }),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 500,
+      );
     } finally {
       await fake.close();
     }

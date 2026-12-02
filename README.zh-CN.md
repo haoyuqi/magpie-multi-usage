@@ -32,7 +32,7 @@ Magpie 桌面端和 Web 端的模型与供应商标签页均支持加载内置�
 
 ### 1. 创建专用私有 GitHub 仓库
 
-新建一个仅用于存放脱敏用量统计的 **Private** 仓库（例如 `<you>/magpie-usage-stats`），并初始化默认分支（如附带 README 的 `main`）。
+新建一个仅用于存放脱敏用量统计的 **Private** 仓库（例如 `<you>/magpie-usage-stats`）。空仓库即可，无需手动创建初始提交——只要**分支**留空或填写默认分支（如 `main`），首次同步会自动初始化。
 
 > [!IMPORTANT]
 > 请**不要**复用 Magpie 配置同步仓库，也**不要**使用公共仓库。本插件在每次读取和 ref 更新前都会校验 `private === true`，并拒绝公共仓库（`PUBLIC_REPO_REFUSED`）。
@@ -112,7 +112,7 @@ devices/
 ## 常见问题
 
 - **提示 `PUBLIC_REPO_REFUSED`**：配置的是公共仓库，请改用专用私有仓库。
-- **测试连接提示 `BRANCH_NOT_FOUND`**：目标分支还没初始化，请先在 GitHub 上建好（例如建仓时附带 README）。
+- **测试连接提示 `BRANCH_NOT_FOUND`**：填写的自定义分支不存在（或空仓库指定了非默认分支）；可将**分支**留空以使用仓库默认分支，或先在 GitHub 上创建该分支。
 - **设备名显示成主机名**：在 **设置 → 设备显示名** 里填一个名字，再保存并同步。
 - **想清空插件本地数据重来**：删除 `<dataDir>`（默认 `~/.local/share/magpie-multi-usage`）即可，Magpie 自身数据不受影响。
 

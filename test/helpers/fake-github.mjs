@@ -23,7 +23,8 @@ export function createFakeGitHubServer({
       id: config.id ?? Math.floor(Math.random() * 1e9),
       private: config.private !== undefined ? config.private : true,
       defaultBranch: config.defaultBranch || "main",
-      branchExists: config.branchExists !== undefined ? config.branchExists : true,
+      empty: Boolean(config.empty),
+      branchExists: config.empty ? false : (config.branchExists !== undefined ? config.branchExists : true),
       canPush: config.canPush !== undefined ? config.canPush : true,
       conflictOnce: Boolean(config.conflictOnce),
       conflictTriggered: false,
@@ -123,6 +124,11 @@ export function createFakeGitHubServer({
     // Git Data API: GET /git/ref/heads/:branch
     if (req.method === "GET" && rest.startsWith("git/ref/heads/")) {
       const branch = decodeURIComponent(rest.slice("git/ref/heads/".length));
+      if (state.empty) {
+        res.statusCode = 409;
+        res.end(JSON.stringify({ message: "Git Repository is empty." }));
+        return;
+      }
       if (!state.branchExists || branch !== state.defaultBranch) {
         res.statusCode = 404;
         res.end(JSON.stringify({ message: "Reference not found" }));
@@ -233,6 +239,29 @@ export function createFakeGitHubServer({
         state.files = new Map(committedFiles);
       }
       res.end(JSON.stringify({ object: { sha: state.headSha } }));
+      return;
+    }
+
+    // Contents API: PUT /contents/:path (used to initialize an empty repository)
+    if (req.method === "PUT" && rest.startsWith("contents/")) {
+      const repoPath = decodeURIComponent(rest.slice("contents/".length));
+      const parsed = JSON.parse(rawBody);
+      if (state.empty && parsed.branch) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: `Branch ${parsed.branch} not found` }));
+        return;
+      }
+      if (!state.empty && state.files.has(repoPath) && !parsed.sha) {
+        res.statusCode = 422;
+        res.end(JSON.stringify({ message: 'Invalid request.\n\n"sha" wasn\'t supplied.' }));
+        return;
+      }
+      const text = Buffer.from(String(parsed.content || ""), "base64").toString("utf8");
+      const { sha } = seedFile(fullName, repoPath, text);
+      state.empty = false;
+      state.branchExists = true;
+      res.statusCode = 201;
+      res.end(JSON.stringify({ content: { path: repoPath, sha } }));
       return;
     }
 
