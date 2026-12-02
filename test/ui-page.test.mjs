@@ -221,6 +221,13 @@ describe("real dashboard page controller (offline)", () => {
     };
     let failSummary = false;
     const configPosts = [];
+    let testConnResponse = {
+      ok: true,
+      repo: "alice/private-usage",
+      branch: "main",
+      branchExists: true,
+      canPush: true,
+    };
     const refreshCalls = [];
 
     const fetchImpl = async (input, init = {}) => {
@@ -275,6 +282,9 @@ describe("real dashboard page controller (offline)", () => {
           push: { ok: true, skipped: true },
           pull: { ok: true, skipped: true },
         });
+      }
+      if (url.startsWith("./api/test-connection")) {
+        return response(testConnResponse);
       }
       throw new Error(`unexpected offline fetch: ${url}`);
     };
@@ -430,6 +440,53 @@ describe("real dashboard page controller (offline)", () => {
         message: "Enter key in settings input did not persist config",
       });
       assert.equal(configPosts[1].deviceName, "dev-service-2");
+
+      // Test connection must read top-level canPush from /api/test-connection
+      // (true -> read/write, false -> read-only, null -> omitted).
+      const testConnBtn = document.getElementById("test-conn-btn");
+      fireEvent(testConnBtn, "click");
+      await settleUntil(
+        () => !testConnBtn.disabled && document.getElementById("drawer-feedback").textContent.includes("Private repository verified"),
+        { message: "test-connection feedback did not render (canPush: true)" },
+      );
+      assert.equal(
+        document.getElementById("drawer-feedback").textContent,
+        "Private repository verified: alice/private-usage [main, read/write token]",
+      );
+
+      testConnResponse = {
+        ok: true,
+        repo: "alice/private-usage",
+        branch: "main",
+        branchExists: true,
+        canPush: false,
+      };
+      fireEvent(testConnBtn, "click");
+      await settleUntil(
+        () => !testConnBtn.disabled && document.getElementById("drawer-feedback").textContent.includes("read-only"),
+        { message: "test-connection feedback did not render (canPush: false)" },
+      );
+      assert.equal(
+        document.getElementById("drawer-feedback").textContent,
+        "Private repository verified: alice/private-usage [main, read-only token]",
+      );
+
+      testConnResponse = {
+        ok: true,
+        repo: "alice/private-usage",
+        branch: "main",
+        branchExists: true,
+        canPush: null,
+      };
+      fireEvent(testConnBtn, "click");
+      await settleUntil(
+        () => !testConnBtn.disabled && !document.getElementById("drawer-feedback").textContent.includes("read-only"),
+        { message: "test-connection feedback did not omit unknown permission (canPush: null)" },
+      );
+      assert.equal(
+        document.getElementById("drawer-feedback").textContent,
+        "Private repository verified: alice/private-usage [main]",
+      );
     } finally {
       restoreGlobals();
     }
