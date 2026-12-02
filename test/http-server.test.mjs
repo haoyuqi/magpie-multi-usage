@@ -1123,6 +1123,30 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       } finally {
         await handle.close();
       }
+
+      // Also verify real bundled agent and provider SVGs serve from default uiDir.
+      const realHandle = await startHttpServer({
+        port: 0,
+        dataDir: path.join(dir, "data-real"),
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+      });
+      const realHost = `127.0.0.1:${realHandle.port}`;
+      try {
+        for (const key of ["claudecode-color", "opencode", "ollama", "vertexai-color"]) {
+          const res = await rawHttpRequest({
+            port: realHandle.port,
+            requestPath: `/icons/${key}.svg`,
+            headers: { Host: realHost },
+          });
+          assert.equal(res.status, 200, key);
+          assert.equal(res.headers["content-type"], "image/svg+xml");
+          assert.equal(res.headers["cache-control"], "public, max-age=31536000, immutable");
+          assert.match(res.text, /<svg[\s>]/i);
+        }
+      } finally {
+        await realHandle.close();
+      }
     });
   });
 

@@ -147,7 +147,38 @@ function makeSummary(range) {
         cost: 0.001,
       },
     ],
-    topAgents: [],
+    topAgents: [
+      {
+        name: "claude",
+        calls: 3,
+        input: 80,
+        output: 40,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 120,
+        cost: 0.015,
+      },
+      {
+        name: "opencode",
+        calls: 2,
+        input: 40,
+        output: 20,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 60,
+        cost: 0.008,
+      },
+      {
+        name: "mystery-agent",
+        calls: 1,
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: 0.001,
+      },
+    ],
     topProviders: [
       {
         name: "openrouter",
@@ -158,6 +189,26 @@ function makeSummary(range) {
         cacheWrite: 0,
         totalTokens: 30,
         cost: 0.004,
+      },
+      {
+        name: "ollama",
+        calls: 1,
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: 0,
+      },
+      {
+        name: "mystery-provider",
+        calls: 1,
+        input: 5,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 10,
+        cost: 0,
       },
     ],
     sync: {
@@ -422,9 +473,19 @@ describe("real dashboard page controller (offline)", () => {
       await settleUntil(() => bars().length === 24, { message: "device navigation did not recover" });
       assert.equal(deviceTabs()[1].getAttribute("aria-selected"), "true");
 
-      // Known model and provider rows show the bundled vendor logo; an
-      // unknown model name keeps the generic glyph fallback.
+      // Known agent, model, and provider rows show the bundled logo; unknown
+      // names keep the generic glyph fallback.
       const breakdownTabs = () => document.getElementById("breakdown-tabs").children;
+      const agentRows = document.getElementById("breakdown-list").children;
+      const claudeAgentLogo = findByClass(agentRows[0], "vendor-logo");
+      assert.equal(claudeAgentLogo.tagName, "IMG");
+      assert.equal(claudeAgentLogo.src, "./icons/claudecode-color.svg");
+      assert.equal(claudeAgentLogo.alt, "");
+      assert.equal(claudeAgentLogo.className, "vendor-logo");
+      assert.equal(findByClass(agentRows[1], "vendor-logo").src, "./icons/opencode.svg");
+      assert.equal(findByClass(agentRows[2], "vendor-logo"), null);
+      assert.equal(findByClass(agentRows[2], "ic").children[0].tagName, "SVG");
+
       fireEvent(breakdownTabs()[1], "click");
       const modelRows = document.getElementById("breakdown-list").children;
       const modelLogo = findByClass(modelRows[0], "vendor-logo");
@@ -438,6 +499,9 @@ describe("real dashboard page controller (offline)", () => {
       fireEvent(breakdownTabs()[2], "click");
       const providerRows = document.getElementById("breakdown-list").children;
       assert.equal(findByClass(providerRows[0], "vendor-logo").src, "./icons/openrouter.svg");
+      assert.equal(findByClass(providerRows[1], "vendor-logo").src, "./icons/ollama.svg");
+      assert.equal(findByClass(providerRows[2], "vendor-logo"), null);
+      assert.equal(findByClass(providerRows[2], "ic").children[0].tagName, "SVG");
 
       // Sandboxed iframes without allow-forms drop native form submission before
       // dispatching submit in Chromium, so Save & Sync must work via button click

@@ -21,6 +21,7 @@ import {
   t,
   trendFocusTarget,
   trendLabelEvery,
+  vendorIconForAgent,
   vendorIconForModel,
   vendorIconForProvider,
 } from "./view-model.mjs";
@@ -673,6 +674,8 @@ function renderBreakdownList(summary) {
       logoKey = vendorIconForModel(item.name);
     } else if (state.breakdownTab === "providers") {
       logoKey = vendorIconForProvider(item.name);
+    } else {
+      logoKey = vendorIconForAgent(item.name);
     }
     ic.appendChild(logoKey ? vendorIcon(logoKey) : svgIcon(iconPath));
     row.appendChild(ic);
