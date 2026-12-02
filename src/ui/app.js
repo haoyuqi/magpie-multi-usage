@@ -53,6 +53,7 @@ const state = {
   sync: null,
   config: null,
   clearTokenRequested: false,
+  settingsReturnFocus: null,
   requestGen: 0,
 };
 
@@ -838,7 +839,34 @@ function populateSettingsForm(cfg) {
   }
 }
 
+function isSettingsDrawerOpen() {
+  const drawer = document.getElementById("settings-drawer");
+  return Boolean(drawer && !drawer.classList.contains("hidden"));
+}
+
+function restoreSettingsFocus() {
+  const target = state.settingsReturnFocus;
+  state.settingsReturnFocus = null;
+  const canFocus = (node) => Boolean(
+    node
+    && typeof node.focus === "function"
+    && node !== document.body
+    && document.body?.contains(node),
+  );
+  if (canFocus(target)) {
+    target.focus();
+    return;
+  }
+  const settingsBtn = document.getElementById("settings-btn");
+  if (canFocus(settingsBtn)) {
+    settingsBtn.focus();
+  }
+}
+
 async function openSettingsDrawer() {
+  if (!isSettingsDrawerOpen()) {
+    state.settingsReturnFocus = document.activeElement || null;
+  }
   setFeedback("");
   document.getElementById("drawer-backdrop").classList.remove("hidden");
   document.getElementById("settings-drawer").classList.remove("hidden");
@@ -851,8 +879,12 @@ async function openSettingsDrawer() {
 }
 
 function closeSettingsDrawer() {
+  const wasOpen = isSettingsDrawerOpen();
   document.getElementById("drawer-backdrop").classList.add("hidden");
   document.getElementById("settings-drawer").classList.add("hidden");
+  if (wasOpen) {
+    restoreSettingsFocus();
+  }
 }
 
 async function loadConfigMeta() {
@@ -1035,15 +1067,29 @@ async function handleSaveSettings(event) {
     if (refreshed.summary) {
       handleSummarySuccess(refreshGen, refreshRange, refreshDevice, refreshed.summary);
     }
-    const syncErrors = [
+    const pullDeviceErrors = Object.values(refreshed.pull?.devices || {})
+      .map((entry) => entry?.error)
+      .filter(Boolean);
+    const syncErrors = Array.from(new Set([
       refreshed.local?.error,
       refreshed.push?.error,
       refreshed.pull?.error,
-    ].filter(Boolean);
-    if (syncErrors.length > 0) {
-      setFeedback(syncErrors.join("; "), "err");
+      ...pullDeviceErrors,
+    ].filter(Boolean)));
+    const hasSyncFailure = syncErrors.length > 0
+      || refreshed.local?.ok === false
+      || refreshed.push?.ok === false
+      || refreshed.pull?.ok === false;
+    if (hasSyncFailure) {
+      const message = syncErrors.length > 0
+        ? syncErrors.join("; ")
+        : (refreshed.summary?.sync?.lastPushError
+          || refreshed.summary?.sync?.lastPullError
+          || t(state.lang, "statusError"));
+      setFeedback(message, "err");
     } else {
       setFeedback(t(state.lang, "savedSuccess"), "ok");
+      closeSettingsDrawer();
     }
   } catch (err) {
     if (refreshGen !== null) {
