@@ -86,7 +86,6 @@
 | 变量 | 说明 |
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | 细粒度 GitHub PAT，优先级高于 `<dataDir>/credentials.json`。 |
-| `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | 高级选项：覆盖中继同步所访问的 GitHub REST API 地址（用于 GitHub Enterprise Server 或离线测试中继）。必须是绝对 `http(s)` URL，且不含 userinfo、查询串或 fragment（支持 `/api/v3` 这类企业版路径前缀）；非空但非法的值会让中继同步与 **测试连接** 直接以 `GITHUB_API_BASE_INVALID` 失败，而不会静默回退到真实 GitHub API，中继状态也按 API 地址隔离。留空或不设置时保持 `https://api.github.com`。 |
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖插件数据目录。优先级：`MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` 或 `~/.local/share/magpie-multi-usage`（POSIX）/ `%LOCALAPPDATA%\magpie-multi-usage`（Windows）。 |
 | `MAGPIE_ADDR` | 可选的回环 Magpie 网关地址（缺省时依次读取只读的 `<magpieConfigDir>/settings.json`，再回退 `http://127.0.0.1:3425`）。 |
 | `MAGPIE_CONFIG_DIR` | 可选的只读 Magpie 配置目录路径（缺省时依次回退到 `$XDG_CONFIG_HOME/magpie`、`~/.config/magpie`）。 |

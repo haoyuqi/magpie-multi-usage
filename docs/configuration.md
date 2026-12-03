@@ -86,7 +86,6 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 | Variable | Description |
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | Fine-grained GitHub PAT. Takes precedence over `<dataDir>/credentials.json`. |
-| `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | Advanced: override the GitHub REST API base URL the relay store talks to (for GitHub Enterprise Server hosts or offline test relays). Must be an absolute `http(s)` URL without userinfo, query, or fragment (enterprise path prefixes such as `/api/v3` are supported); a non-empty invalid value fails relay sync and **Test connection** with `GITHUB_API_BASE_INVALID` instead of silently falling back to the real GitHub API, and relay state stays scoped per API base. Unset or empty keeps `https://api.github.com`. |
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | Override plugin data directory. Precedence: `MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` or `~/.local/share/magpie-multi-usage` (POSIX) / `%LOCALAPPDATA%\magpie-multi-usage` (Windows). |
 | `MAGPIE_ADDR` | Optional loopback Magpie gateway address (falls back to read-only `<magpieConfigDir>/settings.json`, then `http://127.0.0.1:3425`). |
 | `MAGPIE_CONFIG_DIR` | Optional read-only Magpie configuration directory path (falls back to `$XDG_CONFIG_HOME/magpie`, then `~/.config/magpie`). |
