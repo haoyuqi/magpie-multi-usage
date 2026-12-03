@@ -286,6 +286,7 @@ describe("real dashboard page controller (offline)", () => {
       tokenHint: "masked-file-token",
     };
     let configPostError = null;
+    let configGetError = null;
     let refreshError = null;
     let refreshPayloadOverride = null;
     const configPosts = [];
@@ -307,7 +308,8 @@ describe("real dashboard page controller (offline)", () => {
     const fetchImpl = async (input, init = {}) => {
       const url = String(input);
       if (url.startsWith("./api/config")) {
-        if ((init.method || "GET") === "POST") {
+        const method = init.method || "GET";
+        if (method === "POST") {
           if (configPostError) {
             return {
               ok: false,
@@ -332,6 +334,14 @@ describe("real dashboard page controller (offline)", () => {
               Object.assign(storedConfig, { tokenConfigured: false, tokenSource: "none", tokenHint: "" });
             }
           }
+        } else if (configGetError) {
+          return {
+            ok: false,
+            status: 503,
+            async json() {
+              return { error: configGetError };
+            },
+          };
         }
         return response(storedConfig);
       }
@@ -841,6 +851,29 @@ describe("real dashboard page controller (offline)", () => {
         "Private repository verified: alice/private-usage [main]",
       );
       assert.equal(configPosts.length, postsBeforeTestConnection);
+
+      // A failed reload exposes only the error and retries the read on reopen.
+      fireEvent(document.getElementById("drawer-close"), "click");
+      configGetError = "Offline config unavailable";
+      settingsBtn.focus();
+      fireEvent(settingsBtn, "click");
+      await settleUntil(
+        () => form.classList.contains("settings-load-error") && feedback.textContent.includes("Offline config unavailable"),
+        { message: "settings load error was not handled" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false);
+      assert.equal(form.hasAttribute("inert"), false);
+      assert.equal(document.activeElement, document.getElementById("drawer-close"));
+      assert.equal(saveBtn.disabled, false);
+
+      fireEvent(document.getElementById("drawer-close"), "click");
+      configGetError = null;
+      fireEvent(settingsBtn, "click");
+      await settleUntil(() => !form.hasAttribute("inert") && deviceId.value === "1111111111111111", {
+        message: "settings reload did not retry after a load failure",
+      });
+      assert.equal(form.classList.contains("settings-load-error"), false);
+      assertSelectedTab(generalTab);
     } finally {
       restoreGlobals();
     }

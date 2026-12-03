@@ -904,6 +904,7 @@ async function openSettingsDrawer() {
   state.settingsReturnFocus = document.activeElement || null;
   const form = document.getElementById("settings-form");
   form.setAttribute("inert", "");
+  form.classList.remove("settings-load-error");
   setFeedback("");
   document.getElementById("drawer-backdrop").classList.remove("hidden");
   document.getElementById("settings-drawer").classList.remove("hidden");
@@ -918,14 +919,17 @@ async function openSettingsDrawer() {
     }
   } catch (err) {
     if (state.settingsLoad === load) {
+      form.classList.add("settings-load-error");
       setFeedback(err.message, "err");
     }
   } finally {
     if (state.settingsLoad === load) {
       state.settingsLoad = null;
       form.removeAttribute("inert");
-      document.getElementById("settings-advanced").removeAttribute("open");
-      selectSettingsTab(document.getElementById("settings-tab-general"));
+      if (!form.classList.contains("settings-load-error")) {
+        document.getElementById("settings-advanced").removeAttribute("open");
+        selectSettingsTab(document.getElementById("settings-tab-general"));
+      }
     }
   }
 }

@@ -785,6 +785,10 @@ select:focus-visible {
   gap: 11px;
 }
 
+.settings-load-error > :not(.feedback) {
+  display: none;
+}
+
 .settings-tabs {
   width: 100%;
 }

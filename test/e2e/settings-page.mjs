@@ -75,7 +75,9 @@ export async function assertSettingsPage({ pagePort, api, device }) {
 
     const renamedDevice = "Settings E2E viewer";
     await dialog.getByLabel("Device display name", { exact: true }).fill(renamedDevice);
-    await dialog.getByRole("checkbox", { name: "Exclude forwarded requests", exact: true }).uncheck();
+    const forwarded = dialog.getByRole("checkbox", { name: "Exclude forwarded requests", exact: true });
+    await expect(forwarded).toBeChecked();
+    await forwarded.uncheck();
     await interval.selectOption("15");
     const languageUpdate = postResponse(page, "/api/config");
     await language.selectOption("zh");
@@ -103,7 +105,9 @@ export async function assertSettingsPage({ pagePort, api, device }) {
     await dialog.getByText("高级选项", { exact: true }).click();
     await expect(cooldown).toHaveValue("30");
     await cooldown.fill("90");
-    await dialog.getByRole("checkbox", { name: "上报本机用量", exact: true }).uncheck();
+    const publish = dialog.getByRole("checkbox", { name: "上报本机用量", exact: true });
+    await expect(publish).toBeChecked();
+    await publish.uncheck();
 
     await branch.fill("missing-branch");
     let connection = postResponse(page, "/api/test-connection");
@@ -153,7 +157,10 @@ export async function assertSettingsPage({ pagePort, api, device }) {
     await expect(settings).toHaveAccessibleName("设置");
     await settings.click();
     await expect(interval).toHaveValue("15");
-    assert.ok(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth), "settings must fit at 390px");
+    assert.ok(await dialog.evaluate((node) => {
+      const { left, right } = node.getBoundingClientRect();
+      return left >= 0 && right <= window.innerWidth && node.scrollWidth <= node.clientWidth;
+    }), "settings must fit within the 390px viewport");
     await interval.selectOption("0");
     await dialog.getByRole("button", { name: "保存并同步", exact: true }).click();
     await expect(dialog).toBeHidden();
@@ -162,18 +169,23 @@ export async function assertSettingsPage({ pagePort, api, device }) {
     await ui.getByRole("button", { name: "立即同步", exact: true }).click();
     assert.equal((await (await manual).json()).pull.ok, true, "manual mode must still allow explicit sync");
 
+    const configUrl = `${base}/api/config`;
     const allowConfig = Promise.withResolvers();
-    const pendingConfig = page.waitForRequest((request) => request.url() === `${base}/api/config` && request.method() === "GET");
-    await page.route(`${base}/api/config`, async (route) => {
-      await allowConfig.promise;
+    const pendingConfig = page.waitForRequest((request) => request.url() === configUrl && request.method() === "GET");
+    const holdConfig = async (route) => {
+      if (route.request().method() === "GET") {
+        await allowConfig.promise;
+      }
       await route.fallback();
-    }, { times: 1 });
-    await settings.click();
+    };
+    await page.route(configUrl, holdConfig);
     try {
+      await settings.click();
       await pendingConfig;
       await expect(dialog.locator("#settings-form")).toHaveAttribute("inert", "");
     } finally {
       allowConfig.resolve();
+      await page.unroute(configUrl, holdConfig);
     }
     await expect(dialog.locator("#settings-form")).not.toHaveAttribute("inert", "");
     await expect(interval).toHaveValue("0");
@@ -188,6 +200,29 @@ export async function assertSettingsPage({ pagePort, api, device }) {
     await dialog.getByRole("button", { name: "Save and sync", exact: true }).click();
     await expect(dialog).toBeHidden();
     await assertSavedConfig(api, { lang: "en", tokenConfigured: false, tokenSource: "none" });
+
+    // Simulate an unavailable config read without changing persisted settings.
+    const unavailableConfig = async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      const response = await route.fetch();
+      await route.fulfill({ response, status: 503, json: { error: "Fixture config unavailable" } });
+    };
+    await page.route(configUrl, unavailableConfig);
+    try {
+      await settings.click();
+      await expect(feedback).toHaveText("Fixture config unavailable");
+      await expect(dialog.getByRole("button", { name: "Save and sync", exact: true })).toBeHidden();
+      await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeFocused();
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    } finally {
+      await page.unroute(configUrl, unavailableConfig);
+    }
+    await settings.click();
+    await expect(interval).toHaveValue("0");
+    await assertSavedConfig(api, { lang: "en", deviceName: renamedDevice, autoSyncIntervalMin: 0 });
   } finally {
     await browser.close();
   }
