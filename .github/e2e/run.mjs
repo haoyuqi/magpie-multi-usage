@@ -213,6 +213,26 @@ async function readPackageName(repoDir) {
 }
 
 /**
+ * True when the config text names the loopback gateway with the exact port.
+ * A substring port match would accept a wrong host (e.g. 127.0.0.2), so every
+ * URL-shaped token is parsed and both hostname and port are checked.
+ */
+function configNamesGateway(configText, gatewayPort) {
+  for (const match of configText.matchAll(/https?:\/\/[^\s"'`]+/g)) {
+    try {
+      const parsed = new URL(match[0].replace(/[",']+$/, ""));
+      const host = parsed.hostname;
+      if ((host === "127.0.0.1" || host === "localhost" || host === "::1") && parsed.port === String(gatewayPort)) {
+        return true;
+      }
+    } catch {
+      // Not a parseable URL token; keep scanning.
+    }
+  }
+  return false;
+}
+
+/**
  * Bounded walk of a throwaway home dir for any agent config file naming the
  * gateway port. Lets the wiring assertion survive CLI-version config-path
  * drift (e.g. the npm-distributed opencode) without weakening the content
@@ -244,7 +264,7 @@ async function findAgentConfigWithGateway(homeDir, agentName, gatewayPort, depth
       continue;
     }
     const text = await readTextIfPresent(full);
-    if (text && text.includes(String(gatewayPort))) {
+    if (text && configNamesGateway(text, gatewayPort)) {
       return { path: full, text };
     }
   }
@@ -271,7 +291,14 @@ async function main() {
   const childEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (CHILD_ENV_ALLOWLIST.has(key.toUpperCase()) && typeof value === "string") {
-      childEnv[key] = value;
+      if (key.toUpperCase() === "PATH") {
+        // Windows parents may supply "Path": normalize to a single PATH key so
+        // Node's case-insensitive env merge can never keep the scratch-only
+        // value over the parent's install directories.
+        childEnv.PATH = value;
+      } else {
+        childEnv[key] = value;
+      }
     }
   }
   for (const forbidden of [
@@ -370,12 +397,12 @@ async function main() {
       // of how the wiring command reported its own exit.
       const written = await Promise.all(target.files.map((file) => readTextIfPresent(file)));
       const configText = written.find((text) => text !== null);
-      if (configText && configText.includes(String(GATEWAY_PORT))) {
-        record("PASS", `agent ${target.agent} wired at OS-correct path with gateway URL`);
+      if (configText && configNamesGateway(configText, GATEWAY_PORT)) {
+        record("PASS", `agent ${target.agent} wired at OS-correct path with the loopback gateway`);
         continue;
       }
-      if (configText && !configText.includes(String(GATEWAY_PORT))) {
-        record("FAIL", `agent ${target.agent} config file exists but lacks the gateway port ${GATEWAY_PORT}`);
+      if (configText) {
+        record("FAIL", `agent ${target.agent} config file exists but does not name the loopback gateway on port ${GATEWAY_PORT}`);
         process.exitCode = 1;
         continue;
       }

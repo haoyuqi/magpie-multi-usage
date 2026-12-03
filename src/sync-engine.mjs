@@ -642,14 +642,9 @@ export function createSyncEngine({
 
   async function runPullRemote() {
     const config = await loadConfig(resolvedDataDir, { defaults });
-    const identity = await resolveDeviceIdentity({
-      dataDir: resolvedDataDir,
-      magpieConfigDir,
-      deviceNameOverride: config.deviceName,
-      hostname,
-      env,
-      homeDir,
-    });
+    // Relay validation precedes identity resolution: identity falls back to
+    // state.json for a persistent device id, and a corrupt state file there
+    // must not mask a typed relay failure with STATE_READ_ERROR.
     let store;
     let token = "";
     let relayApiBaseUrl = DEFAULT_GITHUB_API_BASE_URL;
@@ -680,6 +675,14 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "not_configured", devices: {} };
     }
 
+    const identity = await resolveDeviceIdentity({
+      dataDir: resolvedDataDir,
+      magpieConfigDir,
+      deviceNameOverride: config.deviceName,
+      hostname,
+      env,
+      homeDir,
+    });
     const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
     const state = await readStateStrict(paths.stateFile);
 

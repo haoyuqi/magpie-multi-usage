@@ -1738,6 +1738,35 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
         const patchesA = fakeA.operations.filter((o) => o.method === "PATCH").length;
         assert.ok(patchesA >= 1);
 
+        // Remote device R exists only on host A; A's pull must cache it under
+        // A's API-base-scoped target key and A's summary must aggregate it.
+        seedRemoteDevice(fakeA, "owner/same-id-repo", {
+          deviceId: "2222222222222222",
+          displayName: "Remote R",
+          revision: 1,
+          rows: [
+            {
+              id: "r_nov_1",
+              t: "2026-11-28T02:00:00Z",
+              agent: "codex",
+              provider: "openai",
+              model: "gpt-5",
+              in: 300,
+              out: 50,
+              cache_read: 0,
+              cache_write: 0,
+              cost: 0.03,
+              status: 200,
+            },
+          ],
+        });
+        const pulledA = await engineA.pullRemote();
+        assert.equal(pulledA.ok, true);
+        assert.equal(pulledA.devices["2222222222222222"].status, "ok");
+        const summaryA = await engineA.getSummary({ range: "all", todayDay: "2026-11-28" });
+        // Local 1200 (1000+200) + Remote R 350 (300+50).
+        assert.equal(summaryA.totals.totalTokens, 1550);
+
         // The second installation must publish its own first snapshot rather
         // than reporting up_to_date off the first host's pushed state.
         const engineB = createSyncEngine({
@@ -1755,6 +1784,13 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
         assert.ok(publishedB.writtenMonths.length > 0);
         const patchesB = fakeB.operations.filter((o) => o.method === "PATCH").length;
         assert.ok(patchesB >= 1);
+
+        // B's pull and summary must stay scoped to B's own cache: device R,
+        // cached under A's base-scoped target key, must never leak into B.
+        const pulledB = await engineB.pullRemote();
+        assert.equal(pulledB.ok, true);
+        const summaryB = await engineB.getSummary({ range: "all", todayDay: "2026-11-28" });
+        assert.equal(summaryB.totals.totalTokens, 1200);
       } finally {
         await fakeA.close();
         await fakeB.close();
@@ -1789,6 +1825,12 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       assert.ok(pushed.error.includes("relay state update failed"));
       // The corrupt state file stays preserved for diagnosis.
       assert.equal(await fs.readFile(paths.stateFile, "utf8"), "not json at all");
+
+      // Pull without usage-computer.json resolves identity from (corrupt)
+      // state; the typed relay failure must still win over STATE_READ_ERROR.
+      const pulled = await engine.pullRemote();
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.code, "GITHUB_API_BASE_INVALID");
     });
   });
 

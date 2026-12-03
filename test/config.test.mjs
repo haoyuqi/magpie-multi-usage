@@ -507,7 +507,10 @@ describe("resolveGitHubApiBaseUrl", () => {
     for (const value of [
       "https://user:password@ghe.example.com/api/v3",
       "https://ghe.example.com/api/v3?token=x",
+      "https://ghe.example.com/api/v3?token",
+      "https://ghe.example.com/api/v3?",
       "https://ghe.example.com/api/v3#section",
+      "https://ghe.example.com/api/v3#",
     ]) {
       assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: value }), (err) => {
         assert.ok(err instanceof ConfigError);

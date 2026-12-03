@@ -74,10 +74,12 @@ export function resolveGitHubApiBaseUrl(env, explicitApiBaseUrl) {
   if (parsed.username || parsed.password) {
     throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include userinfo.`);
   }
-  if (parsed.search) {
+  // Bare delimiters normalize away in URL.search/hash but survive in href,
+  // where they would swallow every appended /repos/... route.
+  if (parsed.search || parsed.href.includes("?")) {
     throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a query string.`);
   }
-  if (parsed.hash) {
+  if (parsed.hash || parsed.href.includes("#")) {
     throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a fragment.`);
   }
   return parsed.href;
