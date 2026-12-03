@@ -56,6 +56,7 @@ const state = {
   config: null,
   clearTokenRequested: false,
   settingsReturnFocus: null,
+  settingsLoad: null,
   requestGen: 0,
 };
 
@@ -897,24 +898,41 @@ function restoreSettingsFocus() {
 }
 
 async function openSettingsDrawer() {
-  if (!isSettingsDrawerOpen()) {
-    state.settingsReturnFocus = document.activeElement || null;
+  if (isSettingsDrawerOpen()) {
+    return;
   }
+  state.settingsReturnFocus = document.activeElement || null;
+  const form = document.getElementById("settings-form");
+  form.setAttribute("inert", "");
   setFeedback("");
   document.getElementById("drawer-backdrop").classList.remove("hidden");
   document.getElementById("settings-drawer").classList.remove("hidden");
-  document.getElementById("settings-advanced").removeAttribute("open");
-  selectSettingsTab(document.getElementById("settings-tab-general"));
+  document.getElementById("drawer-close").focus();
+
+  const load = apiFetch("./api/config");
+  state.settingsLoad = load;
   try {
-    const cfg = await apiFetch("./api/config");
-    populateSettingsForm(cfg);
+    const cfg = await load;
+    if (state.settingsLoad === load) {
+      populateSettingsForm(cfg);
+    }
   } catch (err) {
-    setFeedback(err.message, "err");
+    if (state.settingsLoad === load) {
+      setFeedback(err.message, "err");
+    }
+  } finally {
+    if (state.settingsLoad === load) {
+      state.settingsLoad = null;
+      form.removeAttribute("inert");
+      document.getElementById("settings-advanced").removeAttribute("open");
+      selectSettingsTab(document.getElementById("settings-tab-general"));
+    }
   }
 }
 
 function closeSettingsDrawer() {
   const wasOpen = isSettingsDrawerOpen();
+  state.settingsLoad = null;
   document.getElementById("drawer-backdrop").classList.add("hidden");
   document.getElementById("settings-drawer").classList.add("hidden");
   if (wasOpen) {

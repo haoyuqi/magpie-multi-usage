@@ -89,6 +89,20 @@ jobs:
         shell: bash
         run: magpie --version
 
+      - name: Install Chromium for settings E2E
+        shell: bash
+        env:
+          E2E_BROWSER_DEPS: ${{ runner.temp }}/magpie-browser-e2e
+        run: |
+          npm install --prefix "$E2E_BROWSER_DEPS" --no-save --no-audit --no-fund @playwright/test@1.65.1
+          if [ "$RUNNER_OS" = Linux ]; then
+            node "$E2E_BROWSER_DEPS/node_modules/playwright/cli.js" install --with-deps chromium
+          else
+            node "$E2E_BROWSER_DEPS/node_modules/playwright/cli.js" install chromium
+          fi
+
       - name: Run platform e2e driver
+        env:
+          E2E_BROWSER_DEPS: ${{ runner.temp }}/magpie-browser-e2e
         shell: bash
         run: node test/e2e/run.mjs --repo "$GITHUB_WORKSPACE" --platform "${{ matrix.os }}"

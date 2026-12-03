@@ -41,7 +41,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ## 3. Settings page walkthrough
 
-Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch between **General** and **Sync Repository**. Both tabs use the same **Save and sync** action.
+Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch between **General** and **Sync Repository**. Both tabs use the same **Save and sync** action. The controls become editable after the saved settings load.
 
 ### General
 

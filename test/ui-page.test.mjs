@@ -738,11 +738,12 @@ describe("real dashboard page controller (offline)", () => {
       deviceName.value = "";
       settingsBtn.focus();
       fireEvent(settingsBtn, "click");
-      assertSelectedTab(generalTab);
-      assert.equal(advanced.hasAttribute("open"), false);
-      await settleUntil(() => deviceName.value === "dev-service", {
+      assert.equal(form.hasAttribute("inert"), true);
+      await settleUntil(() => !form.hasAttribute("inert") && deviceName.value === "dev-service", {
         message: "settings drawer did not reload saved settings",
       });
+      assertSelectedTab(generalTab);
+      assert.equal(advanced.hasAttribute("open"), false);
       interval.value = "60";
       fireEvent(document.getElementById("drawer-close"), "click");
       assert.equal(document.activeElement, settingsBtn);
@@ -775,10 +776,10 @@ describe("real dashboard page controller (offline)", () => {
         tokenHint: "masked-env-token",
       });
       fireEvent(settingsBtn, "click");
-      fireEvent(repoTab, "click");
-      await settleUntil(() => tokenHint.textContent.includes("masked-env-token"), {
+      await settleUntil(() => !form.hasAttribute("inert") && tokenHint.textContent.includes("masked-env-token"), {
         message: "settings drawer did not show the masked environment token",
       });
+      fireEvent(repoTab, "click");
       assertSelectedTab(repoTab);
       assert.match(tokenHint.textContent, /MAGPIE_MULTI_USAGE_GITHUB_TOKEN/);
       assert.equal(clearToken.classList.contains("hidden"), true);
