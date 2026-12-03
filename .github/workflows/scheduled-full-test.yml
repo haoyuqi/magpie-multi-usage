@@ -1,0 +1,44 @@
+name: Scheduled full test
+
+# Daily full verification: the offline Node/Bun CI suite plus the real Magpie
+# e2e on ubuntu, windows, and macos. 01:00 Beijing time (Asia/Shanghai, UTC+8)
+# is 17:00 UTC on the previous calendar day, so the cron is expressed in UTC.
+#
+# A scheduled run always checks out the default branch. Use workflow_dispatch
+# to exercise the same set of tests on another branch before merging.
+
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-full-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline:
+    name: Offline CI (Node 22/24 + Bun)
+    uses: ./.github/workflows/ci.yml
+
+  platform-e2e:
+    name: Platform e2e (ubuntu/windows/macos)
+    uses: ./.github/workflows/platform-e2e.yml
+    with:
+      sha: ${{ github.sha }}
+
+  scheduled-full-test-result:
+    name: Scheduled full test result
+    if: always()
+    needs: [offline, platform-e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every scheduled test passed
+        run: |
+          if [ "${{ needs.offline.result }}" != "success" ] || [ "${{ needs.platform-e2e.result }}" != "success" ]; then
+            echo "One or more scheduled test jobs failed."
+            exit 1
+          fi
