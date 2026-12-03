@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   assertContainedPath,
   canonicalJson,
+  isLockContention,
   readJsonStrict,
   sha256CanonicalJson,
   withFileLock,
@@ -168,6 +169,19 @@ describe("atomic-fs", () => {
       });
       assert.equal(value, "finished");
     });
+  });
+
+  it("treats Windows pending-delete and sharing-violation errors as lock contention", () => {
+    // POSIX contention is EEXIST; Windows adds a transient EPERM/EBUSY window
+    // while the previous holder deletes the lock file (Bun reports EPERM).
+    assert.equal(isLockContention({ code: "EEXIST" }, "linux"), true);
+    assert.equal(isLockContention({ code: "EEXIST" }, "win32"), true);
+    assert.equal(isLockContention({ code: "EPERM" }, "win32"), true);
+    assert.equal(isLockContention({ code: "EBUSY" }, "win32"), true);
+    // A persistent permission failure must not be retried as contention.
+    assert.equal(isLockContention({ code: "EPERM" }, "linux"), false);
+    assert.equal(isLockContention({ code: "EACCES" }, "win32"), false);
+    assert.equal(isLockContention(null, "win32"), false);
   });
 
   it("propagates non-EEXIST open failures and serializes JSON without indentation", async () => {

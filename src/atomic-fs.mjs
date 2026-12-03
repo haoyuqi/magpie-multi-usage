@@ -103,6 +103,23 @@ export async function readJsonStrict(filePath) {
 }
 
 /**
+ * True when a failed exclusive open means another process holds (or is in the
+ * middle of deleting) the lock file, so the caller should keep waiting.
+ *
+ * POSIX reports plain contention as EEXIST. Windows additionally reports a
+ * pending-delete or sharing-violation window as EPERM or EBUSY (Bun surfaces
+ * the same condition as EPERM), so those codes are contention only there; a
+ * persistent permission failure still has to surface as a hard error.
+ */
+export function isLockContention(err, platform = process.platform) {
+  const code = err?.code;
+  if (code === "EEXIST") {
+    return true;
+  }
+  return platform === "win32" && (code === "EPERM" || code === "EBUSY");
+}
+
+/**
  * Acquire a cooperative cross-process lockfile to serialize ledger and state
  * mutations across concurrent hosts, hooks, and refreshes.
  */
@@ -127,7 +144,7 @@ export async function withFileLock(
       }
       break;
     } catch (err) {
-      if (!err || err.code !== "EEXIST") {
+      if (!isLockContention(err)) {
         throw err;
       }
 
