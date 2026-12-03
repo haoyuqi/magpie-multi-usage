@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  acquireLockFile,
   assertContainedPath,
   canonicalJson,
   isLockContention,
@@ -182,6 +183,152 @@ describe("atomic-fs", () => {
     assert.equal(isLockContention({ code: "EPERM" }, "linux"), false);
     assert.equal(isLockContention({ code: "EACCES" }, "win32"), false);
     assert.equal(isLockContention(null, "win32"), false);
+  });
+
+  it("retries a transient Windows pending-delete open error and acquires", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "acquire.lock");
+      let opens = 0;
+      let sleeps = 0;
+      const handle = {
+        writeFile: async () => {},
+        close: async () => {},
+      };
+      await acquireLockFile(lockFile, {
+        platform: "win32",
+        timeoutMs: 1000,
+        open: async () => {
+          opens += 1;
+          if (opens === 1) {
+            throw Object.assign(new Error("pending delete"), { code: "EPERM" });
+          }
+          return handle;
+        },
+        stat: async () => ({ mtimeMs: Date.now() }),
+        sleep: async () => {
+          sleeps += 1;
+        },
+      });
+      assert.equal(opens, 2);
+      assert.equal(sleeps, 1);
+    });
+  });
+
+  it("enforces the deadline when the contended lock is already gone", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "gone.lock");
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 0,
+          now: () => 0,
+          open: async () => {
+            throw Object.assign(new Error("contended"), { code: "EEXIST" });
+          },
+          stat: async () => {
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          },
+          sleep: async () => {
+            assert.fail("must not sleep past the deadline");
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT",
+      );
+    });
+  });
+
+  it("enforces the deadline after a failed stale-lock cleanup", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "stale.lock");
+      let unlinks = 0;
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 0,
+          now: () => 0,
+          open: async () => {
+            throw Object.assign(new Error("contended"), { code: "EBUSY" });
+          },
+          stat: async () => ({ mtimeMs: -70000 }),
+          unlink: async () => {
+            unlinks += 1;
+            throw Object.assign(new Error("denied"), { code: "EPERM" });
+          },
+          sleep: async () => {
+            assert.fail("must not sleep past the deadline");
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT",
+      );
+      assert.equal(unlinks, 1);
+    });
+  });
+
+  it("honors the deadline while repeatedly clearing stale locks", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "stale-loop.lock");
+      let clock = 0;
+      const sleeps = [];
+      let unlinks = 0;
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 25,
+          pollMs: 10,
+          now: () => clock,
+          open: async () => {
+            throw Object.assign(new Error("contended"), { code: "EPERM" });
+          },
+          stat: async () => ({ mtimeMs: -70000 }),
+          unlink: async () => {
+            unlinks += 1;
+          },
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT",
+      );
+      assert.deepEqual(sleeps, [10, 10, 10]);
+      // One cleanup attempt per loop iteration, including the final timeout.
+      assert.equal(unlinks, 4);
+    });
+  });
+
+  it("propagates lock initialization failures instead of retrying them", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "init.lock");
+      const writeError = Object.assign(new Error("cannot initialize"), { code: "EPERM" });
+      let opens = 0;
+      let unlinked = null;
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 1000,
+          open: async () => {
+            opens += 1;
+            return {
+              writeFile: async () => {
+                throw writeError;
+              },
+              // Cleanup failures are swallowed so the original error wins.
+              close: async () => {
+                throw Object.assign(new Error("close failed"), { code: "EPERM" });
+              },
+            };
+          },
+          unlink: async (target) => {
+            unlinked = target;
+            throw Object.assign(new Error("unlink failed"), { code: "EPERM" });
+          },
+        }),
+        (err) => err === writeError,
+      );
+      // No retry of our own half-initialized lock, and it is cleaned up.
+      assert.equal(opens, 1);
+      assert.equal(unlinked, lockFile);
+    });
   });
 
   it("propagates non-EEXIST open failures and serializes JSON without indentation", async () => {
