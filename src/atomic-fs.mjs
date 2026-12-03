@@ -171,12 +171,13 @@ export async function acquireLockFile(
         // below still bounds the retry either way.
       }
 
-      if (now() >= deadline) {
+      // One clock reading for both the expiry check and the wait cap: two
+      // readings could pass the check and then pass a nonpositive delay.
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) {
         throw lockTimeoutError(lockPath);
       }
-      // Cap the final wait to the remaining budget so a large pollMs cannot
-      // overshoot timeoutMs by a whole interval.
-      await sleep(Math.min(pollMs, deadline - now()));
+      await sleep(Math.min(pollMs, remainingMs));
       continue;
     }
 

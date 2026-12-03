@@ -326,6 +326,38 @@ describe("atomic-fs", () => {
     });
   });
 
+  it("checks expiry and caps the wait with a single clock reading", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "single-reading.lock");
+      // Readings: deadline (0), stale check + remaining check for the first
+      // retry (1, 4), then the second retry's checks (5, 6) are past the 5 ms
+      // deadline. A second clock read inside the remaining calculation would
+      // instead see 6 and pass -1 to the timer.
+      const readings = [0, 1, 4, 5, 6];
+      let index = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 5,
+          pollMs: 10,
+          now: () => readings[Math.min(index++, readings.length - 1)],
+          open: async () => {
+            throw Object.assign(new Error("contended"), { code: "EPERM" });
+          },
+          stat: async () => ({ mtimeMs: 0 }),
+          sleep: async (ms) => {
+            // A nonpositive delay must never reach the timer.
+            assert.ok(ms > 0, `sleep must be positive, got ${ms}`);
+            sleeps.push(ms);
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT",
+      );
+      assert.deepEqual(sleeps, [1]);
+    });
+  });
+
   it("propagates lock initialization failures instead of retrying them", async () => {
     await withTempDir(async (dir) => {
       const lockFile = path.join(dir, "init.lock");
