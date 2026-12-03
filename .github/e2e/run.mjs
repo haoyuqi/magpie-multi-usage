@@ -30,6 +30,7 @@ import path from "node:path";
 
 import { E2E_RELAY_REPO, E2E_RELAY_TOKEN, startFakeRelay } from "./fake-relay.mjs";
 import { startFakeUpstream } from "./fake-upstream.mjs";
+import { configNamesGateway } from "./gateway-match.mjs";
 
 const GATEWAY_PORT = Number(process.env.E2E_GATEWAY_PORT || 13425);
 const PAGE_SERVICE_PORT = Number(process.env.E2E_PAGE_PORT || 28792);
@@ -210,26 +211,6 @@ async function readPackageName(repoDir) {
     // Fall through to the default id below.
   }
   return "magpie-multi-usage";
-}
-
-/**
- * True when the config text names the loopback gateway with the exact port.
- * A substring port match would accept a wrong host (e.g. 127.0.0.2), so every
- * URL-shaped token is parsed and both hostname and port are checked.
- */
-function configNamesGateway(configText, gatewayPort) {
-  for (const match of configText.matchAll(/https?:\/\/[^\s"'`]+/g)) {
-    try {
-      const parsed = new URL(match[0].replace(/[",']+$/, ""));
-      const host = parsed.hostname;
-      if ((host === "127.0.0.1" || host === "localhost" || host === "::1") && parsed.port === String(gatewayPort)) {
-        return true;
-      }
-    } catch {
-      // Not a parseable URL token; keep scanning.
-    }
-  }
-  return false;
 }
 
 /**
