@@ -1,22 +1,7 @@
 name: Platform e2e
 
-# Real-environment end-to-end verification on all three officially supported
-# platforms (Linux, Windows, macOS) using GitHub-hosted runners:
-#
-# - offline-suite: the existing offline unit suite (Node + Bun) run on every
-#   platform with an isolated throwaway HOME, with the existing ubuntu CI
-#   (ci.yml) untouched;
-# - platform-e2e: the real magpie-multi-usage plugin inside two real Magpie
-#   instances against an in-process fake LLM upstream and the offline suite's
-#   fake GitHub relay (loopback only, no vendor keys, no real GitHub), driven
-#   by .github/e2e/run.mjs. Asserts real gateway usage ingestion, agent wiring
-#   at OS-correct config paths, per-OS dataDir resolution, POSIX 0600 modes,
-#   hooks.mjs debounced background publish, the manifest platform field, and
-#   independent publishes and reciprocal pulls through the same relay.
-#
-# Triggers: runs on pull requests (this is the PR-level three-platform
-# verification), plus workflow_dispatch for manual runs. Note GitHub only
-# registers a workflow_dispatch after the file exists on the default branch.
+# Run the real Magpie checks on main and on demand. A release can call this
+# workflow for its validated commit when no standalone run passed for that SHA.
 #
 # Windows uses the terminal-only magpie CLI build (magpie-cli-windows-amd64.exe
 # from the latest yetone/magpie-releases release); POSIX installs via the
@@ -24,46 +9,20 @@ name: Platform e2e
 # ships the arm64 build.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_call:
+    inputs:
+      sha:
+        description: Validated release commit to test
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  offline-suite:
-    name: Offline suite (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Run Node offline test suite with isolated HOME
-        shell: bash
-        run: |
-          FAKE_HOME="$(mktemp -d)"
-          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
-          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
-          node --test test/*.test.mjs
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Run Bun offline test suite with isolated HOME
-        shell: bash
-        run: |
-          FAKE_HOME="$(mktemp -d)"
-          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
-          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
-          bun test test/
-
   platform-e2e:
     name: Real magpie e2e (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -74,10 +33,36 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Run Node offline test suite with isolated HOME
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          node --test test/*.test.mjs
+
+      - uses: oven-sh/setup-bun@v2
+        if: runner.os != 'Linux'
+
+      - name: Run Bun offline test suite with isolated HOME
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          bun test test/
 
       - name: Install Magpie (POSIX)
         if: runner.os != 'Windows'
@@ -106,4 +91,4 @@ jobs:
 
       - name: Run platform e2e driver
         shell: bash
-        run: node .github/e2e/run.mjs --repo "$GITHUB_WORKSPACE" --platform "${{ matrix.os }}"
+        run: node test/e2e/run.mjs --repo "$GITHUB_WORKSPACE" --platform "${{ matrix.os }}"

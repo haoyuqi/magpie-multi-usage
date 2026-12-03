@@ -54,10 +54,61 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
+  find-platform-e2e:
+    name: Find platform e2e for release commit
+    needs: [validate]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.find.outputs.passed }}
+    steps:
+      - name: Reuse or wait for a run of the same commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/platform-e2e.yml/runs" \
+            -f head_sha="$RELEASE_SHA" -F per_page=100)
+          candidates=$(jq -c --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(
+            .head_sha == $sha and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch")
+          )]' <<< "$runs")
+          passed=$(jq -r 'any(.[]; .conclusion == "success")' <<< "$candidates")
+          if [[ "$passed" == false ]]; then
+            active_run=$(jq -r 'first(.[] | select(.status != "completed") | .id) // empty' <<< "$candidates")
+            while [[ -n "$active_run" ]]; do
+              run=$(gh api "repos/$GH_REPO/actions/runs/$active_run")
+              status=$(jq -er --arg sha "$RELEASE_SHA" 'select(.head_sha == $sha) | .status' <<< "$run")
+              if [[ "$status" == completed ]]; then
+                passed=$(jq -r '.conclusion == "success"' <<< "$run")
+                break
+              fi
+              sleep 15
+            done
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
+  platform-e2e:
+    needs: [validate, find-platform-e2e]
+    if: github.event_name == 'push' && needs.find-platform-e2e.outputs.passed == 'false'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/platform-e2e.yml
+    with:
+      sha: ${{ needs.validate.outputs.sha }}
+
   publish-npm:
     name: Publish package to npm
-    needs: [validate, checks]
-    if: github.event_name == 'push'
+    needs: [validate, checks, find-platform-e2e, platform-e2e]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.validate.result == 'success'
+          && needs.checks.result == 'success' && needs.find-platform-e2e.result == 'success'
+          && (needs.find-platform-e2e.outputs.passed == 'true' || needs.platform-e2e.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -1,4 +1,4 @@
-import { createFakeGitHubServer } from "../../test/helpers/fake-github.mjs";
+import { createFakeGitHubServer } from "../helpers/fake-github.mjs";
 
 /**
  * In-process fake GitHub relay for the platform e2e run.

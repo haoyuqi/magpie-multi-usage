@@ -20,7 +20,7 @@
  * POSIX, USERPROFILE + LOCALAPPDATA + APPDATA on Windows): no real vendor
  * keys, no real GitHub, no real HOME is ever touched.
  *
- * Usage: node .github/e2e/run.mjs [--repo <checkout>] [--platform linux]
+ * Usage: node test/e2e/run.mjs [--repo <checkout>] [--platform linux]
  */
 
 import { spawn } from "node:child_process";

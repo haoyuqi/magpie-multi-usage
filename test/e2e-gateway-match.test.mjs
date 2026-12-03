@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { configNamesGateway } from "../.github/e2e/gateway-match.mjs";
+import { configNamesGateway } from "./e2e/gateway-match.mjs";
 
 /**
  * Unit coverage for the e2e driver's gateway URL matcher. The reviewer
