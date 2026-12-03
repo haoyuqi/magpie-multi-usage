@@ -59,7 +59,7 @@ jobs:
     needs: [validate]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 7
     permissions:
       actions: read
     outputs:
@@ -73,7 +73,7 @@ jobs:
           RELEASE_SHA: ${{ needs.validate.outputs.sha }}
         run: |
           set -euo pipefail
-          runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/platform-e2e.yml/runs" \
+          runs=$(timeout 30s gh api --method GET "repos/$GH_REPO/actions/workflows/platform-e2e.yml/runs" \
             -f head_sha="$RELEASE_SHA" -F per_page=100)
           candidates=$(jq -c --arg sha "$RELEASE_SHA" '[.workflow_runs[] | select(
             .head_sha == $sha and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch")
@@ -81,8 +81,9 @@ jobs:
           passed=$(jq -r 'any(.[]; .conclusion == "success")' <<< "$candidates")
           if [[ "$passed" == false ]]; then
             active_run=$(jq -r 'first(.[] | select(.status != "completed") | .id) // empty' <<< "$candidates")
-            while [[ -n "$active_run" ]]; do
-              run=$(gh api "repos/$GH_REPO/actions/runs/$active_run")
+            deadline=$((SECONDS + 300))
+            while [[ -n "$active_run" && "$SECONDS" -lt "$deadline" ]]; do
+              run=$(timeout 30s gh api "repos/$GH_REPO/actions/runs/$active_run")
               status=$(jq -er --arg sha "$RELEASE_SHA" 'select(.head_sha == $sha) | .status' <<< "$run")
               if [[ "$status" == completed ]]; then
                 passed=$(jq -r '.conclusion == "success"' <<< "$run")
@@ -229,9 +230,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.sha }}
         run: |
+          set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; leaving it unchanged."
           else
+            remote_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq '.sha')
+            if [[ "$remote_sha" != "$RELEASE_SHA" ]]; then
+              echo "Release tag $RELEASE_TAG no longer points to the validated commit." >&2
+              exit 1
+            fi
             gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md --latest
           fi
