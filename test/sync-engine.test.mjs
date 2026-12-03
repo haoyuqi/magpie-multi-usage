@@ -50,6 +50,206 @@ function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revis
 }
 
 describe("sync-engine", () => {
+  it("keeps the periodic pull cadence under gateway traffic and serializes explicit sync after it", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieConfigDir = path.join(dir, "magpie");
+      const baseTime = Date.parse("2026-11-28T00:00:00Z");
+      const originalRepo = "owner/original";
+      const replacementRepo = "owner/replacement";
+      const originalPullStarted = Promise.withResolvers();
+      const scheduledPushStarted = Promise.withResolvers();
+      const releaseOriginalPull = Promise.withResolvers();
+      const pushes = [];
+      const pulls = [];
+      let minute = 0;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir,
+        env: { MAGPIE_MULTI_USAGE_GITHUB_TOKEN: "fixture_token" },
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        now: () => baseTime + minute * 60_000,
+        fetchImpl: async () => Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false }),
+        storeFactory({ repo, prefix }) {
+          return {
+            async verifyPrivateRepo() {
+              pushes.push(repo);
+              if (minute === 15 && repo === originalRepo) {
+                scheduledPushStarted.resolve();
+              }
+              throw new Error("Fixture upload failure");
+            },
+            async listDeviceIds() {
+              pulls.push(repo);
+              if (repo === originalRepo) {
+                originalPullStarted.resolve();
+                await releaseOriginalPull.promise;
+                return { target: null, deviceIds: [] };
+              }
+              return { target: { repo, repoId: 2, branch: "main", prefix }, deviceIds: [] };
+            },
+          };
+        },
+      });
+
+      await engine.runScheduledSync();
+      await saveConfig(dataDir, { repo: originalRepo, autoSyncIntervalMin: 15 });
+      for (minute of [4, 9, 14]) {
+        await engine.scheduleDebouncedPush();
+        await engine.runScheduledSync();
+      }
+      assert.deepEqual(pushes, [originalRepo, originalRepo, originalRepo]);
+      assert.deepEqual(pulls, []);
+
+      minute = 15;
+      const scheduled = engine.runScheduledSync();
+      assert.equal(engine.runScheduledSync(), scheduled, "a slow scheduled tick should share its promise");
+      try {
+        await Promise.all([originalPullStarted.promise, scheduledPushStarted.promise]);
+        assert.deepEqual(pushes, [originalRepo, originalRepo, originalRepo, originalRepo]);
+        assert.deepEqual(pulls, [originalRepo]);
+
+        const rejectedPull = assert.rejects(engine.pullRemote(), TypeError);
+        await saveConfig(dataDir, { repo: replacementRepo, autoSyncIntervalMin: 0 });
+        const explicit = engine.refresh({ range: "7d" });
+        await Promise.resolve();
+        assert.equal(engine.scheduleDebouncedPush(), null);
+        assert.equal(engine.runScheduledSync(), null);
+        assert.deepEqual(pulls, [originalRepo], "explicit refresh waits for the old relay pull");
+
+        releaseOriginalPull.resolve();
+        await scheduled;
+        await rejectedPull;
+        const refreshed = await explicit;
+        assert.equal(refreshed.local.ok, true);
+        assert.equal(refreshed.push.error, "Fixture upload failure");
+        assert.equal(refreshed.pull.ok, true);
+        assert.equal(pushes.at(-1), replacementRepo);
+        assert.deepEqual(pulls, [originalRepo, replacementRepo]);
+      } finally {
+        releaseOriginalPull.resolve();
+        await scheduled;
+      }
+
+      minute = 45;
+      await engine.runScheduledSync();
+      assert.equal((await engine.scheduleDebouncedPush()).reason, "manual_sync");
+      assert.equal((await engine.pullRemote({ automatic: true })).reason, "manual_sync");
+      assert.deepEqual(pulls, [originalRepo, replacementRepo]);
+      assert.equal(pushes.length, 5);
+
+      await saveConfig(dataDir, { autoSyncIntervalMin: 3, pushEnabled: false });
+      minute = 48;
+      await engine.runScheduledSync();
+      assert.deepEqual(pulls, [originalRepo, replacementRepo, replacementRepo]);
+      assert.equal(pushes.length, 5, "a viewer can pull on schedule without uploading");
+      await fs.writeFile(getConfigPaths(dataDir).configFile, "{bad json");
+      await assert.doesNotReject(engine.runScheduledSync());
+      assert.equal(pulls.length, 3, "a bad config preserves the last relay state");
+    });
+  });
+
+  it("honors a due upload when an overlapping gateway push is debounced", async () => {
+    await withTempDir(async (dir) => {
+      const repo = "owner/relay";
+      const inFlight = Promise.withResolvers();
+      const scheduledPull = Promise.withResolvers();
+      let minute = 0;
+      let attempts = 0;
+      const engine = createSyncEngine({
+        dataDir: dir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: { MAGPIE_MULTI_USAGE_GITHUB_TOKEN: "fixture_token" },
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        now: () => Date.parse("2026-11-28T00:00:00Z") + minute * 60_000,
+        fetchImpl: async () => Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false }),
+        storeFactory() {
+          return {
+            async verifyPrivateRepo() {
+              attempts += 1;
+              throw new Error("Fixture upload failure");
+            },
+            async listDeviceIds() {
+              scheduledPull.resolve();
+              return { target: { repo, repoId: 1, branch: "main", prefix: "devices" }, deviceIds: [] };
+            },
+          };
+        },
+      });
+      await saveConfig(dir, { repo });
+      await engine.runScheduledSync();
+      await engine.scheduleDebouncedPush();
+
+      const { configFile } = getConfigPaths(dir);
+      const realRead = fs.readFile;
+      let holdHook = true;
+      fs.readFile = async (file, ...args) => {
+        if (file === configFile && holdHook) {
+          holdHook = false;
+          await inFlight.promise;
+        }
+        return realRead(file, ...args);
+      };
+      minute = 3;
+      const hook = engine.scheduleDebouncedPush();
+      const cycle = engine.runScheduledSync();
+      try {
+        await scheduledPull.promise;
+        inFlight.resolve();
+        assert.equal((await hook).reason, "debounced");
+        await cycle;
+        assert.equal(attempts, 2, "the periodic upload bypasses the request cooldown");
+      } finally {
+        inFlight.resolve();
+        await Promise.allSettled([hook, cycle]);
+        fs.readFile = realRead;
+      }
+    });
+  });
+
+  it("keeps a pull due if a push-only refresh queues while the scheduler checks the deadline", async () => {
+    await withTempDir(async (dir) => {
+      const repo = "owner/relay";
+      let refresh;
+      let queuePushOnly = false;
+      let minute = 0;
+      let pulls = 0;
+      const engine = createSyncEngine({
+        dataDir: dir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: { MAGPIE_MULTI_USAGE_GITHUB_TOKEN: "fixture_token" },
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        now() {
+          if (queuePushOnly) {
+            queuePushOnly = false;
+            refresh = engine.refresh({ pull: false });
+          }
+          return Date.parse("2026-11-28T00:00:00Z") + minute * 60_000;
+        },
+        fetchImpl: async () => Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false }),
+        storeFactory() {
+          return {
+            async listDeviceIds() {
+              pulls += 1;
+              return { target: { repo, repoId: 1, branch: "main", prefix: "devices" }, deviceIds: [] };
+            },
+          };
+        },
+      });
+      await saveConfig(dir, { repo, pushEnabled: false });
+      await engine.runScheduledSync();
+
+      minute = 3;
+      queuePushOnly = true;
+      await engine.runScheduledSync();
+      assert.ok(refresh, "checking the deadline queued the explicit refresh");
+      await refresh;
+      assert.equal(pulls, 0);
+      await engine.runScheduledSync();
+      assert.equal(pulls, 1, "the next available tick pulls at the original deadline");
+    });
+  });
+
   it("is idempotent, stages multi-month remote pulls atomically, self-heals on 304 corruption, and isolates targets", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");
@@ -1636,6 +1836,42 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       assert.ok(state.lastConnectionTestAt);
 
       assert.equal(factoryCalls, 0);
+    });
+  });
+
+  it("records scheduled relay validation failures through the normal push and pull paths", async () => {
+    await withTempDir(async (dir) => {
+      const now = Date.parse("2026-11-28T00:00:00Z");
+      const env = { [GITHUB_API_BASE_ENV]: "ftp://relay.example" };
+      let tick = now;
+      await seedRelayConfig(dir);
+      const engine = createSyncEngine({
+        dataDir: dir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env,
+        now: () => tick,
+        storeFactory() {
+          assert.fail("invalid relay configuration must fail before creating a store");
+        },
+      });
+      const { stateFile } = getConfigPaths(dir);
+
+      await engine.runScheduledSync();
+      tick += 180_000;
+      await engine.runScheduledSync();
+      const invalidBase = JSON.parse(await fs.readFile(stateFile, "utf8"));
+      assert.match(invalidBase.lastPushError, /MAGPIE_MULTI_USAGE_GITHUB_API_BASE/);
+      assert.match(invalidBase.lastPullError, /MAGPIE_MULTI_USAGE_GITHUB_API_BASE/);
+
+      env[GITHUB_API_BASE_ENV] = "http://127.0.0.1:8089";
+      env.MAGPIE_MULTI_USAGE_GITHUB_TOKEN = "invalid token";
+      tick += 180_000;
+      await engine.runScheduledSync();
+      const invalidToken = JSON.parse(await fs.readFile(stateFile, "utf8"));
+      assert.match(invalidToken.lastPushError, /invalid whitespace/);
+      assert.match(invalidToken.lastPullError, /invalid whitespace/);
+      assert.equal(invalidToken.lastPushAttemptAt, new Date(tick).toISOString());
+      assert.equal(invalidToken.lastPullAttemptAt, new Date(tick).toISOString());
     });
   });
 

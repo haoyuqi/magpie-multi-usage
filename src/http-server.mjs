@@ -183,6 +183,7 @@ export async function startHttpServer({
   let allowedOrigins = new Set();
   let closed = false;
   let retryTimer = null;
+  let autoSyncTimer;
   let readySettled = false;
 
   function refreshAllowedEndpoints(boundPort) {
@@ -476,6 +477,7 @@ export async function startHttpServer({
 
   async function close() {
     closed = true;
+    clearInterval(autoSyncTimer);
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
@@ -487,10 +489,20 @@ export async function startHttpServer({
   }
 
   let listening = false;
-  try {
-    const boundPort = await tryBindOnce();
+
+  function markReady(boundPort) {
     listening = true;
+    if (typeof syncEngine.runScheduledSync === "function") {
+      const tick = () => syncEngine.runScheduledSync();
+      tick();
+      autoSyncTimer = setInterval(tick, 30_000);
+      autoSyncTimer.unref();
+    }
     resolveReady(boundPort);
+  }
+
+  try {
+    markReady(await tryBindOnce());
   } catch (err) {
     if (err?.code !== "EADDRINUSE") {
       rejectReady(err);
@@ -522,8 +534,7 @@ export async function startHttpServer({
             resolveReady(null);
             return;
           }
-          listening = true;
-          resolveReady(boundPort);
+          markReady(boundPort);
         } catch (retryErr) {
           if (retryErr?.code === "EADDRINUSE") {
             scheduleRetry();

@@ -63,7 +63,7 @@
   <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
   <aside id="settings-drawer" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
     <div class="sheet-header">
-      <h2 id="drawer-title">Relay settings</h2>
+      <h2 id="drawer-title">Multi-Device Usage settings</h2>
       <button id="drawer-close" type="button" class="icon-btn" aria-label="Close">
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
           <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
@@ -71,60 +71,86 @@
       </button>
     </div>
     <form id="settings-form" class="sheet-body">
-      <div class="field">
-        <label id="lbl-lang" for="cfg-lang"></label>
-        <select id="cfg-lang" name="lang">
-          <option value="auto" id="opt-lang-auto"></option>
-          <option value="en" id="opt-lang-en"></option>
-          <option value="zh" id="opt-lang-zh"></option>
-        </select>
+      <div id="settings-tabs" class="segs settings-tabs" role="tablist" aria-labelledby="drawer-title">
+        <button id="settings-tab-general" class="opt on" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-general" tabindex="0"></button>
+        <button id="settings-tab-repo" class="opt" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-repo" tabindex="-1"></button>
       </div>
-      <div class="field">
-        <label id="lbl-device-id" for="cfg-device-id"></label>
-        <input id="cfg-device-id" type="text" readonly class="mono">
-      </div>
-      <div class="field">
-        <label id="lbl-device-name" for="cfg-device-name"></label>
-        <input id="cfg-device-name" name="deviceName" type="text" maxlength="80">
-      </div>
-      <div class="field">
-        <label id="lbl-repo" for="cfg-repo"></label>
-        <input id="cfg-repo" name="repo" type="text" autocomplete="off" spellcheck="false">
-      </div>
-      <div class="field-row">
+      <div id="settings-panel-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
         <div class="field">
-          <label id="lbl-branch" for="cfg-branch"></label>
-          <input id="cfg-branch" name="branch" type="text" autocomplete="off" spellcheck="false">
+          <label id="lbl-lang" for="cfg-lang"></label>
+          <select id="cfg-lang" name="lang">
+            <option value="auto" id="opt-lang-auto"></option>
+            <option value="en" id="opt-lang-en"></option>
+            <option value="zh" id="opt-lang-zh"></option>
+          </select>
         </div>
         <div class="field">
-          <label id="lbl-prefix" for="cfg-prefix"></label>
-          <input id="cfg-prefix" name="prefix" type="text" autocomplete="off" spellcheck="false">
+          <label id="lbl-device-name" for="cfg-device-name"></label>
+          <input id="cfg-device-name" name="deviceName" type="text" maxlength="80" aria-describedby="lbl-device-name-help">
+          <p id="lbl-device-name-help" class="field-help muted"></p>
+        </div>
+        <div class="field">
+          <label id="lbl-device-id" for="cfg-device-id"></label>
+          <input id="cfg-device-id" type="text" readonly class="mono">
+        </div>
+        <div class="field">
+          <label class="checkbox-row">
+            <input id="cfg-filter-forwarded" name="filterForwarded" type="checkbox" aria-describedby="lbl-filter-forwarded-help">
+            <span id="lbl-filter-forwarded"></span>
+          </label>
+          <p id="lbl-filter-forwarded-help" class="field-help muted"></p>
+        </div>
+        <div class="field">
+          <label id="lbl-auto-sync-interval" for="cfg-auto-sync-interval"></label>
+          <select id="cfg-auto-sync-interval" name="autoSyncIntervalMin" aria-describedby="lbl-auto-sync-help">
+            <option value="0"></option>
+            <option value="3" selected></option>
+            <option value="15"></option>
+            <option value="30"></option>
+            <option value="60"></option>
+          </select>
+          <p id="lbl-auto-sync-help" class="field-help muted"></p>
         </div>
       </div>
-      <div class="field">
-        <label id="lbl-token" for="cfg-token"></label>
-        <input id="cfg-token" name="githubToken" type="password" autocomplete="new-password">
-        <div id="token-status-row" class="token-status-row">
-          <span id="token-hint" class="muted"></span>
-          <button id="clear-token-btn" type="button" class="link-btn hidden"></button>
+      <div id="settings-panel-repo" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-repo">
+        <div class="field">
+          <label id="lbl-repo" for="cfg-repo"></label>
+          <input id="cfg-repo" name="repo" type="text" autocomplete="off" spellcheck="false">
         </div>
-        <p id="lbl-token-help" class="field-help muted"></p>
-      </div>
-      <label class="checkbox-row">
-        <input id="cfg-push-enabled" name="pushEnabled" type="checkbox">
-        <span id="lbl-push-enabled"></span>
-      </label>
-      <label class="checkbox-row">
-        <input id="cfg-filter-forwarded" name="filterForwarded" type="checkbox">
-        <span id="lbl-filter-forwarded"></span>
-      </label>
-      <div class="field">
-        <label id="lbl-push-interval" for="cfg-push-interval"></label>
-        <input id="cfg-push-interval" name="pushIntervalSec" type="number" min="30" max="86400" step="10">
+        <div class="field-row">
+          <div class="field">
+            <label id="lbl-branch" for="cfg-branch"></label>
+            <input id="cfg-branch" name="branch" type="text" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label id="lbl-prefix" for="cfg-prefix"></label>
+            <input id="cfg-prefix" name="prefix" type="text" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="field">
+          <label id="lbl-token" for="cfg-token"></label>
+          <input id="cfg-token" name="githubToken" type="password" autocomplete="new-password">
+          <div id="token-status-row" class="token-status-row">
+            <span id="token-hint" class="muted"></span>
+            <button id="clear-token-btn" type="button" class="link-btn hidden"></button>
+          </div>
+          <p id="lbl-token-help" class="field-help muted"></p>
+        </div>
+        <label class="checkbox-row">
+          <input id="cfg-push-enabled" name="pushEnabled" type="checkbox">
+          <span id="lbl-push-enabled"></span>
+        </label>
+        <details id="settings-advanced" class="settings-advanced">
+          <summary id="lbl-settings-advanced"></summary>
+          <div class="field">
+            <label id="lbl-push-interval" for="cfg-push-interval"></label>
+            <input id="cfg-push-interval" name="pushIntervalSec" type="number" min="30" max="86400" step="10">
+          </div>
+        </details>
       </div>
       <div id="drawer-feedback" class="feedback hidden" aria-live="polite"></div>
       <div class="sheet-footer">
-        <button id="test-conn-btn" type="button" class="pill-btn"></button>
+        <button id="test-conn-btn" type="button" class="pill-btn hidden"></button>
         <button id="save-cfg-btn" type="button" class="pill-btn pill-btn-primary"></button>
       </div>
     </form>

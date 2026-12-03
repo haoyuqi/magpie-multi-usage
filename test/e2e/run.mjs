@@ -35,6 +35,7 @@ import path from "node:path";
 import { E2E_RELAY_REPO, E2E_RELAY_TOKEN, startFakeRelay } from "./fake-relay.mjs";
 import { E2E_TOKENS_PER_CALL, startFakeUpstream } from "./fake-upstream.mjs";
 import { configNamesGateway } from "./gateway-match.mjs";
+import { assertSettingsPage } from "./settings-page.mjs";
 
 const GATEWAY_PORT = Number(process.env.E2E_GATEWAY_PORT || 13425);
 const PAGE_SERVICE_PORT = Number(process.env.E2E_PAGE_PORT || 28792);
@@ -536,6 +537,7 @@ async function main() {
     const nodeA = await createNode(homeDir, GATEWAY_PORT, PAGE_SERVICE_PORT, WEB_PORT, "Device A");
     const nodeB = await createNode(path.join(tmpRoot, "device-b"), GATEWAY_PORT + 1, PAGE_SERVICE_PORT + 1,
       WEB_PORT + 1, "Device B");
+    delete nodeB.env.MAGPIE_MULTI_USAGE_GITHUB_TOKEN;
     const childEnv = nodeA.env;
     const expectedDataDir = nodeA.dataDir;
 
@@ -658,6 +660,9 @@ async function main() {
     await installPlugin(args.repo, nodeB);
     await startGateway(nodeB, children);
     const apiB = await connectPage(nodeB, children);
+    const tokenSetup = await apiB("/api/config", { method: "POST", body: { githubToken: E2E_RELAY_TOKEN } });
+    assert.equal(tokenSetup.status, 200, "Device B: store the fixture token through the config API");
+    assert.equal(tokenSetup.json?.tokenSource, "file");
     const configB = await apiB("/api/config");
     assert.equal(configB.status, 200, "Device B: config HTTP status");
     const deviceB = { id: configB.json?.deviceId, name: nodeB.deviceName, calls: 0 };
@@ -679,6 +684,9 @@ async function main() {
     await assertSummary(apiB, deviceB, deviceA);
     const combinedCalls = deviceA.calls + deviceB.calls;
     record("PASS", `Both devices report ${combinedCalls} calls and ${combinedCalls * E2E_TOKENS_PER_CALL} tokens with unchanged Device A relay files`);
+
+    await assertSettingsPage({ pagePort: nodeB.pagePort, api: apiB, device: deviceB });
+    record("PASS", "Settings browser flow covered both languages, top tabs, validation, sync modes, and token management");
 
     // --- OS-default dataDir + POSIX 0600 --------------------------------------
     if (await pathExists(expectedDataDir)) {

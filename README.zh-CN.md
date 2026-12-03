@@ -7,7 +7,7 @@
 ## 特性亮点
 
 - **开箱即用**：无需任何配置即可展示本机用量（包括网关请求，以及 Magpie 发现的 Claude Code、OpenCode、Codex 与 Antigravity 会话）。
-- **独立多端聚合**：工作站、笔记本与无头 `magpie serve` 节点借助 Magpie 只读钩子自动发布，无需外部定时任务。
+- **独立多端聚合**：插件服务运行时可[定时同步](docs/configuration.zh-CN.md#定时同步)。无头 `magpie serve` 节点也能在网关请求完成后触发上报。
 
 ## 安装
 
@@ -34,7 +34,7 @@ Magpie 桌面端和 Web 端的 Agents、模型与供应商标签页均支持加�
 
 1. 新建一个专用的 **Private** GitHub 仓库（保持空仓库即可，切勿复用 Magpie 配置同步仓库或使用公共仓库）。
 2. 创建一个作用域严格限定到该仓库的 GitHub **Fine-grained PAT**（上报设备选 `Contents: Read and write`，仅查看设备选 `Contents: Read-only`）。
-3. 打开 **多端用量 → 设置**，填写仓库与 PAT，点击 **测试连接** 后点击 **保存并同步**（无头 `magpie serve` 节点可通过 `magpie plugin options` + `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 配置）。
+3. 打开 **多端用量 → 设置 → 同步仓库**，填写仓库与 PAT，点击 **测试连接** 后点击 **保存并同步**（无头 `magpie serve` 节点可通过 `magpie plugin options` + `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 配置）。
 
 完整的 GitHub PAT 创建步骤、设置页面字段说明、插件选项与环境变量参考、无头 `magpie serve` 配置以及故障排查，请参阅 **[配置指南](docs/configuration.zh-CN.md)**。
 
