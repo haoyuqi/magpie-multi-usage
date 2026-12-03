@@ -3,7 +3,7 @@
  * Cross-platform (linux/windows/macos) real-environment e2e driver for
  * magpie-multi-usage.
  *
- * Boots the plugin inside a REAL Magpie instance on the current runner:
+ * Boots the plugin inside two REAL Magpie instances on the current runner:
  *
  *   - a deterministic fake LLM upstream (fake-upstream.mjs) as the only
  *     provider, so real gateway requests produce real usage rows;
@@ -13,9 +13,10 @@
  *     each client config file asserted at its OS-correct path;
  *   - `magpie serve` as the headless gateway, so hooks.mjs background
  *     publishing runs end-to-end and the pushed manifest is asserted to carry
- *     this platform's `process.platform`.
+ *     this platform's `process.platform`. Each device publishes its own usage
+ *     and pulls the other device's usage through the plugin's refresh API.
  *
- * Everything runs against 127.0.0.1 with an isolated throwaway HOME (HOME on
+ * Everything runs against 127.0.0.1 with a throwaway home per instance (HOME on
  * POSIX, USERPROFILE + LOCALAPPDATA + APPDATA on Windows): no real vendor
  * keys, no real GitHub, no real HOME is ever touched.
  *
@@ -23,21 +24,26 @@
  */
 
 import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 import { E2E_RELAY_REPO, E2E_RELAY_TOKEN, startFakeRelay } from "./fake-relay.mjs";
-import { startFakeUpstream } from "./fake-upstream.mjs";
+import { E2E_TOKENS_PER_CALL, startFakeUpstream } from "./fake-upstream.mjs";
 import { configNamesGateway } from "./gateway-match.mjs";
 
 const GATEWAY_PORT = Number(process.env.E2E_GATEWAY_PORT || 13425);
 const PAGE_SERVICE_PORT = Number(process.env.E2E_PAGE_PORT || 28792);
 const UPSTREAM_PORT = 8088;
 const RELAY_PORT = 8090;
+const WEB_PORT = 13435;
 const RELAY_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 2_000;
+const GATEWAY_HEADERS = { "content-type": "application/json", authorization: "Bearer magpie" };
 
 function parseArgs(argv) {
   const args = { repo: process.cwd(), platform: os.platform() };
@@ -63,6 +69,24 @@ const results = [];
 function record(status, message) {
   results.push({ status, message });
   log(status, message);
+}
+
+async function checkLoopbackPorts() {
+  const ports = [GATEWAY_PORT, GATEWAY_PORT + 1, PAGE_SERVICE_PORT, PAGE_SERVICE_PORT + 1,
+    WEB_PORT, WEB_PORT + 1, UPSTREAM_PORT, RELAY_PORT];
+  assert.ok(ports.every((port) => Number.isInteger(port) && port > 0 && port <= 65535), "invalid e2e port");
+  assert.equal(new Set(ports).size, ports.length, "e2e ports overlap");
+  for (const port of ports) {
+    const probe = net.createServer();
+    try {
+      const listening = once(probe, "listening");
+      probe.listen(port, "127.0.0.1");
+      await listening;
+    } catch (error) {
+      throw new Error(`e2e port ${port} is unavailable`, { cause: error });
+    }
+    await new Promise((resolve) => probe.close(resolve));
+  }
 }
 
 /** Spawn a long-lived child, draining stdio so pipes never backpressure-stall. */
@@ -252,11 +276,8 @@ async function findAgentConfigWithGateway(homeDir, agentName, gatewayPort, depth
   return null;
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+async function createNode(homeDir, gatewayPort, pagePort, webPort, deviceName) {
   const isWindows = os.platform() === "win32";
-  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-e2e-"));
-  const homeDir = path.join(tmpRoot, "home");
   const localAppData = path.join(homeDir, "AppData", "Local");
   await fs.mkdir(homeDir, { recursive: true });
 
@@ -314,22 +335,199 @@ async function main() {
   // A dedicated gateway port keeps this run fully isolated from any real
   // Magpie instance already listening on the default 127.0.0.1:3425 (dev
   // machines), while the plugin's own MAGPIE_ADDR ingestion follows it.
-  childEnv.MAGPIE_ADDR = `127.0.0.1:${GATEWAY_PORT}`;
+  childEnv.MAGPIE_ADDR = `127.0.0.1:${gatewayPort}`;
 
   // The plugin dataDir stays at its OS default so the run verifies the real
   // per-OS resolution: POSIX $HOME/.local/share/magpie-multi-usage, Windows
   // %LOCALAPPDATA%\magpie-multi-usage.
-  const expectedDataDir = isWindows
+  const dataDir = isWindows
     ? path.join(localAppData, "magpie-multi-usage")
     : path.join(homeDir, ".local", "share", "magpie-multi-usage");
 
-  const upstream = await startFakeUpstream({ port: UPSTREAM_PORT });
-  const relay = await startFakeRelay({ port: RELAY_PORT });
-  log("INFO", `fake upstream on 127.0.0.1:${UPSTREAM_PORT}, fake relay on 127.0.0.1:${RELAY_PORT}`);
+  return { env: childEnv, dataDir, gatewayPort, pagePort, webPort, deviceName };
+}
 
-  let gatewayChild = null;
-  let webChild = null;
+async function addProvider(node) {
+  const provider = await execTool(
+    "magpie",
+    ["provider", "add", "e2e", `url=http://127.0.0.1:${UPSTREAM_PORT}/v1`, "key=e2e", "models=glm-e2e"],
+    node.env,
+  );
+  assert.ok(provider.ok, `${node.deviceName}: magpie provider add failed: ${provider.stderr || provider.error}`);
+}
+
+async function installPlugin(repo, node) {
+  const pluginAdd = await execTool("magpie", ["plugin", "add", repo], node.env, { timeoutMs: 300_000 });
+  assert.ok(pluginAdd.ok, `${node.deviceName}: magpie plugin add failed: ${pluginAdd.stderr || pluginAdd.error}`);
+
+  const options = JSON.stringify({
+    port: node.pagePort,
+    repo: E2E_RELAY_REPO,
+    pushEnabled: true,
+    pushIntervalSec: 30,
+    deviceName: node.deviceName,
+  });
+  let pluginId = await readPackageName(repo);
+  let optionsSet = await execTool("magpie", ["plugin", "options", pluginId, options], node.env);
+  const basename = path.basename(repo);
+  if (!optionsSet.ok && pluginId !== basename) {
+    optionsSet = await execTool("magpie", ["plugin", "options", basename, options], node.env);
+    if (optionsSet.ok) {
+      pluginId = basename;
+      record("WARN", `plugin registered under the checkout basename "${pluginId}"`);
+    }
+  }
+  assert.ok(optionsSet.ok, `${node.deviceName}: magpie plugin options failed: ${optionsSet.stderr || optionsSet.error}`);
+  const pluginList = await execTool("magpie", ["plugin", "list"], node.env);
+  assert.ok(pluginList.ok && pluginList.stdout.includes(pluginId), `${node.deviceName}: plugin missing after install`);
+  record("PASS", `${node.deviceName}: plugin installed with relay options`);
+}
+
+async function startGateway(node, children) {
+  const child = spawnChild("magpie", ["serve"], node.env);
+  children.push(child);
+  const ready = await waitFor(
+    `${node.deviceName} gateway`,
+    async () => (await fetchJson(`http://127.0.0.1:${node.gatewayPort}/v1/models`)).status < 500,
+    60_000,
+  );
+  assert.ok(ready, `${node.deviceName}: magpie serve failed: ${child.stderrTail.join("").trim().slice(-400)}`);
+  record("PASS", `${node.deviceName}: magpie serve gateway is up`);
+}
+
+async function connectPage(node, children) {
+  const base = `http://127.0.0.1:${node.pagePort}`;
+  const healthy = async () => (await fetchJson(`${base}/api/health`)).status === 200;
+  let ready = await waitFor(`${node.deviceName} page service`, healthy, 30_000);
+  if (!ready) {
+    const child = spawnChild("magpie", ["web", "--no-open", "--addr", `127.0.0.1:${node.webPort}`], node.env);
+    children.push(child);
+    ready = await waitFor(`${node.deviceName} page service via magpie web`, healthy, 60_000);
+  }
+  assert.ok(ready, `${node.deviceName}: page service did not start on port ${node.pagePort}`);
+  // Raw navigation avoids the Sec-Fetch-Mode header added by fetch().
+  const page = await httpGetText(`${base}/`, { accept: "text/html" });
+  const tokenMatch = page.text.match(/window\.__MULTI_USAGE_TOKEN__=("[^"]*")/);
+  assert.ok(page.status === 200 && tokenMatch, `${node.deviceName}: page bootstrap token is missing`);
+  const token = JSON.parse(tokenMatch[1]);
+  record("PASS", `${node.deviceName}: plugin page service is up`);
+  return (route, options) => fetchJson(`${base}${route}`, {
+    ...options,
+    headers: { "content-type": "application/json", "x-multi-usage-token": token },
+  });
+}
+
+function sendChat(node, prompt) {
+  return fetchJson(`http://127.0.0.1:${node.gatewayPort}/v1/chat/completions`, {
+    method: "POST",
+    headers: GATEWAY_HEADERS,
+    body: { model: "e2e/glm-e2e", messages: [{ role: "user", content: prompt }] },
+  });
+}
+
+async function refresh(api, deviceName, { push, pull }) {
+  const result = await api("/api/refresh", { method: "POST", body: { range: "all", push, pull } });
+  assert.equal(result.status, 200, `${deviceName}: refresh HTTP status`);
+  assert.equal(result.json?.local?.ok, true, `${deviceName}: ingest failed: ${result.json?.local?.error}`);
+  return result.json;
+}
+
+function assertUsage(totals, calls, context) {
+  assert.equal(totals?.calls, calls, `${context}: calls`);
+  assert.equal(totals?.totalTokens, calls * E2E_TOKENS_PER_CALL, `${context}: total tokens`);
+}
+
+function assertDevice(device, expected, isLocal, context) {
+  assert.equal(device?.deviceId, expected.id, `${context}: device ID`);
+  assert.equal(device.displayName, expected.name, `${context}: device name`);
+  assert.equal(device.isLocal, isLocal, `${context}: local/remote role`);
+  assert.equal(device.status, expected.calls ? "ok" : "empty", `${context}: device status`);
+  assertUsage(device.totals, expected.calls, context);
+}
+
+async function assertSummary(api, local, remote) {
+  // A separate GET requires the cache to be available after refresh returns.
+  const { status, json } = await api("/api/summary?range=all");
+  assert.equal(status, 200, `${local.name}: summary HTTP status`);
+  assert.equal(json?.devices?.length, remote ? 2 : 1, `${local.name}: summary device count`);
+  assertDevice(json.devices.find((device) => device.isLocal), local, true, `${local.name}: local usage`);
+  if (remote) {
+    assertDevice(json.devices.find((device) => !device.isLocal), remote, false, `${local.name}: remote usage`);
+  }
+  assertUsage(json.totals, local.calls + (remote?.calls ?? 0), `${local.name}: combined usage`);
+}
+
+function assertPublish(result, name) {
+  // A gateway response may already have published this exact snapshot via the hook.
+  assert.ok(result.push?.ok && (result.push.pushed || result.push.reason === "up_to_date"),
+    `${name}: publish failed: ${JSON.stringify(result.push)}`);
+  assert.equal(result.pull?.skipped, true, `${name}: push-only refresh also pulled`);
+}
+
+function assertPublishedDevice(relay, device) {
+  const prefix = `devices/${device.id}/`;
+  const files = new Map([...relay.files()].filter(([key]) => key.startsWith(prefix))
+    .map(([key, file]) => [key, file.text]));
+  const manifest = JSON.parse(files.get(`${prefix}manifest.json`) ?? "null");
+  assert.equal(manifest?.deviceId, device.id, `${device.name}: published manifest ID`);
+  assert.equal(manifest.displayName, device.name, `${device.name}: published manifest name`);
+  assert.equal(manifest.platform, os.platform(), `${device.name}: published platform`);
+  const months = Object.keys(manifest.months).sort();
+  assert.ok(months.length > 0, `${device.name}: published months missing`);
+  assert.equal(files.size, months.length + 1, `${device.name}: unexpected device files`);
+  const totals = { calls: 0, totalTokens: 0 };
+  for (const month of months) {
+    const snapshot = JSON.parse(files.get(`${prefix}${month}.json`) ?? "null");
+    assert.equal(snapshot?.deviceId, device.id, `${device.name}: snapshot ID for ${month}`);
+    assert.equal(snapshot.month, month, `${device.name}: snapshot month`);
+    for (const day of Object.values(snapshot.days)) {
+      totals.calls += day.calls;
+      totals.totalTokens += day.input + day.output;
+    }
+  }
+  assertUsage(totals, device.calls, `${device.name}: committed relay snapshot`);
+  return { files, months };
+}
+
+async function pullPeer(api, local, peer, months) {
+  const result = await refresh(api, local.name, { push: false, pull: true });
+  const outcome = result.pull?.devices?.[peer.id];
+  assert.equal(result.push?.skipped, true, `${local.name}: pull-only refresh also pushed`);
+  assert.ok(result.pull?.ok && !result.pull.skipped && outcome?.ok && outcome.status === "ok",
+    `${local.name}: pull of ${peer.name} failed: ${JSON.stringify(result.pull)}`);
+  assert.deepEqual([...outcome.downloadedMonths].sort(), months, `${local.name}: ${peer.name}'s downloaded months`);
+  await assertSummary(api, local, peer);
+  record("PASS", `${local.name} pulled ${peer.name}: ${peer.calls} calls, ${peer.calls * E2E_TOKENS_PER_CALL} tokens`);
+}
+
+async function assertPeerCache(node, peer) {
+  const cacheDir = path.join(node.dataDir, "remote-cache");
+  const targets = await fs.readdir(cacheDir);
+  assert.equal(targets.length, 1, `${node.deviceName}: expected one relay cache target`);
+  const peerCache = path.join(cacheDir, targets[0], peer.id);
+  assert.ok((await fs.stat(peerCache)).isDirectory(), `${node.deviceName}: ${peer.name}'s cache directory missing`);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const isWindows = os.platform() === "win32";
+  await checkLoopbackPorts();
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-e2e-"));
+  const homeDir = path.join(tmpRoot, "device-a");
+  const children = [];
+  const servers = [];
   try {
+    const nodeA = await createNode(homeDir, GATEWAY_PORT, PAGE_SERVICE_PORT, WEB_PORT, "Device A");
+    const nodeB = await createNode(path.join(tmpRoot, "device-b"), GATEWAY_PORT + 1, PAGE_SERVICE_PORT + 1,
+      WEB_PORT + 1, "Device B");
+    const childEnv = nodeA.env;
+    const expectedDataDir = nodeA.dataDir;
+
+    servers.push(await startFakeUpstream({ port: UPSTREAM_PORT }));
+    const relay = await startFakeRelay({ port: RELAY_PORT });
+    servers.push(relay.server);
+    log("INFO", `fake upstream on 127.0.0.1:${UPSTREAM_PORT}, fake relay on 127.0.0.1:${RELAY_PORT}`);
+
     // --- Magpie setup ------------------------------------------------------
     const version = await execTool("magpie", ["--version"], childEnv, { timeoutMs: 60_000 });
     if (!version.ok) {
@@ -339,16 +537,7 @@ async function main() {
     }
     record("PASS", `magpie available: ${String(version.stdout).trim()}`);
 
-    const provider = await execTool(
-      "magpie",
-      ["provider", "add", "e2e", `url=http://127.0.0.1:${UPSTREAM_PORT}/v1`, "key=e2e", "models=glm-e2e"],
-      childEnv,
-    );
-    if (!provider.ok) {
-      record("FAIL", `magpie provider add failed: ${provider.stderr || provider.error}`);
-      process.exitCode = 1;
-      return;
-    }
+    await addProvider(nodeA);
     record("PASS", "fake upstream registered as provider e2e/glm-e2e");
 
     // --- Real agent wiring with per-OS config path assertions --------------
@@ -403,105 +592,21 @@ async function main() {
       process.exitCode = 1;
     }
 
-    // --- Plugin install -----------------------------------------------------
-    const pluginAdd = await execTool("magpie", ["plugin", "add", args.repo], childEnv, { timeoutMs: 300_000 });
-    if (!pluginAdd.ok) {
-      record("FAIL", `magpie plugin add failed: ${pluginAdd.stderr || pluginAdd.error}`);
-      process.exitCode = 1;
-      return;
-    }
-    const pluginOptions = {
-      port: PAGE_SERVICE_PORT,
-      repo: E2E_RELAY_REPO,
-      pushEnabled: true,
-      pushIntervalSec: 30,
-      deviceName: `e2e-${args.platform}`,
-    };
-    // An isolated checkout basename can become the registered plugin id; try
-    // the package name first, then the checkout basename.
-    let pluginId = await readPackageName(args.repo);
-    let optionsSet = await execTool(
-      "magpie",
-      ["plugin", "options", pluginId, JSON.stringify(pluginOptions)],
-      childEnv,
-      { allowFailure: true },
-    );
-    if (!optionsSet.ok && pluginId !== path.basename(args.repo)) {
-      const fallbackId = path.basename(args.repo);
-      const retry = await execTool(
-        "magpie",
-        ["plugin", "options", fallbackId, JSON.stringify(pluginOptions)],
-        childEnv,
-        { allowFailure: true },
-      );
-      if (retry.ok) {
-        pluginId = fallbackId;
-        optionsSet = retry;
-        record("WARN", `plugin registered under the checkout basename "${pluginId}"`);
-      }
-    }
-    if (!optionsSet.ok) {
-      record("FAIL", `magpie plugin options failed for "${pluginId}": ${optionsSet.stderr || optionsSet.error}`);
-      process.exitCode = 1;
-      return;
-    }
-    const pluginList = await execTool("magpie", ["plugin", "list"], childEnv);
-    if (!pluginList.ok || !pluginList.stdout.includes(pluginId)) {
-      record("FAIL", `plugin "${pluginId}" not listed after install`);
-      process.exitCode = 1;
-      return;
-    }
-    record("PASS", "plugin installed with relay options (repo, pushIntervalSec=30)");
-
-    // --- Headless gateway ----------------------------------------------------
-    gatewayChild = spawnChild("magpie", ["serve"], childEnv);
-    const gatewayReady = await waitFor(
-      "gateway",
-      async () => (await fetchJson(`http://127.0.0.1:${GATEWAY_PORT}/v1/models`)).status < 500,
-      60_000,
-    );
-    if (!gatewayReady) {
-      record("FAIL", `magpie serve gateway did not come up (stderr tail: ${gatewayChild.stderrTail.join("").trim().slice(-400) || "empty"})`);
-      process.exitCode = 1;
-      return;
-    }
-    record("PASS", "magpie serve gateway is up");
+    await installPlugin(args.repo, nodeA);
+    await startGateway(nodeA, children);
 
     // --- Real gateway traffic (produces usage rows) --------------------------
-    const authHeaders = { "content-type": "application/json", authorization: "Bearer magpie" };
-    const chatBodies = [
-      { model: "e2e/glm-e2e", messages: [{ role: "user", content: "e2e request one" }] },
-      { model: "e2e/glm-e2e", messages: [{ role: "user", content: "e2e request two" }] },
-    ];
-    let servedCalls = 0;
-    for (const body of chatBodies) {
-      const chat = await fetchJson(`http://127.0.0.1:${GATEWAY_PORT}/v1/chat/completions`, {
-        method: "POST",
-        headers: authHeaders,
-        body,
-      });
-      if (chat.status === 200) {
-        servedCalls += 1;
-      } else {
-        record("WARN", `gateway chat request status ${chat.status}`);
-      }
+    for (const prompt of ["device A request one", "device A request two"]) {
+      const chat = await sendChat(nodeA, prompt);
+      assert.equal(chat.status, 200, "Device A: chat completion HTTP status");
     }
     const anthropic = await fetchJson(`http://127.0.0.1:${GATEWAY_PORT}/v1/messages`, {
       method: "POST",
-      headers: { ...authHeaders, "anthropic-version": "2023-06-01" },
+      headers: { ...GATEWAY_HEADERS, "anthropic-version": "2023-06-01" },
       body: { model: "e2e/glm-e2e", max_tokens: 64, messages: [{ role: "user", content: "e2e anthropic request" }] },
     });
-    if (anthropic.status === 200) {
-      servedCalls += 1;
-    } else {
-      record("WARN", `gateway anthropic request status ${anthropic.status}`);
-    }
-    if (servedCalls === 0) {
-      record("FAIL", "no gateway request succeeded; no usage rows could be recorded");
-      process.exitCode = 1;
-      return;
-    }
-    record("PASS", `${servedCalls} real gateway requests served through the fake upstream`);
+    assert.equal(anthropic.status, 200, "Device A: Anthropic messages HTTP status");
+    record("PASS", "Device A: three requests served through the fake upstream");
 
     // --- L3: hooks.mjs debounced background publish --------------------------
     const relayPushed = await waitFor(
@@ -516,83 +621,48 @@ async function main() {
       },
       RELAY_TIMEOUT_MS,
     );
-    if (!relayPushed) {
-      record("FAIL", "hooks.mjs background publish never reached the fake relay");
-      process.exitCode = 1;
-    } else {
-      record("PASS", "hooks.mjs debounced publish reached the fake relay (empty-repo bootstrap included)");
-      const files = relay.files();
-      const manifestKey = [...files.keys()].find((key) => key.startsWith("devices/") && key.endsWith("/manifest.json"));
-      const manifest = JSON.parse(files.get(manifestKey).text);
-      if (manifest.platform === os.platform()) {
-        record("PASS", `pushed manifest platform is ${manifest.platform}`);
-      } else {
-        record("FAIL", `pushed manifest platform ${manifest.platform} != ${os.platform()}`);
-        process.exitCode = 1;
-      }
-      const deviceDir = path.dirname(manifestKey);
-      const months = [...files.keys()].filter((key) => key.startsWith(`${deviceDir}/`) && /\d{4}-\d{2}\.json$/.test(key));
-      if (months.length > 0) {
-        record("PASS", `published ${months.length} monthly snapshot(s) under ${deviceDir}`);
-      } else {
-        record("FAIL", "no monthly snapshot published to the relay");
-        process.exitCode = 1;
-      }
-      if (files.has("devices/README.md")) {
-        record("PASS", "empty-repo bootstrap README committed");
-      } else {
-        record("WARN", "bootstrap README not found (repo may have been initialized differently)");
-      }
-    }
+    assert.ok(relayPushed, "Device A: hooks.mjs background publish never reached the relay");
+    assert.ok(relay.files().has("devices/README.md"), "Device A: empty-repo bootstrap README missing");
+    record("PASS", "Device A: background publish bootstrapped the empty relay");
 
-    // --- L2: local page service assertions -----------------------------------
-    let pageUp = await waitFor(
-      "page service",
-      async () => (await fetchJson(`http://127.0.0.1:${PAGE_SERVICE_PORT}/api/health`)).status === 200,
-      30_000,
-    );
-    if (!pageUp) {
-      // `magpie serve` may not boot page services; magpie web does.
-      webChild = spawnChild("magpie", ["web", "--no-open", "--addr", "127.0.0.1:3430"], childEnv);
-      pageUp = await waitFor(
-        "page service via magpie web",
-        async () => (await fetchJson(`http://127.0.0.1:${PAGE_SERVICE_PORT}/api/health`)).status === 200,
-        60_000,
-      );
-    }
-    if (!pageUp) {
-      record("FAIL", "plugin page service never came up on 127.0.0.1:" + PAGE_SERVICE_PORT);
-      process.exitCode = 1;
-      return;
-    }
-    record("PASS", "plugin page service is up");
+    const apiA = await connectPage(nodeA, children);
+    // The first hook can publish before all three requests have finished. The
+    // manual refresh drains the feed and publishes anything still outstanding.
+    const firstPush = await refresh(apiA, nodeA.deviceName, { push: true, pull: false });
+    assertPublish(firstPush, nodeA.deviceName);
+    const deviceA = { id: firstPush.summary.devices.find((device) => device.isLocal)?.deviceId, name: nodeA.deviceName, calls: 3 };
+    assert.match(deviceA.id, /^[a-f0-9]{16}$/);
+    await assertSummary(apiA, deviceA);
+    const publishedA = assertPublishedDevice(relay, deviceA);
+    record("PASS", `${deviceA.name} published ${deviceA.calls} calls and ${deviceA.calls * E2E_TOKENS_PER_CALL} tokens to its own relay directory`);
 
-    // Raw http: undici's fetch always injects sec-fetch-mode: cors, which the
-    // page service correctly refuses for token-bearing HTML navigation.
-    const page = await httpGetText(`http://127.0.0.1:${PAGE_SERVICE_PORT}/`, { accept: "text/html" });
-    const tokenMatch = page.text.match(/window\.__MULTI_USAGE_TOKEN__=("[^"]*")/);
-    if (!tokenMatch) {
-      record("FAIL", "page bootstrap token not found");
-      process.exitCode = 1;
-      return;
-    }
-    const pageToken = JSON.parse(tokenMatch[1]);
-    const summary = await fetchJson(
-      `http://127.0.0.1:${PAGE_SERVICE_PORT}/api/summary?range=today`,
-      { headers: { "x-multi-usage-token": pageToken } },
-    );
-    const totals = summary.json?.totals;
-    if (
-      summary.status === 200 &&
-      totals &&
-      Number(totals.calls) > 0 &&
-      Number(totals.totalTokens) > 0
-    ) {
-      record("PASS", `api/summary reports real usage after ingestion (calls=${totals.calls}, tokens=${totals.totalTokens})`);
-    } else {
-      record("FAIL", `api/summary did not report positive calls/totals (status ${summary.status}, calls=${totals?.calls}, tokens=${totals?.totalTokens})`);
-      process.exitCode = 1;
-    }
+    await addProvider(nodeB);
+    await installPlugin(args.repo, nodeB);
+    await startGateway(nodeB, children);
+    const apiB = await connectPage(nodeB, children);
+    const configB = await apiB("/api/config");
+    assert.equal(configB.status, 200, "Device B: config HTTP status");
+    const deviceB = { id: configB.json?.deviceId, name: nodeB.deviceName, calls: 0 };
+    assert.match(deviceB.id, /^[a-f0-9]{16}$/);
+    assert.notEqual(deviceA.id, deviceB.id, "isolated nodes must have distinct device IDs");
+    await pullPeer(apiB, deviceB, deviceA, publishedA.months);
+    await assertPeerCache(nodeB, deviceA);
+
+    const chatB = await sendChat(nodeB, "device B request");
+    assert.equal(chatB.status, 200, "Device B: chat completion HTTP status");
+    deviceB.calls = 1;
+    const secondPush = await refresh(apiB, nodeB.deviceName, { push: true, pull: false });
+    assertPublish(secondPush, nodeB.deviceName);
+    const publishedB = assertPublishedDevice(relay, deviceB);
+    record("PASS", `${deviceB.name} published ${deviceB.calls} call and ${deviceB.calls * E2E_TOKENS_PER_CALL} tokens to its own relay directory`);
+    assert.deepEqual(assertPublishedDevice(relay, deviceA).files, publishedA.files, "Device B must preserve Device A's relay files");
+    const relayManifests = [...relay.files().keys()].filter((key) => key.startsWith("devices/") && key.endsWith("/manifest.json"));
+    assert.equal(relayManifests.length, 2, "relay must contain exactly two device manifests");
+    await pullPeer(apiA, deviceA, deviceB, publishedB.months);
+    await assertPeerCache(nodeA, deviceB);
+    await assertSummary(apiB, deviceB, deviceA);
+    const combinedCalls = deviceA.calls + deviceB.calls;
+    record("PASS", `Both devices report ${combinedCalls} calls and ${combinedCalls * E2E_TOKENS_PER_CALL} tokens with unchanged Device A relay files`);
 
     // --- OS-default dataDir + POSIX 0600 --------------------------------------
     if (await pathExists(expectedDataDir)) {
@@ -639,17 +709,15 @@ async function main() {
     const summaryLine = results.map((entry) => `${entry.status}:${results.filter((r) => r.status === entry.status).length}`);
     log("INFO", `e2e summary: ${[...new Set(summaryLine)].join(" ")} (platform=${args.platform})`);
   } finally {
-    for (const child of [gatewayChild, webChild]) {
-      if (child && child.exitCode === null) {
-        child.kill();
+    await Promise.all(children.map(async (child) => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+        return;
       }
-    }
-    await new Promise((resolve) => {
-      upstream.close(resolve);
-    });
-    await new Promise((resolve) => {
-      relay.server.close(resolve);
-    });
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }));
+    await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 }

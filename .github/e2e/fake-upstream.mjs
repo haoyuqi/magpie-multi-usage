@@ -13,6 +13,7 @@ import http from "node:http";
 
 const MODEL_ID = "glm-e2e";
 const USAGE = { input: 120, output: 45 };
+export const E2E_TOKENS_PER_CALL = USAGE.input + USAGE.output;
 
 function openAiCompletionBody(model) {
   return {

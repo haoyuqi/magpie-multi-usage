@@ -6,12 +6,13 @@ name: Platform e2e
 # - offline-suite: the existing offline unit suite (Node + Bun) run on every
 #   platform with an isolated throwaway HOME, with the existing ubuntu CI
 #   (ci.yml) untouched;
-# - platform-e2e: the real magpie-multi-usage plugin inside a real Magpie
-#   instance against an in-process fake LLM upstream and the offline suite's
+# - platform-e2e: the real magpie-multi-usage plugin inside two real Magpie
+#   instances against an in-process fake LLM upstream and the offline suite's
 #   fake GitHub relay (loopback only, no vendor keys, no real GitHub), driven
 #   by .github/e2e/run.mjs. Asserts real gateway usage ingestion, agent wiring
 #   at OS-correct config paths, per-OS dataDir resolution, POSIX 0600 modes,
-#   hooks.mjs debounced background publish, and the manifest platform field.
+#   hooks.mjs debounced background publish, the manifest platform field, and
+#   independent publishes and reciprocal pulls through the same relay.
 #
 # Triggers: runs on pull requests (this is the PR-level three-platform
 # verification), plus workflow_dispatch for manual runs. Note GitHub only
