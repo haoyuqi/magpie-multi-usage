@@ -198,20 +198,18 @@ async function readTextIfPresent(target) {
   }
 }
 
-function walkFindPositiveNumber(value, depth = 0) {
-  if (depth > 8 || value === null || value === undefined) {
-    return false;
+/** Read the plugin's package name from the checkout, with a sane default. */
+async function readPackageName(repoDir) {
+  try {
+    const raw = await fs.readFile(path.join(repoDir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.name === "string" && parsed.name.trim()) {
+      return parsed.name.trim();
+    }
+  } catch {
+    // Fall through to the default id below.
   }
-  if (typeof value === "number") {
-    return value > 0;
-  }
-  if (Array.isArray(value)) {
-    return value.some((entry) => walkFindPositiveNumber(entry, depth + 1));
-  }
-  if (typeof value === "object") {
-    return Object.values(value).some((entry) => walkFindPositiveNumber(entry, depth + 1));
-  }
-  return false;
+  return "magpie-multi-usage";
 }
 
 /**
@@ -261,7 +259,35 @@ async function main() {
   const localAppData = path.join(homeDir, "AppData", "Local");
   await fs.mkdir(homeDir, { recursive: true });
 
-  const childEnv = { ...process.env };
+  // Build the child environment from an allowlist so nothing from the runner's
+  // session (agent credentials, proxies, plugin path overrides) leaks into the
+  // isolated Magpie/plugin processes.
+  const CHILD_ENV_ALLOWLIST = new Set([
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "TEMP", "TMP",
+    "TZ", "LANG", "LC_ALL", "CI", "GITHUB_WORKSPACE", "RUNNER_TEMP",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+  ]);
+  const childEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (CHILD_ENV_ALLOWLIST.has(key.toUpperCase()) && typeof value === "string") {
+      childEnv[key] = value;
+    }
+  }
+  for (const forbidden of [
+    "MAGPIE_CONFIG_DIR",
+    "MAGPIE_MULTI_USAGE_DATA_DIR",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+  ]) {
+    if (forbidden in childEnv) {
+      record("FAIL", `child environment must not inherit ${forbidden}`);
+      process.exitCode = 1;
+    }
+  }
   if (isWindows) {
     childEnv.USERPROFILE = homeDir;
     childEnv.LOCALAPPDATA = localAppData;
@@ -270,6 +296,10 @@ async function main() {
   } else {
     childEnv.HOME = homeDir;
   }
+  // Point supported config paths at the scratch home (the plugin prefers
+  // XDG when set) so an inherited XDG_* value can never escape it.
+  childEnv.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+  childEnv.XDG_DATA_HOME = path.join(homeDir, ".local", "share");
   childEnv.PATH = `${path.join(homeDir, ".local/bin")}${path.delimiter}${childEnv.PATH || ""}`;
   childEnv.MAGPIE_MULTI_USAGE_GITHUB_TOKEN = E2E_RELAY_TOKEN;
   childEnv.MAGPIE_MULTI_USAGE_GITHUB_API_BASE = `http://127.0.0.1:${RELAY_PORT}`;
@@ -333,34 +363,36 @@ async function main() {
         { timeoutMs: 60_000, allowFailure: true },
       );
       if (!wired.ok) {
-        record("WARN", `magpie ${target.agent} wiring skipped: ${(wired.stderr || wired.error || "").trim().split("\n").pop()}`);
-        continue;
+        record("WARN", `magpie ${target.agent} wiring command failed: ${(wired.stderr || wired.error || "").trim().split("\n").pop()}`);
       }
+
+      // The required behavior is the wiring file itself: verify it regardless
+      // of how the wiring command reported its own exit.
       const written = await Promise.all(target.files.map((file) => readTextIfPresent(file)));
       const configText = written.find((text) => text !== null);
-      if (!configText) {
-        const discovered = await findAgentConfigWithGateway(homeDir, target.agent, GATEWAY_PORT);
-        if (discovered) {
-          record("PASS", `agent ${target.agent} wired at discovered path: ${discovered.path}`);
-          continue;
-        }
-        if (target.agent === "opencode") {
-          // The npm-distributed opencode may lag the version magpie documents;
-          // tolerate a successful magpie wiring that lands no known config file
-          // rather than failing the whole platform run on CLI-version drift.
-          record("WARN", `magpie opencode wired but no known config file found (candidates: ${target.files.join(", ")}); version drift tolerated`);
-          continue;
-        }
-        record("FAIL", `magpie ${target.agent} wired but no config file found under ${target.files[0]}`);
+      if (configText && configText.includes(String(GATEWAY_PORT))) {
+        record("PASS", `agent ${target.agent} wired at OS-correct path with gateway URL`);
+        continue;
+      }
+      if (configText && !configText.includes(String(GATEWAY_PORT))) {
+        record("FAIL", `agent ${target.agent} config file exists but lacks the gateway port ${GATEWAY_PORT}`);
         process.exitCode = 1;
         continue;
       }
-      if (!configText.includes(String(GATEWAY_PORT))) {
-        record("FAIL", `magpie ${target.agent} config does not reference the gateway port ${GATEWAY_PORT}`);
-        process.exitCode = 1;
+      const discovered = await findAgentConfigWithGateway(homeDir, target.agent, GATEWAY_PORT);
+      if (discovered) {
+        record("PASS", `agent ${target.agent} wired at discovered path: ${discovered.path}`);
         continue;
       }
-      record("PASS", `agent ${target.agent} wired at OS-correct path with gateway URL`);
+      if (target.agent === "opencode") {
+        // The npm-distributed opencode may lag the version magpie documents;
+        // tolerate a successful magpie wiring that lands no known config file
+        // rather than failing the whole platform run on CLI-version drift.
+        record("WARN", `magpie opencode wired but no known config file found (candidates: ${target.files.join(", ")}); version drift tolerated`);
+        continue;
+      }
+      record("FAIL", `agent ${target.agent} not wired: no config file with the gateway URL under ${target.files[0]}`);
+      process.exitCode = 1;
     }
 
     // --- Plugin install -----------------------------------------------------
@@ -377,19 +409,37 @@ async function main() {
       pushIntervalSec: 30,
       deviceName: `e2e-${args.platform}`,
     };
-    const optionsSet = await execTool(
+    // An isolated checkout basename can become the registered plugin id; try
+    // the package name first, then the checkout basename.
+    let pluginId = await readPackageName(args.repo);
+    let optionsSet = await execTool(
       "magpie",
-      ["plugin", "options", "magpie-multi-usage", JSON.stringify(pluginOptions)],
+      ["plugin", "options", pluginId, JSON.stringify(pluginOptions)],
       childEnv,
+      { allowFailure: true },
     );
+    if (!optionsSet.ok && pluginId !== path.basename(args.repo)) {
+      const fallbackId = path.basename(args.repo);
+      const retry = await execTool(
+        "magpie",
+        ["plugin", "options", fallbackId, JSON.stringify(pluginOptions)],
+        childEnv,
+        { allowFailure: true },
+      );
+      if (retry.ok) {
+        pluginId = fallbackId;
+        optionsSet = retry;
+        record("WARN", `plugin registered under the checkout basename "${pluginId}"`);
+      }
+    }
     if (!optionsSet.ok) {
-      record("FAIL", `magpie plugin options failed: ${optionsSet.stderr || optionsSet.error}`);
+      record("FAIL", `magpie plugin options failed for "${pluginId}": ${optionsSet.stderr || optionsSet.error}`);
       process.exitCode = 1;
       return;
     }
     const pluginList = await execTool("magpie", ["plugin", "list"], childEnv);
-    if (!pluginList.ok || !pluginList.stdout.includes("magpie-multi-usage")) {
-      record("FAIL", "plugin not listed after install");
+    if (!pluginList.ok || !pluginList.stdout.includes(pluginId)) {
+      record("FAIL", `plugin "${pluginId}" not listed after install`);
       process.exitCode = 1;
       return;
     }
@@ -523,10 +573,16 @@ async function main() {
       `http://127.0.0.1:${PAGE_SERVICE_PORT}/api/summary?range=today`,
       { headers: { "x-multi-usage-token": pageToken } },
     );
-    if (summary.status === 200 && summary.json && walkFindPositiveNumber(summary.json)) {
-      record("PASS", "api/summary reports nonzero usage after real ingestion");
+    const totals = summary.json?.totals;
+    if (
+      summary.status === 200 &&
+      totals &&
+      Number(totals.calls) > 0 &&
+      Number(totals.totalTokens) > 0
+    ) {
+      record("PASS", `api/summary reports real usage after ingestion (calls=${totals.calls}, tokens=${totals.totalTokens})`);
     } else {
-      record("FAIL", `api/summary did not report usage (status ${summary.status})`);
+      record("FAIL", `api/summary did not report positive calls/totals (status ${summary.status}, calls=${totals?.calls}, tokens=${totals?.totalTokens})`);
       process.exitCode = 1;
     }
 

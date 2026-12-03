@@ -19,6 +19,7 @@ import {
   writeJsonAtomic,
 } from "./atomic-fs.mjs";
 import {
+  DEFAULT_GITHUB_API_BASE_URL,
   getConfigPaths,
   loadConfig,
   loadGitHubToken,
@@ -48,13 +49,24 @@ function sanitizeErrorForUi(error, secretToken = "") {
   return msg.slice(0, 300);
 }
 
-function buildTargetKey({ repoId, repo, branch, prefix }) {
-  const idPart = repoId || repo || "";
-  return sha256Hex(`${idPart}|${branch || ""}|${prefix || "devices"}`).slice(0, 24);
+/**
+ * Normalized relay API base for state scoping. Empty for the default public
+ * GitHub API so existing state keeps its exact pre-override key format.
+ */
+function apiBaseForScopeKeys(apiBaseUrl) {
+  const stripped = typeof apiBaseUrl === "string" ? apiBaseUrl.replace(/\/+$/, "") : "";
+  return stripped && stripped !== DEFAULT_GITHUB_API_BASE_URL ? stripped : "";
 }
 
-function buildConfigScopeKey(config) {
-  return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}`).slice(0, 24);
+function buildTargetKey({ repoId, repo, branch, prefix }, apiBaseUrl) {
+  const idPart = repoId || repo || "";
+  const basePart = apiBaseForScopeKeys(apiBaseUrl);
+  return sha256Hex(`${idPart}|${branch || ""}|${prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
+}
+
+function buildConfigScopeKey(config, apiBaseUrl) {
+  const basePart = apiBaseForScopeKeys(apiBaseUrl);
+  return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
 
 async function readStateStrict(stateFile) {
@@ -281,7 +293,7 @@ export function createSyncEngine({
   async function resolveStore(config) {
     const { token } = await loadGitHubToken(resolvedDataDir, { env });
     if (!config.repo || !token) {
-      return { store: null, token: "" };
+      return { store: null, token: "", apiBaseUrl: DEFAULT_GITHUB_API_BASE_URL };
     }
     // Resolved after the not-configured early return: local-only mode never
     // depends on the relay API base, and an invalid MAGPIE_MULTI_USAGE_GITHUB_API_BASE
@@ -296,7 +308,7 @@ export function createSyncEngine({
       fetchImpl,
       pluginVersion,
     });
-    return { store, token };
+    return { store, token, apiBaseUrl: resolvedApiBaseUrl };
   }
 
   async function runPushLocal({ force = false, skipIngest = false } = {}) {
@@ -307,15 +319,21 @@ export function createSyncEngine({
 
     let store;
     let token = "";
+    let relayApiBaseUrl = DEFAULT_GITHUB_API_BASE_URL;
     try {
-      ({ store, token } = await resolveStore(config));
+      ({ store, token, apiBaseUrl: relayApiBaseUrl } = await resolveStore(config));
     } catch (error) {
-      const safeMessage = sanitizeErrorForUi(error, token);
-      await updateState((prev) => ({
-        ...prev,
-        lastPushAttemptAt: new Date(now()).toISOString(),
-        lastPushError: safeMessage,
-      }));
+      let safeMessage = sanitizeErrorForUi(error, token);
+      try {
+        await updateState((prev) => ({
+          ...prev,
+          lastPushAttemptAt: new Date(now()).toISOString(),
+          lastPushError: safeMessage,
+        }));
+      } catch (stateError) {
+        // A failed state write must not mask the typed relay failure.
+        safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
+      }
       return {
         ok: false,
         skipped: false,
@@ -379,8 +397,8 @@ export function createSyncEngine({
       };
     }
 
-    const targetKey = buildTargetKey(verified);
-    const scopeKey = buildConfigScopeKey(config);
+    const targetKey = buildTargetKey(verified, relayApiBaseUrl);
+    const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
     const state = await readStateStrict(paths.stateFile);
     const pushedRecord = state.pushedTargets?.[targetKey] || null;
 
@@ -634,16 +652,22 @@ export function createSyncEngine({
     });
     let store;
     let token = "";
+    let relayApiBaseUrl = DEFAULT_GITHUB_API_BASE_URL;
     try {
-      ({ store, token } = await resolveStore(config));
+      ({ store, token, apiBaseUrl: relayApiBaseUrl } = await resolveStore(config));
     } catch (error) {
-      const safeMessage = sanitizeErrorForUi(error, token);
+      let safeMessage = sanitizeErrorForUi(error, token);
       const attemptIso = new Date(now()).toISOString();
-      await updateState((prev) => ({
-        ...prev,
-        lastPullAttemptAt: attemptIso,
-        lastPullError: safeMessage,
-      }));
+      try {
+        await updateState((prev) => ({
+          ...prev,
+          lastPullAttemptAt: attemptIso,
+          lastPullError: safeMessage,
+        }));
+      } catch (stateError) {
+        // A failed state write must not mask the typed relay failure.
+        safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
+      }
       return {
         ok: false,
         skipped: false,
@@ -656,7 +680,7 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "not_configured", devices: {} };
     }
 
-    const scopeKey = buildConfigScopeKey(config);
+    const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
     const state = await readStateStrict(paths.stateFile);
 
     let verifiedTarget;
@@ -704,7 +728,7 @@ export function createSyncEngine({
       };
     }
 
-    const targetKey = buildTargetKey(verifiedTarget);
+    const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
     const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
     const previousRemote = state.remoteTargets?.[targetKey]?.devices || {};
 
@@ -768,11 +792,24 @@ export function createSyncEngine({
     };
   }
 
+  /**
+   * Read-time relay API base resolution that never throws: an invalid
+   * MAGPIE_MULTI_USAGE_GITHUB_API_BASE keeps the pre-override scope format
+   * while push/pull/testConnection surface the typed failure.
+   */
+  function safeRelayApiBaseUrl() {
+    try {
+      return resolveGitHubApiBaseUrl(env, apiBaseUrl);
+    } catch {
+      return DEFAULT_GITHUB_API_BASE_URL;
+    }
+  }
+
   async function loadCachedRemoteDevices(selfDeviceId, config, state) {
     if (!config.repo) {
       return [];
     }
-    const scopeKey = buildConfigScopeKey(config);
+    const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
     const targetKey = state.scopeTargetMap?.[scopeKey] || null;
     if (!targetKey) {
       return [];
@@ -897,10 +934,20 @@ export function createSyncEngine({
         });
         return await store.testConnection();
       } catch (error) {
+        const safeMessage = sanitizeErrorForUi(error, effectiveToken);
+        try {
+          await updateState((prev) => ({
+            ...prev,
+            lastConnectionTestAt: new Date(now()).toISOString(),
+            lastConnectionTestError: safeMessage,
+          }));
+        } catch {
+          // The typed result below still reaches the caller without state.
+        }
         return {
           ok: false,
           code: error?.code || "CONNECTION_FAILED",
-          error: sanitizeErrorForUi(error, effectiveToken),
+          error: safeMessage,
         };
       }
     },
@@ -916,7 +963,7 @@ export function createSyncEngine({
         homeDir,
       });
       const state = await readStateStrict(paths.stateFile);
-      const scopeKey = buildConfigScopeKey(config);
+      const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
       const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
       const pushRev = activeTargetKey && Number.isInteger(state.pushedTargets?.[activeTargetKey]?.revision)
         ? state.pushedTargets[activeTargetKey].revision

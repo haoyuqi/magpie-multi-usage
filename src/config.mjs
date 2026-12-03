@@ -44,10 +44,11 @@ export class ConfigError extends Error {
  * Precedence: an explicitly injected `explicitApiBaseUrl` (internal callers and
  * tests) beats `MAGPIE_MULTI_USAGE_GITHUB_API_BASE`, which beats the public
  * GitHub default. The env override exists for GitHub Enterprise Server hosts
- * and offline test relays. A configured value that is not an absolute http(s)
- * URL throws `GITHUB_API_BASE_INVALID` instead of silently falling back to
- * https://api.github.com — an invalid override must never redirect sanitized
- * usage data to the real GitHub API.
+ * and offline test relays. A configured value must be an absolute http(s) URL
+ * without userinfo, query, or fragment (enterprise path prefixes such as
+ * /api/v3 are supported); anything else throws `GITHUB_API_BASE_INVALID`.
+ * Error messages name the variable but never echo the raw value, because a
+ * mistyped base can embed a credential.
  */
 export function resolveGitHubApiBaseUrl(env, explicitApiBaseUrl) {
   const explicit = typeof explicitApiBaseUrl === "string" ? explicitApiBaseUrl.trim() : "";
@@ -61,15 +62,23 @@ export function resolveGitHubApiBaseUrl(env, explicitApiBaseUrl) {
   let parsed;
   try {
     parsed = new URL(raw);
-  } catch (error) {
+  } catch {
     throw new ConfigError(
       "GITHUB_API_BASE_INVALID",
-      `Invalid ${GITHUB_API_BASE_ENV}: ${raw}`,
-      { cause: error },
+      `Invalid ${GITHUB_API_BASE_ENV}: expected an absolute http or https URL.`,
     );
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must use http or https.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include userinfo.`);
+  }
+  if (parsed.search) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a query string.`);
+  }
+  if (parsed.hash) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a fragment.`);
   }
   return parsed.href;
 }

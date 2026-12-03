@@ -482,11 +482,15 @@ describe("resolveGitHubApiBaseUrl", () => {
     assert.equal(resolveGitHubApiBaseUrl(undefined), DEFAULT_GITHUB_API_BASE_URL);
   });
 
-  it("rejects an unparseable override with GITHUB_API_BASE_INVALID", () => {
-    assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: "not a url" }), (err) => {
+  it("rejects an unparseable override with GITHUB_API_BASE_INVALID without echoing the raw value", () => {
+    // A mistyped base can embed a credential; the error must name the
+    // variable but never echo the raw value.
+    const leaky = "https://github_pat_leaky_sentinel_9999@@@not a url";
+    assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: leaky }), (err) => {
       assert.ok(err instanceof ConfigError);
       assert.equal(err.code, "GITHUB_API_BASE_INVALID");
       assert.ok(err.message.includes(GITHUB_API_BASE_ENV));
+      assert.equal(err.message.includes("github_pat_leaky_sentinel_9999"), false);
       return true;
     });
   });
@@ -497,5 +501,19 @@ describe("resolveGitHubApiBaseUrl", () => {
       assert.equal(err.code, "GITHUB_API_BASE_INVALID");
       return true;
     });
+  });
+
+  it("rejects userinfo, query strings, and fragments with GITHUB_API_BASE_INVALID", () => {
+    for (const value of [
+      "https://user:password@ghe.example.com/api/v3",
+      "https://ghe.example.com/api/v3?token=x",
+      "https://ghe.example.com/api/v3#section",
+    ]) {
+      assert.throws(() => resolveGitHubApiBaseUrl({ [GITHUB_API_BASE_ENV]: value }), (err) => {
+        assert.ok(err instanceof ConfigError);
+        assert.equal(err.code, "GITHUB_API_BASE_INVALID");
+        return true;
+      }, `expected rejection for ${value}`);
+    }
   });
 });
