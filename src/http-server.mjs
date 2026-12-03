@@ -19,7 +19,7 @@ import { createSyncEngine } from "./sync-engine.mjs";
 
 export const TOKEN_HEADER = "x-multi-usage-token";
 export const DEFAULT_PORT = DEFAULT_CONFIG.port;
-export const PLUGIN_VERSION = "0.3.6";
+export const PLUGIN_VERSION = "0.4.0";
 
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const ALLOWED_RANGES = new Set(["today", "7d", "30d", "all"]);
