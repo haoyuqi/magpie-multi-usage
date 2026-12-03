@@ -45,7 +45,7 @@ Magpie 桌面端和 Web 端的 Agents、模型与供应商标签页均支持加�
 
 ## 中继仓库布局
 
-每台设备只写入自己专属的 `<prefix>/<device-id>/` 目录（单一原子提交），互不冲突：
+每台设备通过[持久设备 ID](docs/configuration.zh-CN.md#3-设置页面说明)只写入自己专属的 `<prefix>/<device-id>/` 目录（单一原子提交），互不冲突：
 
 ```text
 devices/
