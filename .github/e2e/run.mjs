@@ -177,6 +177,7 @@ async function fetchJson(url, { method = "GET", headers = {}, body } = {}) {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await response.text();
   let json = null;
@@ -464,16 +465,18 @@ function assertPublish(result, name) {
   assert.equal(result.pull?.skipped, true, `${name}: push-only refresh also pulled`);
 }
 
-function assertPublishedDevice(relay, device) {
+function readPublishedDevice(relay, device) {
   const prefix = `devices/${device.id}/`;
   const files = new Map([...relay.files()].filter(([key]) => key.startsWith(prefix))
     .map(([key, file]) => [key, file.text]));
   const manifest = JSON.parse(files.get(`${prefix}manifest.json`) ?? "null");
-  assert.equal(manifest?.deviceId, device.id, `${device.name}: published manifest ID`);
+  if (!manifest) {
+    return null;
+  }
+  assert.equal(manifest.deviceId, device.id, `${device.name}: published manifest ID`);
   assert.equal(manifest.displayName, device.name, `${device.name}: published manifest name`);
   assert.equal(manifest.platform, os.platform(), `${device.name}: published platform`);
   const months = Object.keys(manifest.months).sort();
-  assert.ok(months.length > 0, `${device.name}: published months missing`);
   assert.equal(files.size, months.length + 1, `${device.name}: unexpected device files`);
   const totals = { calls: 0, totalTokens: 0 };
   for (const month of months) {
@@ -485,8 +488,21 @@ function assertPublishedDevice(relay, device) {
       totals.totalTokens += day.input + day.output;
     }
   }
-  assertUsage(totals, device.calls, `${device.name}: committed relay snapshot`);
-  return { files, months };
+  return { files, months, totals };
+}
+
+async function publishUsage(api, relay, device) {
+  let published;
+  const ready = await waitFor(`${device.name} publish`, async () => {
+    const result = await refresh(api, device.name, { push: true, pull: false });
+    assertPublish(result, device.name);
+    published = readPublishedDevice(relay, device);
+    // A force-push can join an in-flight hook that ingested only part of the feed.
+    return published?.totals.calls === device.calls
+      && published.totals.totalTokens === device.calls * E2E_TOKENS_PER_CALL;
+  }, RELAY_TIMEOUT_MS);
+  assert.ok(ready, `${device.name}: relay did not commit ${device.calls} calls (last snapshot: ${JSON.stringify(published?.totals)})`);
+  return published;
 }
 
 async function pullPeer(api, local, peer, months) {
@@ -609,31 +625,33 @@ async function main() {
     record("PASS", "Device A: three requests served through the fake upstream");
 
     // --- L3: hooks.mjs debounced background publish --------------------------
+    const deviceA = { name: nodeA.deviceName, calls: 3 };
     const relayPushed = await waitFor(
       "relay push",
       async () => {
         for (const key of relay.files().keys()) {
-          if (key.startsWith("devices/") && key.endsWith("/manifest.json")) {
-            return true;
+          const match = /^devices\/([a-f0-9]{16})\/manifest\.json$/.exec(key);
+          if (match) {
+            const published = readPublishedDevice(relay, { ...deviceA, id: match[1] });
+            if (published?.totals.calls > 0 && published.totals.totalTokens > 0) {
+              deviceA.id = match[1];
+              return true;
+            }
           }
         }
         return false;
       },
       RELAY_TIMEOUT_MS,
     );
-    assert.ok(relayPushed, "Device A: hooks.mjs background publish never reached the relay");
+    assert.ok(relayPushed, "Device A: hooks.mjs never committed a usage snapshot with the expected platform");
     assert.ok(relay.files().has("devices/README.md"), "Device A: empty-repo bootstrap README missing");
     record("PASS", "Device A: background publish bootstrapped the empty relay");
 
     const apiA = await connectPage(nodeA, children);
     // The first hook can publish before all three requests have finished. The
     // manual refresh drains the feed and publishes anything still outstanding.
-    const firstPush = await refresh(apiA, nodeA.deviceName, { push: true, pull: false });
-    assertPublish(firstPush, nodeA.deviceName);
-    const deviceA = { id: firstPush.summary.devices.find((device) => device.isLocal)?.deviceId, name: nodeA.deviceName, calls: 3 };
-    assert.match(deviceA.id, /^[a-f0-9]{16}$/);
+    const publishedA = await publishUsage(apiA, relay, deviceA);
     await assertSummary(apiA, deviceA);
-    const publishedA = assertPublishedDevice(relay, deviceA);
     record("PASS", `${deviceA.name} published ${deviceA.calls} calls and ${deviceA.calls * E2E_TOKENS_PER_CALL} tokens to its own relay directory`);
 
     await addProvider(nodeB);
@@ -651,11 +669,9 @@ async function main() {
     const chatB = await sendChat(nodeB, "device B request");
     assert.equal(chatB.status, 200, "Device B: chat completion HTTP status");
     deviceB.calls = 1;
-    const secondPush = await refresh(apiB, nodeB.deviceName, { push: true, pull: false });
-    assertPublish(secondPush, nodeB.deviceName);
-    const publishedB = assertPublishedDevice(relay, deviceB);
+    const publishedB = await publishUsage(apiB, relay, deviceB);
     record("PASS", `${deviceB.name} published ${deviceB.calls} call and ${deviceB.calls * E2E_TOKENS_PER_CALL} tokens to its own relay directory`);
-    assert.deepEqual(assertPublishedDevice(relay, deviceA).files, publishedA.files, "Device B must preserve Device A's relay files");
+    assert.deepEqual(readPublishedDevice(relay, deviceA)?.files, publishedA.files, "Device B must preserve Device A's relay files");
     const relayManifests = [...relay.files().keys()].filter((key) => key.startsWith("devices/") && key.endsWith("/manifest.json"));
     assert.equal(relayManifests.length, 2, "relay must contain exactly two device manifests");
     await pullPeer(apiA, deviceA, deviceB, publishedB.months);
