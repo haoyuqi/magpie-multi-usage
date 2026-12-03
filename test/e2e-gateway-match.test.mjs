@@ -39,7 +39,9 @@ describe("configNamesGateway", () => {
   });
 
   it("scans past malformed tokens and finds a later valid wiring", () => {
-    const config = 'note "http://not a url" end\nurl = "http://127.0.0.1:13425"';
+    // `http://[broken` is genuinely unparseable (invalid IPv6 bracket), so the
+    // loop must continue after a thrown URL parse, not just after a host miss.
+    const config = 'note "http://[broken" end\nurl = "http://127.0.0.1:13425"';
     assert.equal(configNamesGateway(config, GATEWAY_PORT), true);
   });
 
