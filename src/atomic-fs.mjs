@@ -103,55 +103,105 @@ export async function readJsonStrict(filePath) {
 }
 
 /**
- * Acquire a cooperative cross-process lockfile to serialize ledger and state
- * mutations across concurrent hosts, hooks, and refreshes.
+ * True when a failed exclusive open means another process holds (or is in the
+ * middle of deleting) the lock file, so the caller should keep waiting.
+ *
+ * POSIX reports plain contention as EEXIST. Windows additionally reports a
+ * pending-delete or sharing-violation window as EPERM or EBUSY (Bun surfaces
+ * the same condition as EPERM), so those codes are contention only there; a
+ * persistent permission failure still has to surface as a hard error.
  */
-export async function withFileLock(
+export function isLockContention(err, platform = process.platform) {
+  const code = err?.code;
+  if (code === "EEXIST") {
+    return true;
+  }
+  return platform === "win32" && (code === "EPERM" || code === "EBUSY");
+}
+
+function lockTimeoutError(lockPath) {
+  const err = new Error(`Timed out waiting for lock ${lockPath}`);
+  err.code = "LOCK_TIMEOUT";
+  return err;
+}
+
+/**
+ * Acquire the exclusive lock file, retrying contention until the deadline.
+ *
+ * Only the exclusive `open` is treated as contention: once the open succeeds,
+ * an initialization failure (metadata write or close) is propagated and the
+ * half-written lock is removed, so a genuine error is never masked by
+ * retrying our own lock. Every retry path — missing lock, stale lock, failed
+ * stale cleanup — re-checks the deadline, so a permanently inaccessible path
+ * cannot loop past `timeoutMs`.
+ */
+export async function acquireLockFile(
   lockPath,
-  fn,
-  { timeoutMs = 15000, staleMs = 60000, pollMs = 20 } = {},
+  {
+    timeoutMs = 15000,
+    staleMs = 60000,
+    pollMs = 20,
+    platform = process.platform,
+    now = Date.now,
+    open = fs.open,
+    stat = fs.stat,
+    unlink = fs.unlink,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {},
 ) {
   await ensureDir(path.dirname(lockPath), 0o700);
-  const deadline = Date.now() + timeoutMs;
+  const deadline = now() + timeoutMs;
 
   while (true) {
+    let handle;
     try {
-      const handle = await fs.open(lockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(
-          JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
-          "utf8",
-        );
-      } finally {
-        await handle.close();
-      }
-      break;
+      handle = await open(lockPath, "wx", 0o600);
     } catch (err) {
-      if (!err || err.code !== "EEXIST") {
+      if (!isLockContention(err, platform)) {
         throw err;
       }
 
       try {
-        const stat = await fs.stat(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          await fs.unlink(lockPath).catch(() => {});
-          continue;
+        const info = await stat(lockPath);
+        if (now() - info.mtimeMs > staleMs) {
+          await unlink(lockPath).catch(() => {});
         }
-      } catch (statErr) {
-        if (statErr?.code === "ENOENT") {
-          continue;
-        }
+      } catch {
+        // A missing lock means the holder just released it; the deadline
+        // below still bounds the retry either way.
       }
 
-      if (Date.now() >= deadline) {
-        const timeoutErr = new Error(`Timed out waiting for lock ${lockPath}`);
-        timeoutErr.code = "LOCK_TIMEOUT";
-        throw timeoutErr;
+      // One clock reading for both the expiry check and the wait cap: two
+      // readings could pass the check and then pass a nonpositive delay.
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) {
+        throw lockTimeoutError(lockPath);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await sleep(Math.min(pollMs, remainingMs));
+      continue;
     }
-  }
 
+    try {
+      await handle.writeFile(
+        JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
+        "utf8",
+      );
+      await handle.close();
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await unlink(lockPath).catch(() => {});
+      throw err;
+    }
+    return;
+  }
+}
+
+/**
+ * Run `fn` under a cooperative cross-process lockfile so ledger and state
+ * mutations from concurrent hosts, hooks, and refreshes are serialized.
+ */
+export async function withFileLock(lockPath, fn, options = {}) {
+  await acquireLockFile(lockPath, options);
   try {
     return await fn();
   } finally {

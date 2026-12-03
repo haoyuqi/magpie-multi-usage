@@ -1,0 +1,94 @@
+name: Platform e2e
+
+# Run the real Magpie checks on main and on demand. A release can call this
+# workflow for its validated commit when no standalone run passed for that SHA.
+#
+# Windows uses the terminal-only magpie CLI build (magpie-cli-windows-amd64.exe
+# from the latest yetone/magpie-releases release); POSIX installs via the
+# official install.sh --tui. macOS runners are Apple Silicon and install.sh
+# ships the arm64 build.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      sha:
+        description: Validated release commit to test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  platform-e2e:
+    name: Real magpie e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Node offline test suite with isolated HOME
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          node --test test/*.test.mjs
+
+      - uses: oven-sh/setup-bun@v2
+        if: runner.os != 'Linux'
+
+      - name: Run Bun offline test suite with isolated HOME
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          FAKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          export HOME="$FAKE_HOME" USERPROFILE="$FAKE_HOME"
+          export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
+          bun test test/
+
+      - name: Install Magpie (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://usemagpie.ai/install.sh | sh -s -- --tui
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Magpie (Windows, terminal-only build)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/magpie.exe" https://github.com/yetone/magpie-releases/releases/latest/download/magpie-cli-windows-amd64.exe
+          # Git Bash must contribute a Windows-style path here: a POSIX-style
+          # /c/... entry resolves inside bash but breaks native Node spawn().
+          cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install agent CLIs (claude, codex, opencode)
+        shell: bash
+        run: npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai
+
+      - name: Verify magpie is on PATH
+        shell: bash
+        run: magpie --version
+
+      - name: Run platform e2e driver
+        shell: bash
+        run: node test/e2e/run.mjs --repo "$GITHUB_WORKSPACE" --platform "${{ matrix.os }}"

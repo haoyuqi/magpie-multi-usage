@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
-import { getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
+import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import { createSyncEngine, getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
@@ -1509,8 +1509,16 @@ describe("sync-engine", () => {
 
       try {
         const failed = await failing.pullRemote();
-        assert.equal(failed.ok, false);
-        assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "error");
+        if (process.platform === "win32") {
+          // chmod-based failure injection is a no-op on Windows, so the pull
+          // legitimately succeeds there; the POSIX-only cleanup-failure path
+          // stays covered by the branch above on Linux/macOS runners.
+          assert.equal(failed.ok, true);
+          assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "ok");
+        } else {
+          assert.equal(failed.ok, false);
+          assert.equal(failed.devices["aaaaaaaaaaaaaaaa"].status, "error");
+        }
       } finally {
         if (lockedGenerations) {
           for (const entry of await fs.readdir(lockedGenerations).catch(() => [])) {
@@ -1538,6 +1546,317 @@ describe("sync-engine", () => {
       } finally {
         resetSharedSyncEngines();
       }
+    });
+  });
+});
+
+describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () => {
+  it("passes the env override to the relay store with explicit-argument precedence", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const captured = [];
+      const recordingFactory = (options) => {
+        captured.push(options.apiBaseUrl);
+        return createStubStoreFactory()({ repo: options.repo, branch: options.branch, prefix: options.prefix });
+      };
+
+      const envEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "http://127.0.0.1:8089" },
+        storeFactory: recordingFactory,
+      });
+      await envEngine.pushLocal({ force: true, skipIngest: true });
+      assert.deepEqual(captured, ["http://127.0.0.1:8089/"]);
+
+      const explicitEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        apiBaseUrl: "http://explicit.example",
+        env: { [GITHUB_API_BASE_ENV]: "http://127.0.0.1:8089" },
+        storeFactory: recordingFactory,
+      });
+      await explicitEngine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(captured[1], "http://explicit.example");
+
+      const defaultEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: {},
+        storeFactory: recordingFactory,
+      });
+      await defaultEngine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(captured[2], "https://api.github.com");
+    });
+  });
+
+  it("surfaces GITHUB_API_BASE_INVALID on push, pull, and test-connection without building a store", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+
+      let factoryCalls = 0;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "ftp://relay.example" },
+        storeFactory: () => {
+          factoryCalls += 1;
+          return createStubStoreFactory()();
+        },
+      });
+
+      const pushed = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.code, "GITHUB_API_BASE_INVALID");
+      assert.ok(pushed.error.includes(GITHUB_API_BASE_ENV));
+      let state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPushError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPushAttemptAt);
+
+      const pulled = await engine.pullRemote();
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.code, "GITHUB_API_BASE_INVALID");
+      state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPullError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPullAttemptAt);
+
+      const tested = await engine.testConnection({});
+      assert.equal(tested.ok, false);
+      assert.equal(tested.code, "GITHUB_API_BASE_INVALID");
+      state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastConnectionTestError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastConnectionTestAt);
+
+      assert.equal(factoryCalls, 0);
+    });
+  });
+
+  it("never leaks an API base that embeds a credential into results or state", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+      const leakyValue = "https://github_pat_leaky_sentinel_9999@@@invalid";
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: leakyValue },
+        storeFactory: () => {
+          throw new Error("store must not be constructed");
+        },
+      });
+
+      const pushed = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(pushed.code, "GITHUB_API_BASE_INVALID");
+      assert.equal(pushed.error.includes("github_pat_leaky_sentinel_9999"), false);
+      const stateText = await fs.readFile(paths.stateFile, "utf8");
+      assert.equal(stateText.includes("github_pat_leaky_sentinel_9999"), false);
+    });
+  });
+
+  it("keeps push and pull state per relay API base for the same repository id", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await fs.writeFile(
+        path.join(configDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Two Host Switch" }),
+        "utf8",
+      );
+      await saveConfig(dataDir, {
+        repo: "owner/same-id-repo",
+        pushEnabled: true,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_two_host_token");
+
+      const localRows = [
+        {
+          id: "switch_1",
+          t: "2026-11-28T01:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 1000,
+          out: 200,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.1,
+          status: 200,
+        },
+      ];
+      const magpieServer = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        res.setHeader("Content-Type", "application/json");
+        const cursor = url.searchParams.get("cursor");
+        res.end(JSON.stringify({
+          rows: cursor === "start" ? localRows : [],
+          deleted: [],
+          next_cursor: "c_1",
+          has_more: false,
+        }));
+      });
+      await new Promise((resolve) => magpieServer.listen(0, "127.0.0.1", resolve));
+      const gatewayBaseUrl = `http://127.0.0.1:${magpieServer.address().port}`;
+
+      // Two installations expose the SAME repository id, branch, and prefix.
+      const fakeA = createFakeGitHubServer({
+        repos: { "owner/same-id-repo": { id: 424242, private: true, empty: true, defaultBranch: "main" } },
+        expectedToken: "github_pat_two_host_token",
+      });
+      const fakeB = createFakeGitHubServer({
+        repos: { "owner/same-id-repo": { id: 424242, private: true, empty: true, defaultBranch: "main" } },
+        expectedToken: "github_pat_two_host_token",
+      });
+      const hostA = await fakeA.listen();
+      const hostB = await fakeB.listen();
+
+      try {
+        const engineA = createSyncEngine({
+          dataDir,
+          magpieConfigDir: configDir,
+          gatewayBaseUrl,
+          apiBaseUrl: hostA,
+          timeZone: "UTC",
+          env: {},
+        });
+        const publishedA = await engineA.pushLocal({ force: true });
+        assert.equal(publishedA.ok, true);
+        assert.equal(publishedA.pushed, true);
+        const patchesA = fakeA.operations.filter((o) => o.method === "PATCH").length;
+        assert.ok(patchesA >= 1);
+
+        // Remote device R exists only on host A; A's pull must cache it under
+        // A's API-base-scoped target key and A's summary must aggregate it.
+        seedRemoteDevice(fakeA, "owner/same-id-repo", {
+          deviceId: "2222222222222222",
+          displayName: "Remote R",
+          revision: 1,
+          rows: [
+            {
+              id: "r_nov_1",
+              t: "2026-11-28T02:00:00Z",
+              agent: "codex",
+              provider: "openai",
+              model: "gpt-5",
+              in: 300,
+              out: 50,
+              cache_read: 0,
+              cache_write: 0,
+              cost: 0.03,
+              status: 200,
+            },
+          ],
+        });
+        const pulledA = await engineA.pullRemote();
+        assert.equal(pulledA.ok, true);
+        assert.equal(pulledA.devices["2222222222222222"].status, "ok");
+        const summaryA = await engineA.getSummary({ range: "all", todayDay: "2026-11-28" });
+        // Local 1200 (1000+200) + Remote R 350 (300+50).
+        assert.equal(summaryA.totals.totalTokens, 1550);
+
+        // The second installation must publish its own first snapshot rather
+        // than reporting up_to_date off the first host's pushed state.
+        const engineB = createSyncEngine({
+          dataDir,
+          magpieConfigDir: configDir,
+          gatewayBaseUrl,
+          apiBaseUrl: hostB,
+          timeZone: "UTC",
+          env: {},
+        });
+        const publishedB = await engineB.pushLocal({ force: true });
+        assert.equal(publishedB.ok, true);
+        assert.equal(publishedB.pushed, true);
+        assert.equal(publishedB.revision, 1);
+        assert.ok(publishedB.writtenMonths.length > 0);
+        const patchesB = fakeB.operations.filter((o) => o.method === "PATCH").length;
+        assert.ok(patchesB >= 1);
+
+        // B's pull and summary must stay scoped to B's own cache: device R,
+        // cached under A's base-scoped target key, must never leak into B.
+        const pulledB = await engineB.pullRemote();
+        assert.equal(pulledB.ok, true);
+        const summaryB = await engineB.getSummary({ range: "all", todayDay: "2026-11-28" });
+        assert.equal(summaryB.totals.totalTokens, 1200);
+      } finally {
+        await fakeA.close();
+        await fakeB.close();
+        await new Promise((resolve) => magpieServer.close(resolve));
+      }
+    });
+  });
+
+  it("returns the typed resolver failure even when state cannot be recorded", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+      // Corrupt state: updateState must fail, but the typed result must survive.
+      await fs.mkdir(path.dirname(paths.stateFile), { recursive: true });
+      await fs.writeFile(paths.stateFile, "not json at all", "utf8");
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "ftp://relay.example" },
+        storeFactory: () => {
+          throw new Error("store must not be constructed");
+        },
+      });
+
+      const pushed = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(pushed.ok, false);
+      assert.equal(pushed.code, "GITHUB_API_BASE_INVALID");
+      assert.ok(pushed.error.includes("relay state update failed"));
+      // The corrupt state file stays preserved for diagnosis.
+      assert.equal(await fs.readFile(paths.stateFile, "utf8"), "not json at all");
+
+      // Pull without usage-computer.json resolves identity from (corrupt)
+      // state; the typed relay failure must still win over STATE_READ_ERROR.
+      const pulled = await engine.pullRemote();
+      assert.equal(pulled.ok, false);
+      assert.equal(pulled.code, "GITHUB_API_BASE_INVALID");
+    });
+  });
+
+  it("records the typed failure on the headless debounced push path", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const configDir = path.join(dir, "magpie");
+      await fs.mkdir(configDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+      const paths = getConfigPaths(dataDir);
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: configDir,
+        env: { [GITHUB_API_BASE_ENV]: "not a url" },
+        storeFactory: () => {
+          throw new Error("store must not be constructed");
+        },
+      });
+
+      const scheduled = await engine.scheduleDebouncedPush();
+      assert.equal(scheduled.ok, false);
+      assert.equal(scheduled.code, "GITHUB_API_BASE_INVALID");
+      const state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.ok(state.lastPushError.includes(GITHUB_API_BASE_ENV));
+      assert.ok(state.lastPushAttemptAt);
     });
   });
 });

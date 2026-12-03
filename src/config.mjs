@@ -7,6 +7,8 @@ export const PLUGIN_ID = "magpie-multi-usage";
 export const GITHUB_TOKEN_ENV = "MAGPIE_MULTI_USAGE_GITHUB_TOKEN";
 export const DATA_DIR_ENV = "MAGPIE_MULTI_USAGE_DATA_DIR";
 export const MAGPIE_CONFIG_DIR_ENV = "MAGPIE_CONFIG_DIR";
+export const GITHUB_API_BASE_ENV = "MAGPIE_MULTI_USAGE_GITHUB_API_BASE";
+export const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
 
 export const DEFAULT_CONFIG = Object.freeze({
   port: 18792,
@@ -34,6 +36,53 @@ export class ConfigError extends Error {
     this.name = "ConfigError";
     this.code = code;
   }
+}
+
+/**
+ * Resolve the GitHub REST API base URL used by the relay store.
+ *
+ * Precedence: an explicitly injected `explicitApiBaseUrl` (internal callers and
+ * tests) beats `MAGPIE_MULTI_USAGE_GITHUB_API_BASE`, which beats the public
+ * GitHub default. The env override exists for GitHub Enterprise Server hosts
+ * and offline test relays. A configured value must be an absolute http(s) URL
+ * without userinfo, query, or fragment (enterprise path prefixes such as
+ * /api/v3 are supported); anything else throws `GITHUB_API_BASE_INVALID`.
+ * Error messages name the variable but never echo the raw value, because a
+ * mistyped base can embed a credential.
+ */
+export function resolveGitHubApiBaseUrl(env, explicitApiBaseUrl) {
+  const explicit = typeof explicitApiBaseUrl === "string" ? explicitApiBaseUrl.trim() : "";
+  if (explicit) {
+    return explicit;
+  }
+  const raw = typeof env?.[GITHUB_API_BASE_ENV] === "string" ? env[GITHUB_API_BASE_ENV].trim() : "";
+  if (!raw) {
+    return DEFAULT_GITHUB_API_BASE_URL;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ConfigError(
+      "GITHUB_API_BASE_INVALID",
+      `Invalid ${GITHUB_API_BASE_ENV}: expected an absolute http or https URL.`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must use http or https.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include userinfo.`);
+  }
+  // Bare delimiters normalize away in URL.search/hash but survive in href,
+  // where they would swallow every appended /repos/... route.
+  if (parsed.search || parsed.href.includes("?")) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a query string.`);
+  }
+  if (parsed.hash || parsed.href.includes("#")) {
+    throw new ConfigError("GITHUB_API_BASE_INVALID", `${GITHUB_API_BASE_ENV} must not include a fragment.`);
+  }
+  return parsed.href;
 }
 
 /**
