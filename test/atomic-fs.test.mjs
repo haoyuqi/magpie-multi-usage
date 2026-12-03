@@ -290,9 +290,39 @@ describe("atomic-fs", () => {
         }),
         (err) => err.code === "LOCK_TIMEOUT",
       );
-      assert.deepEqual(sleeps, [10, 10, 10]);
+      assert.deepEqual(sleeps, [10, 10, 5]);
       // One cleanup attempt per loop iteration, including the final timeout.
       assert.equal(unlinks, 4);
+    });
+  });
+
+  it("caps a single wait to the remaining timeout", async () => {
+    await withTempDir(async (dir) => {
+      const lockFile = path.join(dir, "cap.lock");
+      let clock = 0;
+      const sleeps = [];
+      let opens = 0;
+      await assert.rejects(
+        () => acquireLockFile(lockFile, {
+          platform: "win32",
+          timeoutMs: 5,
+          pollMs: 60,
+          now: () => clock,
+          open: async () => {
+            opens += 1;
+            throw Object.assign(new Error("contended"), { code: "EPERM" });
+          },
+          stat: async () => ({ mtimeMs: 0 }),
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT",
+      );
+      // Never wait a full 60 ms poll when only 5 ms remain.
+      assert.deepEqual(sleeps, [5]);
+      assert.equal(opens, 2);
     });
   });
 

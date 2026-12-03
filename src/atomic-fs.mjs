@@ -174,7 +174,9 @@ export async function acquireLockFile(
       if (now() >= deadline) {
         throw lockTimeoutError(lockPath);
       }
-      await sleep(pollMs);
+      // Cap the final wait to the remaining budget so a large pollMs cannot
+      // overshoot timeoutMs by a whole interval.
+      await sleep(Math.min(pollMs, deadline - now()));
       continue;
     }
 
