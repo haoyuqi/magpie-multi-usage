@@ -329,10 +329,12 @@ describe("atomic-fs", () => {
   it("checks expiry and caps the wait with a single clock reading", async () => {
     await withTempDir(async (dir) => {
       const lockFile = path.join(dir, "single-reading.lock");
-      // Readings: deadline (0), stale check + remaining check for the first
-      // retry (1, 4), then the second retry's checks (5, 6) are past the 5 ms
-      // deadline. A second clock read inside the remaining calculation would
-      // instead see 6 and pass -1 to the timer.
+      // Readings: deadline (0), then stale check and expiry check for the
+      // first retry (1, 4), then the wait calculation's second clock read (5).
+      // On the old two-reading code that second read saw 0 ms left and passed
+      // sleep(0), which the positive-delay assertion rejects; this version
+      // reuses the 4 and waits 1 ms, so the next retry's readings (5, 6) are
+      // past the 5 ms deadline.
       const readings = [0, 1, 4, 5, 6];
       let index = 0;
       const sleeps = [];
