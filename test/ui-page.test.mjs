@@ -260,7 +260,7 @@ function installGlobals(document, window, fetchImpl) {
 }
 
 describe("real dashboard page controller (offline)", () => {
-  it("renders Today's 24 hourly bars with 12 even-hour labels, keyboard detail, 7/30-day positions, and selection recovery", async () => {
+  it("renders dashboard trends and selection recovery, and preserves settings workflows across tabs", async () => {
     const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
     const document = createDom(html);
     const window = createWindow(document);
@@ -271,11 +271,25 @@ describe("real dashboard page controller (offline)", () => {
       all: makeSummary("30d"),
     };
     let failSummary = false;
-    let repoConfigured = false;
+    let storedConfig = {
+      repo: "",
+      branch: "",
+      prefix: "devices",
+      deviceId: "1111111111111111",
+      deviceName: "Local",
+      lang: "en",
+      pushEnabled: false,
+      filterForwarded: true,
+      pushIntervalSec: 300,
+      tokenConfigured: true,
+      tokenSource: "file",
+      tokenHint: "masked-file-token",
+    };
     let configPostError = null;
     let refreshError = null;
     let refreshPayloadOverride = null;
     const configPosts = [];
+    const testConnPosts = [];
     let testConnResponse = {
       ok: true,
       repo: "alice/private-usage",
@@ -287,7 +301,7 @@ describe("real dashboard page controller (offline)", () => {
 
     const withRepoConfigured = (summary) => ({
       ...summary,
-      sync: { ...summary.sync, repoConfigured },
+      sync: { ...summary.sync, repoConfigured: Boolean(storedConfig.repo) },
     });
 
     const fetchImpl = async (input, init = {}) => {
@@ -305,36 +319,21 @@ describe("real dashboard page controller (offline)", () => {
           }
           const body = JSON.parse(init.body);
           configPosts.push(body);
-          repoConfigured = Boolean(body.repo);
-          return response({
-            repo: body.repo || "",
-            branch: body.branch || "",
-            prefix: body.prefix || "devices",
-            deviceId: "1111111111111111",
-            deviceName: body.deviceName || "Local",
-            lang: body.lang || "en",
-            pushEnabled: body.pushEnabled !== false,
-            filterForwarded: body.filterForwarded !== false,
-            pushIntervalSec: body.pushIntervalSec || 300,
-            tokenConfigured: Boolean(body.githubToken),
-            tokenSource: body.githubToken ? "file" : "none",
-            tokenHint: body.githubToken ? "ghp_...1234" : "",
-          });
+          const { githubToken, clearToken, ...fields } = body;
+          storedConfig = { ...storedConfig, ...fields };
+          if (storedConfig.tokenSource !== "env") {
+            if (githubToken) {
+              Object.assign(storedConfig, {
+                tokenConfigured: true,
+                tokenSource: "file",
+                tokenHint: "masked-file-token",
+              });
+            } else if (clearToken) {
+              Object.assign(storedConfig, { tokenConfigured: false, tokenSource: "none", tokenHint: "" });
+            }
+          }
         }
-        return response({
-          repo: repoConfigured ? "alice/private-usage" : "",
-          branch: "",
-          prefix: "devices",
-          deviceId: "1111111111111111",
-          deviceName: "Local",
-          lang: "en",
-          pushEnabled: false,
-          filterForwarded: true,
-          pushIntervalSec: 300,
-          tokenConfigured: false,
-          tokenSource: "none",
-          tokenHint: "",
-        });
+        return response(storedConfig);
       }
       if (url.startsWith("./api/summary")) {
         if (failSummary) {
@@ -367,6 +366,7 @@ describe("real dashboard page controller (offline)", () => {
         });
       }
       if (url.startsWith("./api/test-connection")) {
+        testConnPosts.push(JSON.parse(init.body));
         return response(testConnResponse);
       }
       throw new Error(`unexpected offline fetch: ${url}`);
@@ -514,21 +514,133 @@ describe("real dashboard page controller (offline)", () => {
       const backdrop = document.getElementById("drawer-backdrop");
       const feedback = document.getElementById("drawer-feedback");
       const settingsBtn = document.getElementById("settings-btn");
+      const form = document.getElementById("settings-form");
+      const tabList = document.getElementById("settings-tabs");
+      const generalTab = document.getElementById("settings-tab-general");
+      const repoTab = document.getElementById("settings-tab-repo");
+      const generalPanel = document.getElementById("settings-panel-general");
+      const repoPanel = document.getElementById("settings-panel-repo");
+      const advanced = document.getElementById("settings-advanced");
+      const interval = document.getElementById("cfg-auto-sync-interval");
+      const language = document.getElementById("cfg-lang");
+      const deviceId = document.getElementById("cfg-device-id");
+      const deviceName = document.getElementById("cfg-device-name");
+      const forwarded = document.getElementById("cfg-filter-forwarded");
+      const repo = document.getElementById("cfg-repo");
+      const branch = document.getElementById("cfg-branch");
+      const prefix = document.getElementById("cfg-prefix");
+      const tokenInput = document.getElementById("cfg-token");
+      const tokenHint = document.getElementById("token-hint");
+      const clearToken = document.getElementById("clear-token-btn");
+      const cooldown = document.getElementById("cfg-push-interval");
+      const testConnBtn = document.getElementById("test-conn-btn");
+      const optionLabels = () => interval.children.map((option) => option.textContent);
+      const assertSelectedTab = (selectedTab) => {
+        assert.equal(document.activeElement, selectedTab);
+        for (const [tab, panel] of [[generalTab, generalPanel], [repoTab, repoPanel]]) {
+          const selected = tab === selectedTab;
+          assert.equal(tab.getAttribute("role"), "tab");
+          assert.equal(tab.getAttribute("type"), "button");
+          assert.equal(tab.getAttribute("aria-controls"), panel.id);
+          assert.equal(tab.getAttribute("aria-selected"), String(selected));
+          assert.equal(tab.tabIndex, selected ? 0 : -1);
+          assert.equal(panel.getAttribute("role"), "tabpanel");
+          assert.equal(panel.getAttribute("aria-labelledby"), tab.id);
+          assert.equal(panel.classList.contains("hidden"), !selected);
+        }
+        assert.equal(testConnBtn.classList.contains("hidden"), selectedTab === generalTab);
+      };
 
       // Open Settings from the not-configured banner button.
       const bannerBtn = findByClass(document.getElementById("banners"), "banner-action");
       assert.ok(bannerBtn, "expected Configure button in not-configured banner");
       bannerBtn.focus();
       fireEvent(bannerBtn, "click");
-      await settleUntil(
-        () => document.getElementById("cfg-device-id").value === "1111111111111111",
-        { message: "settings drawer did not populate" },
-      );
+      await settleUntil(() => deviceId.value === "1111111111111111", {
+        message: "settings drawer did not populate",
+      });
       assert.equal(drawer.classList.contains("hidden"), false);
+      assert.equal(tabList.getAttribute("role"), "tablist");
+      assert.equal(tabList.getAttribute("aria-labelledby"), "drawer-title");
+      assert.ok(form.contains(saveBtn));
+      assert.ok(!generalPanel.contains(saveBtn) && !repoPanel.contains(saveBtn));
+      assert.ok([language, deviceId, deviceName, forwarded, interval].every((field) => generalPanel.contains(field)));
+      assert.ok([repo, branch, prefix, tokenInput, advanced].every((field) => repoPanel.contains(field)));
+      assert.equal(deviceId.hasAttribute("readonly"), true);
+      assert.equal(generalTab.textContent, "General");
+      assert.equal(repoTab.textContent, "Sync Repository");
+      assert.equal(document.getElementById("lbl-settings-advanced").textContent, "Advanced options");
+      assert.equal(document.getElementById("lbl-auto-sync-interval").textContent, "Automatic sync interval");
+      const intervalHelp = document.getElementById(interval.getAttribute("aria-describedby"));
+      assert.equal(intervalHelp.textContent, "The running plugin service syncs by this interval. Manual pauses automatic sync and request-triggered publishing.");
+      assert.deepEqual(interval.children.map((option) => option.value), ["0", "3", "15", "30", "60"]);
+      assert.deepEqual(optionLabels(), ["Manual", "3 minutes", "15 minutes", "30 minutes", "60 minutes"]);
+      assert.equal(interval.value, "3", "legacy configs should display the 3-minute default");
+      assertSelectedTab(generalTab);
+      assert.equal(fireEvent(generalTab, "keydown", { key: "Tab" }).defaultPrevented, false);
+
+      deviceName.value = "dev-service";
+      forwarded.checked = false;
+      interval.value = "0";
+      assert.equal(fireEvent(generalTab, "keydown", { key: "ArrowRight" }).defaultPrevented, true);
+      assertSelectedTab(repoTab);
+      assert.equal(advanced.tagName, "DETAILS");
+      assert.equal(advanced.hasAttribute("open"), false);
+      assert.ok(advanced.contains(cooldown));
+      assert.equal(cooldown.value, "300");
+      advanced.setAttribute("open", "");
+      cooldown.value = "450";
+      repo.value = "alice/private-usage";
+      branch.value = "main";
+      prefix.value = "usage-devices";
+      tokenInput.value = "offline-draft-token";
+      assert.equal(tokenHint.textContent, "Configured: masked-file-token");
+      assert.equal(clearToken.classList.contains("hidden"), false);
+
+      assert.equal(fireEvent(repoTab, "keydown", { key: "ArrowLeft" }).defaultPrevented, true);
+      assertSelectedTab(generalTab);
+      assert.equal(fireEvent(generalTab, "keydown", { key: "ArrowLeft" }).defaultPrevented, true);
+      assertSelectedTab(repoTab);
+      assert.equal(fireEvent(repoTab, "keydown", { key: "ArrowRight" }).defaultPrevented, true);
+      assertSelectedTab(generalTab);
+      assert.equal(fireEvent(generalTab, "keydown", { key: "End" }).defaultPrevented, true);
+      assertSelectedTab(repoTab);
+      assert.equal(fireEvent(repoTab, "keydown", { key: "Home" }).defaultPrevented, true);
+      assertSelectedTab(generalTab);
+      assert.equal(deviceName.value, "dev-service");
+      assert.equal(forwarded.checked, false);
+      assert.equal(interval.value, "0");
+      assert.equal(configPosts.length, 0, "tab navigation must not submit the form");
+
+      // Assert the zh i18n catalog on the real page, including hidden labels.
+      language.value = "zh";
+      fireEvent(language, "change");
+      assert.equal(document.documentElement.lang, "zh-CN");
+      assert.deepEqual(configPosts.at(-1), { lang: "zh" });
+      assert.equal(generalTab.textContent, "常规");
+      assert.equal(repoTab.textContent, "同步仓库");
+      assert.equal(document.getElementById("lbl-settings-advanced").textContent, "高级选项");
+      assert.equal(document.getElementById("lbl-auto-sync-interval").textContent, "自动同步间隔");
+      assert.equal(intervalHelp.textContent, "插件服务运行时按此间隔同步。手动模式会暂停定时同步和请求触发的上报。");
+      assert.deepEqual(optionLabels(), ["手动", "3 分钟", "15 分钟", "30 分钟", "60 分钟"]);
+      assert.equal(tokenHint.textContent, "已配置： masked-file-token");
+
+      language.value = "en";
+      fireEvent(language, "change");
+      assert.equal(document.documentElement.lang, "en");
+      assert.deepEqual(configPosts, [{ lang: "zh" }, { lang: "en" }]);
+      fireEvent(repoTab, "click");
+      assertSelectedTab(repoTab);
+      assert.equal(repo.value, "alice/private-usage");
+      assert.equal(branch.value, "main");
+      assert.equal(prefix.value, "usage-devices");
+      assert.equal(tokenInput.value, "offline-draft-token");
+      assert.equal(cooldown.value, "450");
+      assert.equal(advanced.hasAttribute("open"), true);
 
       // 1) POST /api/config failure keeps Settings open and displays the error.
       configPostError = "Invalid repository format";
-      document.getElementById("cfg-repo").value = "bad-repo";
+      repo.value = "bad-repo";
       fireEvent(saveBtn, "click");
       await settleUntil(
         () => !saveBtn.disabled && feedback.textContent.includes("Invalid repository format"),
@@ -541,8 +653,14 @@ describe("real dashboard page controller (offline)", () => {
       // 2) Post-save /api/refresh HTTP error keeps Settings open and displays the error.
       configPostError = null;
       refreshError = "Gateway unreachable";
-      document.getElementById("cfg-repo").value = "alice/private-usage";
-      document.getElementById("cfg-device-name").value = "dev-service";
+      repo.value = "alice/private-usage";
+      fireEvent(clearToken, "click");
+      assert.equal(tokenInput.value, "");
+      assert.equal(tokenHint.textContent, "");
+      assert.equal(clearToken.classList.contains("hidden"), true);
+      fireEvent(generalTab, "click");
+      assertSelectedTab(generalTab);
+      assert.match(feedback.textContent, /Invalid repository format/);
       fireEvent(saveBtn, "click");
       await settleUntil(
         () => !saveBtn.disabled && feedback.textContent.includes("Gateway unreachable"),
@@ -551,6 +669,19 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when refresh fails");
       assert.equal(backdrop.classList.contains("hidden"), false);
       assert.ok(feedback.classList.contains("err"));
+      assert.deepEqual(configPosts.at(-1), {
+        lang: "en",
+        deviceName: "dev-service",
+        repo: "alice/private-usage",
+        branch: "main",
+        prefix: "usage-devices",
+        pushEnabled: false,
+        filterForwarded: false,
+        autoSyncIntervalMin: 0,
+        pushIntervalSec: 450,
+        clearToken: true,
+      });
+      assert.equal(interval.value, "0", "Manual should survive the save response");
 
       // 3) Post-save push error in 200 /api/refresh keeps Settings open.
       refreshError = null;
@@ -604,22 +735,33 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(document.activeElement, settingsBtn, "focus must fall back to settings button when opener is detached");
 
       // 6) Reopen via #settings-btn and save via Enter key in input.
+      deviceName.value = "";
       settingsBtn.focus();
       fireEvent(settingsBtn, "click");
-      await settleUntil(() => !drawer.classList.contains("hidden"), {
-        message: "settings drawer did not reopen for Enter-key test",
+      assertSelectedTab(generalTab);
+      assert.equal(advanced.hasAttribute("open"), false);
+      await settleUntil(() => deviceName.value === "dev-service", {
+        message: "settings drawer did not reload saved settings",
       });
-      document.getElementById("cfg-device-name").value = "dev-service-2";
+      interval.value = "60";
+      fireEvent(document.getElementById("drawer-close"), "click");
+      assert.equal(document.activeElement, settingsBtn);
+      fireEvent(settingsBtn, "click");
+      await settleUntil(() => interval.value === "0", {
+        message: "saved Manual interval did not reload after discarding a draft",
+      });
+      deviceName.value = "dev-service-2";
       const postsBeforeEnter = configPosts.length;
-      const enterEvent = fireEvent(document.getElementById("settings-form"), "keydown", {
+      const enterEvent = fireEvent(form, "keydown", {
         key: "Enter",
-        target: document.getElementById("cfg-device-name"),
+        target: deviceName,
       });
       assert.equal(enterEvent.defaultPrevented, true);
       await settleUntil(() => configPosts.length === postsBeforeEnter + 1 && !saveBtn.disabled, {
         message: "Enter key in settings input did not persist config",
       });
       assert.equal(configPosts.at(-1).deviceName, "dev-service-2");
+      assert.equal(configPosts.at(-1).autoSyncIntervalMin, 0);
       assert.equal(drawer.classList.contains("hidden"), true, "settings drawer should auto-close after Enter save");
       assert.equal(backdrop.classList.contains("hidden"), true);
       assert.equal(document.activeElement, settingsBtn, "focus should return to settings button after Enter save");
@@ -627,11 +769,22 @@ describe("real dashboard page controller (offline)", () => {
       // Test connection must read top-level canPush from /api/test-connection
       // (true -> read/write, false -> read-only, null -> omitted) and keep the
       // Settings drawer open.
-      fireEvent(settingsBtn, "click");
-      await settleUntil(() => !drawer.classList.contains("hidden"), {
-        message: "settings drawer did not reopen for test-connection test",
+      Object.assign(storedConfig, {
+        tokenConfigured: true,
+        tokenSource: "env",
+        tokenHint: "masked-env-token",
       });
-      const testConnBtn = document.getElementById("test-conn-btn");
+      fireEvent(settingsBtn, "click");
+      fireEvent(repoTab, "click");
+      await settleUntil(() => tokenHint.textContent.includes("masked-env-token"), {
+        message: "settings drawer did not show the masked environment token",
+      });
+      assertSelectedTab(repoTab);
+      assert.match(tokenHint.textContent, /MAGPIE_MULTI_USAGE_GITHUB_TOKEN/);
+      assert.equal(clearToken.classList.contains("hidden"), true);
+      assert.equal(tokenInput.value, "");
+      prefix.value = "draft-prefix";
+      const postsBeforeTestConnection = configPosts.length;
       fireEvent(testConnBtn, "click");
       await settleUntil(
         () => !testConnBtn.disabled && document.getElementById("drawer-feedback").textContent.includes("Private repository verified"),
@@ -642,6 +795,16 @@ describe("real dashboard page controller (offline)", () => {
         document.getElementById("drawer-feedback").textContent,
         "Private repository verified: alice/private-usage [main, read/write token]",
       );
+      assert.deepEqual(testConnPosts.at(-1), {
+        repo: "alice/private-usage",
+        branch: "main",
+        prefix: "draft-prefix",
+      });
+      fireEvent(generalTab, "click");
+      assertSelectedTab(generalTab);
+      assert.match(feedback.textContent, /read\/write token/);
+      fireEvent(repoTab, "click");
+      assertSelectedTab(repoTab);
 
       testConnResponse = {
         ok: true,
@@ -676,6 +839,7 @@ describe("real dashboard page controller (offline)", () => {
         document.getElementById("drawer-feedback").textContent,
         "Private repository verified: alice/private-usage [main]",
       );
+      assert.equal(configPosts.length, postsBeforeTestConnection);
     } finally {
       restoreGlobals();
     }

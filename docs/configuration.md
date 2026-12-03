@@ -33,7 +33,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ### Where to add the token
 
-- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → click the **Settings** (gear) icon in the top-right toolbar (or **Configure** in the banner) → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
+- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → click the **Settings** (gear) icon in the top-right toolbar (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
 - **Headless `magpie serve` nodes**: pass the token via the `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` environment variable, or place it in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
 
 > [!CAUTION]
@@ -41,21 +41,33 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ## 3. Settings page walkthrough
 
-Open **Multi-Device Usage** in the Magpie sidebar and click the **Settings** gear icon in the top-right corner to open the **Relay settings** modal.
+Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch between **General** and **Sync Repository**. Both tabs use the same **Save and sync** action.
+
+### General
 
 | UI Field | Config Key | Default | Description |
 | --- | --- | --- | --- |
 | **Language** | `lang` | `"auto"` | UI language: **Follow system** (`auto`), **English** (`en`), or **中文** (`zh`). Changing it switches the UI immediately and persists to `<dataDir>/config.json`. |
 | **Persistent device ID** | *(read-only)* | *(auto)* | Unique ID for this machine (read from Magpie's `usage-computer.json` when available, or generated and stored in `<dataDir>/state.json`). Determines this machine's `<prefix>/<device-id>/` folder in the relay repo. |
 | **Device display name** | `deviceName` | `""` | Optional friendly label (up to 80 characters). When blank, falls back to Magpie's `usage-computer.json` name, then OS hostname, then device ID. |
+| **Exclude forwarded requests** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
+| **Automatic sync interval** | `autoSyncIntervalMin` | `3` | Choose **Manual**, **3**, **15**, **30**, or **60 minutes**. See [Scheduled sync](#scheduled-sync). |
+
+### Sync Repository
+
+| UI Field | Config Key | Default | Description |
+| --- | --- | --- | --- |
 | **Private GitHub repository** | `repo` | `""` | Dedicated private repository in `owner/repo` format (for example, `owner/magpie-usage-stats`). Leave blank for local-only mode. |
 | **Branch (optional)** | `branch` | `""` | Optional target branch name. Leave blank to use the repository's default branch. Custom branches must already exist on GitHub. |
 | **Folder prefix** | `prefix` | `"devices"` | Folder prefix inside the repository (`<prefix>/<device-id>/...`). Forward-slash separated path segments; leading/trailing slashes are trimmed. |
 | **GitHub Fine-grained PAT** | *(credentials)* | *(none)* | Paste a Fine-grained PAT to store it in `0600` `<dataDir>/credentials.json`. Leave blank to keep an already saved token. When configured, a masked hint (e.g., `gith...abcd`) is shown below the input; if supplied by `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, an env-var notice is shown instead. |
 | **Clear token** | *(action)* | — | Shown when a token is saved in `credentials.json`. Click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. |
 | **Publish this machine's usage** | `pushEnabled` | `true` | Upload this machine's sanitized monthly snapshots to the relay repo. Uncheck for read-only viewer mode. |
-| **Exclude cross-Magpie forwarded calls (via)** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
-| **Auto-push cooldown (seconds)** | `pushIntervalSec` | `300` | Minimum debounce interval (`30`–`86400` seconds) between automatic hook-triggered background pushes. |
+| **Auto-push cooldown (seconds)** | `pushIntervalSec` | `300` | In **Advanced options**. Limits publishes triggered by completed gateway requests to once every `30`–`86400` seconds, according to the configured value. |
+
+### Scheduled sync
+
+With a configured repository and token, each scheduled cycle pulls other devices' usage. It also publishes this device's usage when **Publish this machine's usage** is enabled. The interval starts when the plugin service binds, which may happen when opening the plugin page. It continues while the service runs. **Manual** disables both scheduled sync and request-triggered publishing. **Sync now** and **Save and sync** remain available.
 
 ### Actions
 
@@ -77,6 +89,7 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 | `branch` | `""` | Optional target branch (defaults to the repository's default branch). |
 | `prefix` | `"devices"` | Folder prefix inside the repository (`<prefix>/<device-id>/...`). |
 | `pushEnabled` | `true` | Publish this machine's sanitized snapshots to the relay repo. Set `false` for viewer-only mode. |
+| `autoSyncIntervalMin` | `3` | [Scheduled sync](#scheduled-sync) in minutes. Use `0` for Manual, or `3`, `15`, `30`, or `60`. |
 | `pushIntervalSec` | `300` | Minimum debounce interval in seconds (`30`–`86400`) between automatic hook-triggered pushes. |
 | `filterForwarded` | `true` | Exclude cross-Magpie forwarded calls (`via !== ""`) to prevent double-counting. |
 | `lang` *(config.json)* | `"auto"` | UI language (`auto`, `en`, or `zh`), persisted in `<dataDir>/config.json`. |
@@ -94,7 +107,7 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 
 On servers without a desktop UI:
 
-1. Configure non-sensitive options via `magpie plugin options` (for example, `repo`, `deviceName`, `pushEnabled`, `pushIntervalSec`).
+1. Configure non-sensitive options via `magpie plugin options` (for example, `repo`, `deviceName`, `pushEnabled`, `autoSyncIntervalMin`, `pushIntervalSec`).
 2. Supply the Fine-grained PAT using one of two secure methods:
    - **Environment variable (recommended for systemd/Docker)**: set `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...` in the service environment.
    - **Credentials file**: create `<dataDir>/credentials.json` with mode `0600` (owner read/write only):
@@ -107,7 +120,7 @@ On servers without a desktop UI:
 3. Restart `magpie serve`.
 
 > [!NOTE]
-> Background publishing on headless servers is triggered by completed gateway requests via Magpie's read-only hook (`hooks.mjs`). If a node routes zero traffic through the gateway (for example, local CLI sessions only), open the plugin page or trigger a refresh once to publish those sessions.
+> With automatic sync enabled, the read-only request hook can publish after completed gateway requests even before the page service starts. For a node that has no gateway traffic, start its plugin service by opening the page in Magpie Web or trigger a manual sync to publish local usage.
 
 ## 6. Troubleshooting
 
@@ -116,6 +129,6 @@ On servers without a desktop UI:
 - **`CREDENTIALS_INSECURE_PERMISSIONS`**: On Linux/macOS, `<dataDir>/credentials.json` is readable by group or others. Restrict permissions with `chmod 600 <dataDir>/credentials.json`.
 - **Rotating or clearing a token**:
   - **Rotate**: generate a new Fine-grained PAT on GitHub, paste it into **GitHub Fine-grained PAT** in Settings, click **Test connection**, then **Save and sync** (or update `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` and restart Magpie).
-  - **Clear**: in Settings, click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. If the token comes from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, unset the variable and restart Magpie.
-- **Device name shows the hostname or device ID**: Set a friendly label in **Settings → Device display name**, then click **Save and sync**.
+  - **Clear**: in **Sync Repository**, click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. If the token comes from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, unset the variable and restart Magpie.
+- **Device name shows the hostname or device ID**: Set a friendly label in **Settings → General → Device display name**, then click **Save and sync**.
 - **Resetting local plugin state**: Remove `<dataDir>` (default `~/.local/share/magpie-multi-usage` on POSIX or `%LOCALAPPDATA%\magpie-multi-usage` on Windows). Magpie's own data in `~/.config/magpie` is never modified and re-ingests cleanly on next open.

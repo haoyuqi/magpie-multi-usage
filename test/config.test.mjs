@@ -57,6 +57,31 @@ describe("package manifest and config", () => {
     }
   });
 
+  it("adds a three-minute automatic sync default to legacy files and validates every interval choice", async () => {
+    await withTempDir(async (dir) => {
+      const { configFile } = getConfigPaths(dir);
+      await fs.writeFile(configFile, JSON.stringify({ pushIntervalSec: 720, deviceName: "Workstation" }));
+
+      const legacy = await loadConfig(dir);
+      assert.equal(legacy.autoSyncIntervalMin, 3);
+      assert.equal(legacy.pushIntervalSec, 720);
+
+      for (const [value, expected] of [[0, 0], ["3", 3], [15, 15], [30, 30], [60, 60]]) {
+        const saved = await saveConfig(dir, { autoSyncIntervalMin: value });
+        assert.equal(saved.autoSyncIntervalMin, expected);
+        assert.equal(saved.pushIntervalSec, 720);
+        assert.equal(saved.deviceName, "Workstation");
+        assert.equal((await getPublicConfigView(dir, { env: {} })).autoSyncIntervalMin, expected);
+      }
+
+      for (const invalid of [-1, 5, 65, 3.5, false, null, "", [], "manual"]) {
+        await assert.rejects(saveConfig(dir, { autoSyncIntervalMin: invalid }), { code: "INVALID_AUTO_SYNC_INTERVAL" });
+      }
+      assert.equal((await loadConfig(dir)).autoSyncIntervalMin, 60);
+      assert.equal(sanitizeConfig({ autoSyncIntervalMin: 15 }).autoSyncIntervalMin, 15);
+    });
+  });
+
   it("resolves isolated dataDir outside ~/.config/magpie with consistent precedence", () => {
     const fakeHome = "/tmp/fake-home";
     assert.equal(

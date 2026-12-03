@@ -185,6 +185,9 @@ export function createSyncEngine({
   let pushInFlight = null;
   let pullInFlight = null;
   let lastDebouncedPushMs = 0;
+  let lastScheduledSyncMs = null;
+  let scheduledSyncInFlight = null;
+  let explicitRefreshInFlight = null;
   let localSyncStatus = {
     status: "ok",
     lastSyncedAt: null,
@@ -311,8 +314,11 @@ export function createSyncEngine({
     return { store, token, apiBaseUrl: resolvedApiBaseUrl };
   }
 
-  async function runPushLocal({ force = false, skipIngest = false } = {}) {
+  async function runPushLocal({ force = false, skipIngest = false, automatic = false } = {}) {
     const config = await loadConfig(resolvedDataDir, { defaults });
+    if (automatic && config.autoSyncIntervalMin === 0) {
+      return { ok: true, skipped: true, reason: "manual_sync", writtenMonths: [] };
+    }
     if (!config.pushEnabled) {
       return { ok: true, skipped: true, reason: "push_disabled", writtenMonths: [] };
     }
@@ -640,8 +646,11 @@ export function createSyncEngine({
     }
   }
 
-  async function runPullRemote() {
+  async function runPullRemote({ automatic = false } = {}) {
     const config = await loadConfig(resolvedDataDir, { defaults });
+    if (automatic && config.autoSyncIntervalMin === 0) {
+      return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
+    }
     // Relay validation precedes identity resolution: identity falls back to
     // state.json for a persistent device id, and a corrupt state file there
     // must not mask a typed relay failure with STATE_READ_ERROR.
@@ -880,7 +889,55 @@ export function createSyncEngine({
     return remoteDevices;
   }
 
-  return {
+  async function syncIfDue() {
+    const config = await loadConfig(resolvedDataDir, { defaults });
+    const tickMs = now();
+    lastScheduledSyncMs ??= tickMs;
+    if (!config.repo || config.autoSyncIntervalMin === 0) {
+      lastScheduledSyncMs = tickMs;
+      return;
+    }
+    if (explicitRefreshInFlight || tickMs - lastScheduledSyncMs < config.autoSyncIntervalMin * 60_000) {
+      return;
+    }
+
+    lastScheduledSyncMs = tickMs;
+    const operations = [engine.pullRemote({ automatic: true })];
+    if (config.pushEnabled) {
+      const options = { force: true, automatic: true };
+      operations.push(engine.pushLocal(options).then((result) => {
+        // A request-triggered push may still be checking its cooldown.
+        if (result.reason === "debounced") {
+          return engine.pushLocal(options);
+        }
+        return result;
+      }));
+    }
+    await Promise.allSettled(operations);
+  }
+
+  async function refreshUsage({ push, pull, forcePush, range, deviceFilter, todayDay }) {
+    const localResult = await ingestLocal();
+    const pushResult = push && localResult.ok
+      ? await engine.pushLocal({ force: forcePush, skipIngest: true })
+      : push && !localResult.ok
+        ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
+        : { ok: true, skipped: true };
+    const pullResult = pull ? await engine.pullRemote() : { ok: true, skipped: true };
+    const summary = await engine.getSummary({ range, deviceFilter, todayDay });
+
+    return {
+      local: {
+        ok: localResult.ok,
+        error: localResult.error || null,
+      },
+      push: pushResult,
+      pull: pullResult,
+      summary,
+    };
+  }
+
+  const engine = {
     dataDir: resolvedDataDir,
 
     ingestLocal,
@@ -894,9 +951,9 @@ export function createSyncEngine({
       return pushInFlight;
     },
 
-    pullRemote() {
+    pullRemote(options = {}) {
       if (!pullInFlight) {
-        pullInFlight = runPullRemote().finally(() => {
+        pullInFlight = runPullRemote(options).finally(() => {
           pullInFlight = null;
         });
       }
@@ -907,14 +964,28 @@ export function createSyncEngine({
      * Trigger a debounced background push without throwing or blocking callers.
      */
     scheduleDebouncedPush() {
-      if (pushInFlight) {
+      if (pushInFlight || explicitRefreshInFlight) {
         return null;
       }
-      return this.pushLocal({ force: false }).catch(() => ({
+      return engine.pushLocal({ automatic: true }).catch(() => ({
         ok: false,
         skipped: false,
         reason: "unexpected_error",
       }));
+    },
+
+    runScheduledSync() {
+      if (explicitRefreshInFlight) {
+        return null;
+      }
+      if (!scheduledSyncInFlight) {
+        scheduledSyncInFlight = syncIfDue().catch(() => {
+          // A failed config or credential read leaves the existing cache intact.
+        }).finally(() => {
+          scheduledSyncInFlight = null;
+        });
+      }
+      return scheduledSyncInFlight;
     },
 
     async testConnection({ repo, branch, prefix, token } = {}) {
@@ -1022,27 +1093,25 @@ export function createSyncEngine({
       };
     },
 
-    async refresh({ push = true, pull = true, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
-      const localResult = await ingestLocal();
-      const pushResult = push && localResult.ok
-        ? await this.pushLocal({ force: forcePush, skipIngest: true })
-        : push && !localResult.ok
-          ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
-          : { ok: true, skipped: true };
-      const pullResult = pull ? await this.pullRemote() : { ok: true, skipped: true };
-      const summary = await this.getSummary({ range, deviceFilter, todayDay });
+    refresh({ push = true, pull = true, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
+      const run = () => refreshUsage({ push, pull, forcePush, range, deviceFilter, todayDay });
+      if (!forcePush || (!push && !pull)) {
+        return run();
+      }
 
-      return {
-        local: {
-          ok: localResult.ok,
-          error: localResult.error || null,
-        },
-        push: pushResult,
-        pull: pullResult,
-        summary,
-      };
+      // An explicit sync uses the saved settings after older operations settle.
+      const refresh = Promise.allSettled([explicitRefreshInFlight, scheduledSyncInFlight, pushInFlight, pullInFlight])
+        .then(run)
+        .finally(() => {
+          if (explicitRefreshInFlight === refresh) {
+            explicitRefreshInFlight = null;
+          }
+        });
+      explicitRefreshInFlight = refresh;
+      return refresh;
     },
   };
+  return engine;
 }
 
 /**

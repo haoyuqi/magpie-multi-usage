@@ -19,10 +19,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   prefix: "devices",
   pushEnabled: true,
   pushIntervalSec: 300,
+  autoSyncIntervalMin: 3,
   filterForwarded: true,
 });
 
 const ALLOWED_LANGS = new Set(["auto", "en", "zh"]);
+const AUTO_SYNC_INTERVAL_MINUTES = [0, 3, 15, 30, 60];
 
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,128}$/;
@@ -275,6 +277,14 @@ export function normalizePushIntervalSec(value, fallback = DEFAULT_CONFIG.pushIn
   return parsed;
 }
 
+function normalizeAutoSyncIntervalMin(value) {
+  const minutes = AUTO_SYNC_INTERVAL_MINUTES.find((interval) => value === interval || value === String(interval));
+  if (minutes === undefined) {
+    throw new ConfigError("INVALID_AUTO_SYNC_INTERVAL", "Automatic sync interval must be 0, 3, 15, 30, or 60 minutes.");
+  }
+  return minutes;
+}
+
 function normalizeBoolean(value, fieldName, fallback) {
   if (value === undefined || value === null) {
     return fallback;
@@ -318,6 +328,9 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     pushIntervalSec: raw.pushIntervalSec !== undefined
       ? normalizePushIntervalSec(raw.pushIntervalSec, base.pushIntervalSec)
       : base.pushIntervalSec,
+    autoSyncIntervalMin: raw.autoSyncIntervalMin !== undefined
+      ? normalizeAutoSyncIntervalMin(raw.autoSyncIntervalMin)
+      : base.autoSyncIntervalMin,
     filterForwarded: normalizeBoolean(raw.filterForwarded, "filterForwarded", base.filterForwarded),
   };
 }

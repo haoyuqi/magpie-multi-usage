@@ -61,6 +61,7 @@
       "prefix": "devices",
       "pushEnabled": true,
       "pushIntervalSec": 300,
+      "autoSyncIntervalMin": 3,
       "filterForwarded": true
     }
   },

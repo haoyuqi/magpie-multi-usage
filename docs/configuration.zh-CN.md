@@ -33,7 +33,7 @@
 
 ### 在插件中添加令牌
 
-- **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击右上角 **设置**（齿轮图标，或提示条中的 **去配置**）→ 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
+- **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击右上角 **设置**（齿轮图标，或提示条中的 **去配置**）→ 打开 **同步仓库** → 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
 - **无头 `magpie serve` 节点**：通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，或写入 `0600` 权限的 `<dataDir>/credentials.json`。详见下方 [无头 `magpie serve` 配置](#5-无头-magpie-serve-配置)。
 
 > [!CAUTION]
@@ -41,21 +41,33 @@
 
 ## 3. 设置页面说明
 
-在 Magpie 侧边栏打开 **多端用量**，点击右上角齿轮图标即可打开 **同步中继设置** 弹窗。
+打开 **多端用量 → 设置**，通过顶部标签在 **常规** 和 **同步仓库** 之间切换。两个标签页共用 **保存并同步** 按钮。
+
+### 常规
 
 | 界面字段 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | **界面语言** | `lang` | `"auto"` | 界面显示语言：**跟随系统**（`auto`）、**English**（`en`）或 **中文**（`zh`）。切换后立即生效并持久化到 `<dataDir>/config.json`。 |
 | **持久设备 ID** | *（只读）* | *（自动）* | 本机唯一标识（优先读取只读的 Magpie `usage-computer.json`，否则自动生成并保存于 `<dataDir>/state.json`）。决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。 |
 | **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
+| **排除转发请求** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
+| **自动同步间隔** | `autoSyncIntervalMin` | `3` | 可选 **手动**、**3 分钟**、**15 分钟**、**30 分钟**或 **60 分钟**。详见[定时同步](#定时同步)。 |
+
+### 同步仓库
+
+| 界面字段 | 配置键 | 默认值 | 说明 |
+| --- | --- | --- | --- |
 | **专用私有 GitHub 仓库** | `repo` | `""` | 专用私有仓库，格式为 `owner/repo`（例如 `owner/magpie-usage-stats`）。留空则保持仅本机模式。 |
 | **分支（可选）** | `branch` | `""` | 可选目标分支名。留空表示使用仓库默认分支；若填写自定义分支，该分支须已在 GitHub 上存在。 |
 | **目录前缀** | `prefix` | `"devices"` | 仓库内目录前缀（`<prefix>/<device-id>/...`）。使用正斜杠分隔路径段，首尾斜杠会自动去除。 |
 | **GitHub Fine-grained PAT** | *（凭据）* | *（无）* | 粘贴 Fine-grained PAT 以保存到 `0600` 权限的 `<dataDir>/credentials.json`。留空可保留已保存的令牌。已配置时下方显示脱敏提示（如 `gith...abcd`）；若由 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，则显示环境变量提示。 |
 | **清除令牌** | *（操作）* | — | 当令牌保存在 `credentials.json` 时显示。点击 **清除令牌** 后，再点击 **保存并同步** 即可删除 `<dataDir>/credentials.json`。 |
 | **上报本机用量** | `pushEnabled` | `true` | 将本机脱敏后的月度快照发布到中继仓库。取消勾选即为只读查看模式。 |
-| **过滤跨 Magpie 转发调用（via）** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
-| **自动上报防抖间隔（秒）** | `pushIntervalSec` | `300` | 钩子触发的自动后台推送之间的最小防抖间隔（`30`–`86400` 秒）。 |
+| **自动上报防抖间隔（秒）** | `pushIntervalSec` | `300` | 位于 **高级选项**。用于限制网关请求触发的上报频率，可设为 `30`–`86400` 秒。 |
+
+### 定时同步
+
+配置仓库和令牌后，定时同步会拉取其他设备的用量。开启 **上报本机用量** 时，也会上报本机数据。计时从插件服务启动并监听端口时开始，打开插件页可能会触发启动。只要服务仍在运行，就会继续定时同步。选择 **手动** 会关闭定时同步和网关请求触发的上报。仍可使用 **立即同步** 或 **保存并同步**。
 
 ### 操作按钮
 
@@ -77,6 +89,7 @@
 | `branch` | `""` | 可选目标分支（默认为仓库默认分支）。 |
 | `prefix` | `"devices"` | 仓库内目录前缀（`<prefix>/<device-id>/...`）。 |
 | `pushEnabled` | `true` | 将本机脱敏快照发布到中继仓库。设为 `false` 即为只读查看模式。 |
+| `autoSyncIntervalMin` | `3` | [定时同步](#定时同步)间隔，单位为分钟。手动为 `0`，其他可选 `3`、`15`、`30`、`60`。 |
 | `pushIntervalSec` | `300` | 钩子触发自动推送之间的最小防抖间隔（秒，`30`–`86400`）。 |
 | `filterForwarded` | `true` | 排除跨 Magpie 转发调用（`via !== ""`），防止重复计数。 |
 | `lang`*（config.json）* | `"auto"` | 界面语言（`auto`、`en` 或 `zh`），持久化于 `<dataDir>/config.json`。 |
@@ -94,7 +107,7 @@
 
 在没有桌面界面的服务器上：
 
-1. 通过 `magpie plugin options` 设置非敏感选项（例如 `repo`、`deviceName`、`pushEnabled`、`pushIntervalSec`）。
+1. 通过 `magpie plugin options` 设置非敏感选项（例如 `repo`、`deviceName`、`pushEnabled`、`autoSyncIntervalMin`、`pushIntervalSec`）。
 2. 通过以下两种安全方式之一提供 Fine-grained PAT：
    - **环境变量（推荐用于 systemd / Docker）**：在服务环境中设置 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...`。
    - **凭据文件**：创建 `0600` 权限（仅属主可读写）的 `<dataDir>/credentials.json`：
@@ -107,7 +120,7 @@
 3. 重启 `magpie serve`。
 
 > [!NOTE]
-> 无头服务器的后台发布由完成的网关请求通过 Magpie 只读钩子（`hooks.mjs`）触发。若某节点没有任何流量经过网关（例如仅有本地 CLI 会话），打开插件页面或手动刷新一次即可发布这些会话。
+> 启用自动同步后，即使插件页面服务尚未启动，只读请求钩子也能在网关请求完成后触发上报。若没有网关流量，可在 Magpie Web 中打开插件页以启动服务，或手动同步来发布本机用量。
 
 ## 6. 故障排查
 
@@ -115,7 +128,7 @@
 - **测试连接提示 `BRANCH_NOT_FOUND`**：填写的自定义分支尚未创建，或空仓库指定了非默认分支。请将**分支（可选）**留空以自动初始化默认分支，或先在 GitHub 上创建该分支。
 - **提示 `CREDENTIALS_INSECURE_PERMISSIONS`**：在 Linux/macOS 上，`<dataDir>/credentials.json` 对组或其他用户有权限。请执行 `chmod 600 <dataDir>/credentials.json` 修复。
 - **轮换或清除令牌**：
-  - **轮换**：在 GitHub 生成新的 Fine-grained PAT，粘贴到设置的 **GitHub Fine-grained PAT** 输入框，点击 **测试连接** 再点击 **保存并同步**（或更新 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 并重启 Magpie）。
-  - **清除**：在设置中点击 **清除令牌**，再点击 **保存并同步** 以删除 `<dataDir>/credentials.json`。若令牌来自 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`，请取消该环境变量并重启 Magpie。
-- **设备名显示为主机名或设备 ID**：在 **设置 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
+  - **轮换**：在 GitHub 生成新的 Fine-grained PAT，粘贴到 **同步仓库** 的 **GitHub Fine-grained PAT** 输入框，点击 **测试连接** 再点击 **保存并同步**（或更新 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 并重启 Magpie）。
+  - **清除**：在 **同步仓库** 中点击 **清除令牌**，再点击 **保存并同步** 以删除 `<dataDir>/credentials.json`。若令牌来自 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`，请取消该环境变量并重启 Magpie。
+- **设备名显示为主机名或设备 ID**：在 **设置 → 常规 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
 - **重置插件本地数据**：删除 `<dataDir>`（POSIX 默认 `~/.local/share/magpie-multi-usage`，Windows 默认 `%LOCALAPPDATA%\magpie-multi-usage`）。Magpie 自身在 `~/.config/magpie` 中的数据不受影响，下次打开会自动重新拉取。

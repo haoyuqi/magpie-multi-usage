@@ -722,6 +722,60 @@ describe("http-server, launcher, and plugin lifecycle", () => {
     });
   });
 
+  it("starts exactly one periodic timer on bind and stops it on close", async () => {
+    await withTempDir(async (dir) => {
+      for (const script of [["listening"], ["EADDRINUSE", "listening"]]) {
+        const fake = new FakeBindServer({ script });
+        const restoreHttp = installFakeServerFactory(fake);
+        let timerStarts = 0;
+        let timerStops = 0;
+        let ticks = 0;
+        const testTimer = { unref() {} };
+        const realSetInterval = globalThis.setInterval;
+        const realClearInterval = globalThis.clearInterval;
+        let nextTick;
+        globalThis.setInterval = (callback, delay) => {
+          assert.equal(delay, 30_000);
+          timerStarts += 1;
+          nextTick = callback;
+          return testTimer;
+        };
+        globalThis.clearInterval = (timer) => {
+          if (timer === testTimer) {
+            timerStops += 1;
+          }
+        };
+        let handle;
+        const keepAlive = setTimeout(() => {}, 1_000);
+        try {
+          handle = await startHttpServer({
+            port: 0,
+            engine: { dataDir: dir, runScheduledSync: () => { ticks += 1; } },
+            env: {},
+            bgInitialDelayMs: 1,
+          });
+          if (script[0] === "EADDRINUSE") {
+            assert.equal(ticks, 0);
+          }
+          await handle.ready;
+          assert.equal(timerStarts, 1);
+          assert.equal(ticks, 1, "the initial tick records a baseline");
+          nextTick();
+          assert.equal(ticks, 2);
+          await handle.close();
+          handle = undefined;
+          assert.equal(timerStops, 1);
+        } finally {
+          clearTimeout(keepAlive);
+          await handle?.close();
+          globalThis.setInterval = realSetInterval;
+          globalThis.clearInterval = realClearInterval;
+          restoreHttp();
+        }
+      }
+    });
+  });
+
   it("covers bind retries, exhausted retries, deferred retry failures, and close races", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "data");
@@ -839,11 +893,12 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       // 5. A bind that resolves after close is shut down before becoming ready.
       const lateFake = new FakeBindServer({ script: ["EADDRINUSE", "deferred"] });
       const restoreLate = installFakeServerFactory(lateFake);
+      let lateTicks = 0;
       let lateHandle;
       try {
         lateHandle = await startHttpServer({
           port: 0,
-          dataDir,
+          engine: { dataDir, runScheduledSync: () => { lateTicks += 1; } },
           magpieConfigDir: magpieDir,
           env: {},
           bgInitialDelayMs: 5,
@@ -853,6 +908,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         lateFake.pending.succeed();
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(lateHandle.listening, false);
+        assert.equal(lateTicks, 0);
         assert.equal(await lateHandle.ready, null);
       } finally {
         if (lateHandle) {

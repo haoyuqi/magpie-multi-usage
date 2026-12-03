@@ -27,6 +27,7 @@ import {
 } from "./view-model.mjs";
 
 const TOKEN_HEADER = "X-Multi-Usage-Token";
+const DEFAULT_AUTO_SYNC_INTERVAL = 3;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const RANGES = ["today", "7d", "30d", "all"];
 const BREAKDOWN_TABS = ["agents", "models", "providers"];
@@ -188,12 +189,16 @@ function renderStaticText() {
 
   document.getElementById("drawer-title").textContent = t(state.lang, "drawerTitle");
   document.getElementById("drawer-close").setAttribute("aria-label", t(state.lang, "close"));
+  document.getElementById("settings-tab-general").textContent = t(state.lang, "settingsGeneral");
+  document.getElementById("settings-tab-repo").textContent = t(state.lang, "settingsSyncRepo");
+  document.getElementById("lbl-settings-advanced").textContent = t(state.lang, "settingsAdvanced");
   document.getElementById("lbl-lang").textContent = t(state.lang, "fieldLang");
   document.getElementById("opt-lang-auto").textContent = t(state.lang, "langAuto");
   document.getElementById("opt-lang-en").textContent = t(state.lang, "langEn");
   document.getElementById("opt-lang-zh").textContent = t(state.lang, "langZh");
   document.getElementById("lbl-device-id").textContent = t(state.lang, "fieldDeviceId");
   document.getElementById("lbl-device-name").textContent = t(state.lang, "fieldDeviceName");
+  document.getElementById("lbl-device-name-help").textContent = t(state.lang, "fieldDeviceNameHelp");
   document.getElementById("lbl-repo").textContent = t(state.lang, "fieldRepo");
   document.getElementById("cfg-repo").placeholder = t(state.lang, "fieldRepoPlaceholder");
   document.getElementById("lbl-branch").textContent = t(state.lang, "fieldBranch");
@@ -205,10 +210,21 @@ function renderStaticText() {
   document.getElementById("clear-token-btn").textContent = t(state.lang, "clearToken");
   document.getElementById("lbl-push-enabled").textContent = t(state.lang, "fieldPushEnabled");
   document.getElementById("lbl-filter-forwarded").textContent = t(state.lang, "fieldFilterForwarded");
+  document.getElementById("lbl-filter-forwarded-help").textContent = t(state.lang, "fieldFilterForwardedHelp");
+  document.getElementById("lbl-auto-sync-interval").textContent = t(state.lang, "fieldAutoSyncInterval");
+  document.getElementById("lbl-auto-sync-help").textContent = t(state.lang, "fieldAutoSyncHelp");
+  for (const option of document.getElementById("cfg-auto-sync-interval").children) {
+    option.textContent = option.value === "0"
+      ? t(state.lang, "autoSyncManual")
+      : t(state.lang, "autoSyncMinutes").replace("{minutes}", option.value);
+  }
   document.getElementById("lbl-push-interval").textContent = t(state.lang, "fieldPushInterval");
-  document.getElementById("test-conn-btn").textContent = t(state.lang, "testConnection");
-  document.getElementById("save-cfg-btn").textContent = t(state.lang, "saveAndSync");
+  const testBtn = document.getElementById("test-conn-btn");
+  const saveBtn = document.getElementById("save-cfg-btn");
+  testBtn.textContent = t(state.lang, testBtn.disabled ? "testing" : "testConnection");
+  saveBtn.textContent = t(state.lang, saveBtn.disabled ? "saving" : "saveAndSync");
 
+  renderTokenStatus();
   renderRefreshButton();
   renderRangeGroup();
   renderBreakdownTabs();
@@ -822,24 +838,38 @@ function populateSettingsForm(cfg) {
   document.getElementById("cfg-token").value = "";
   document.getElementById("cfg-push-enabled").checked = cfg.pushEnabled !== false;
   document.getElementById("cfg-filter-forwarded").checked = cfg.filterForwarded !== false;
+  document.getElementById("cfg-auto-sync-interval").value = String(cfg.autoSyncIntervalMin ?? DEFAULT_AUTO_SYNC_INTERVAL);
   document.getElementById("cfg-push-interval").value = String(cfg.pushIntervalSec || 300);
 
-  const hint = document.getElementById("token-hint");
-  const clearBtn = document.getElementById("clear-token-btn");
-  if (cfg.tokenSource === "env") {
-    hint.textContent = `${t(state.lang, "fieldTokenEnvNote")} (${cfg.tokenHint})`;
-    clearBtn.classList.add("hidden");
-  } else if (cfg.tokenConfigured) {
-    hint.textContent = `${t(state.lang, "tokenConfiguredPrefix")} ${cfg.tokenHint}`;
-    clearBtn.classList.remove("hidden");
-  } else {
-    hint.textContent = "";
-    clearBtn.classList.add("hidden");
-  }
-
+  renderTokenStatus();
   if (state.summary) {
     renderSyncFooter(state.summary);
   }
+}
+
+function renderTokenStatus() {
+  const cfg = state.config;
+  const hint = document.getElementById("token-hint");
+  const clearBtn = document.getElementById("clear-token-btn");
+  const canClear = Boolean(cfg?.tokenConfigured && cfg.tokenSource !== "env" && !state.clearTokenRequested);
+  clearBtn.classList.toggle("hidden", !canClear);
+  if (cfg?.tokenSource === "env") {
+    hint.textContent = `${t(state.lang, "fieldTokenEnvNote")} (${cfg.tokenHint})`;
+  } else {
+    hint.textContent = canClear ? `${t(state.lang, "tokenConfiguredPrefix")} ${cfg.tokenHint}` : "";
+  }
+}
+
+function selectSettingsTab(selectedTab) {
+  for (const tab of document.getElementById("settings-tabs").children) {
+    const active = tab === selectedTab;
+    tab.classList.toggle("on", active);
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).classList.toggle("hidden", !active);
+  }
+  document.getElementById("test-conn-btn").classList.toggle("hidden", selectedTab.id !== "settings-tab-repo");
+  selectedTab.focus();
 }
 
 function isSettingsDrawerOpen() {
@@ -873,6 +903,8 @@ async function openSettingsDrawer() {
   setFeedback("");
   document.getElementById("drawer-backdrop").classList.remove("hidden");
   document.getElementById("settings-drawer").classList.remove("hidden");
+  document.getElementById("settings-advanced").removeAttribute("open");
+  selectSettingsTab(document.getElementById("settings-tab-general"));
   try {
     const cfg = await apiFetch("./api/config");
     populateSettingsForm(cfg);
@@ -999,6 +1031,7 @@ function readFormPayload() {
     prefix: document.getElementById("cfg-prefix").value.trim() || "devices",
     pushEnabled: document.getElementById("cfg-push-enabled").checked,
     filterForwarded: document.getElementById("cfg-filter-forwarded").checked,
+    autoSyncIntervalMin: Number(document.getElementById("cfg-auto-sync-interval").value || DEFAULT_AUTO_SYNC_INTERVAL),
     pushIntervalSec: Number(document.getElementById("cfg-push-interval").value) || 300,
   };
   const tokenInput = document.getElementById("cfg-token").value.trim();
@@ -1022,6 +1055,7 @@ async function handleTestConnection() {
       body: {
         repo: payload.repo,
         branch: payload.branch,
+        prefix: payload.prefix,
         githubToken: payload.githubToken,
       },
     });
@@ -1106,6 +1140,31 @@ async function handleSaveSettings(event) {
 }
 
 function wireEvents() {
+  const tabs = Array.from(document.getElementById("settings-tabs").children);
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => selectSettingsTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      let target;
+      switch (event.key) {
+        case "ArrowLeft":
+          target = (index + tabs.length - 1) % tabs.length;
+          break;
+        case "ArrowRight":
+          target = (index + 1) % tabs.length;
+          break;
+        case "Home":
+          target = 0;
+          break;
+        case "End":
+          target = tabs.length - 1;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      selectSettingsTab(tabs[target]);
+    });
+  });
   document.getElementById("cfg-lang").addEventListener("change", async (event) => {
     const nextPref = event.target.value || "auto";
     state.langPref = nextPref;
@@ -1127,8 +1186,7 @@ function wireEvents() {
   document.getElementById("clear-token-btn").addEventListener("click", () => {
     state.clearTokenRequested = true;
     document.getElementById("cfg-token").value = "";
-    document.getElementById("token-hint").textContent = "";
-    document.getElementById("clear-token-btn").classList.add("hidden");
+    renderTokenStatus();
   });
   document.getElementById("test-conn-btn").addEventListener("click", handleTestConnection);
   document.getElementById("save-cfg-btn").addEventListener("click", handleSaveSettings);
