@@ -1,0 +1,33 @@
+name: Daily full test
+
+# Run the full test suite (offline dual-runtime CI with coverage gate plus
+# three-platform real-Magpie and browser E2E) daily at 01:00 Asia/Shanghai
+# (17:00 UTC) and on demand.
+
+on:
+  schedule:
+    # 01:00 Beijing time (UTC+8) = 17:00 UTC daily.
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-full-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline-ci:
+    name: Offline CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  platform-e2e:
+    name: Platform e2e
+    permissions:
+      contents: read
+    uses: ./.github/workflows/platform-e2e.yml
+    with:
+      sha: ${{ github.sha }}
