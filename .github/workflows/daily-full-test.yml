@@ -1,13 +1,14 @@
 name: Daily full test
 
 # Run the full test suite (offline dual-runtime CI with coverage gate plus
-# three-platform real-Magpie and browser E2E) daily at 01:00 Asia/Shanghai
-# (17:00 UTC) and on demand.
+# three-platform real-Magpie and browser E2E) daily at 01:23 Asia/Shanghai
+# (17:23 UTC, offset from the top of the hour to avoid GitHub cron drops)
+# and on demand.
 
 on:
   schedule:
-    # 01:00 Beijing time (UTC+8) = 17:00 UTC daily.
-    - cron: "0 17 * * *"
+    # 01:23 Beijing time (UTC+8) = 17:23 UTC daily.
+    - cron: "23 17 * * *"
   workflow_dispatch:
 
 permissions:
