@@ -277,12 +277,16 @@ export async function startHttpServer({
     if (method === "POST" && pathname === "/api/refresh") {
       const range = typeof body.range === "string" && ALLOWED_RANGES.has(body.range) ? body.range : "7d";
       const deviceFilter = typeof body.device === "string" && body.device.trim() ? body.device.trim() : "all";
+      const push = body.push !== false;
+      const pull = body.pull !== false;
+      const pullIfStale = body.pullIfStale === true;
       const result = await syncEngine.refresh({
         range,
         deviceFilter,
-        push: body.push !== false,
-        pull: body.pull !== false,
-        forcePush: true,
+        push,
+        pull,
+        pullIfStale,
+        forcePush: push || pull,
       });
       sendJson(res, 200, result, corsHeaders);
       return;

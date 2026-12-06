@@ -9,10 +9,12 @@ import {
   buildTokenMix,
   buildTrendAxisModel,
   extractDeviceWarnings,
+  extractSyncBanners,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
+  formatSyncFooterMeta,
   formatTestConnectionFeedback,
   formatTimestamp,
   formatTrendPointLabel,
@@ -631,6 +633,104 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(
       formatTestConnectionFeedback(null, "en"),
       "Private repository verified:  [ (empty repo, will initialize on first sync)]",
+    );
+  });
+
+  it("formats separated sync footer timestamps and deduplicated sync error banners in EN and ZH", () => {
+    const localIso = new Date(2026, 10, 28, 9, 5).toISOString();
+    const pullIso = new Date(2026, 10, 28, 9, 10).toISOString();
+    const pushIso = new Date(2026, 10, 28, 9, 12).toISOString();
+
+    assert.equal(formatSyncFooterMeta(null, "en"), "Last synced: Never");
+    assert.equal(
+      formatSyncFooterMeta({ repoConfigured: false, lastLocalSyncAt: localIso }, "en"),
+      "Last synced: 2026-11-28 09:05",
+    );
+    // Intentional zh assertion for localized footer text.
+    assert.equal(
+      formatSyncFooterMeta({ repoConfigured: false, lastLocalSyncAt: null }, "zh"),
+      "最近同步: 从未",
+    );
+
+    assert.equal(
+      formatSyncFooterMeta({
+        repoConfigured: true,
+        pushEnabled: true,
+        lastLocalSyncAt: localIso,
+        lastPullAt: pullIso,
+        lastPushAt: pushIso,
+      }, "en"),
+      "Local: 2026-11-28 09:05 · Pulled: 2026-11-28 09:10 · Pushed: 2026-11-28 09:12",
+    );
+    assert.equal(
+      formatSyncFooterMeta({
+        repoConfigured: true,
+        pushEnabled: false,
+        lastLocalSyncAt: localIso,
+        lastPullAt: null,
+        lastPushAt: pushIso,
+      }, "en"),
+      "Local: 2026-11-28 09:05 · Pulled: Never",
+    );
+    // Intentional zh assertion for localized multi-timestamp footer.
+    assert.equal(
+      formatSyncFooterMeta({
+        repoConfigured: true,
+        pushEnabled: true,
+        lastLocalSyncAt: localIso,
+        lastPullAt: pullIso,
+        lastPushAt: pushIso,
+      }, "zh"),
+      "本地: 2026-11-28 09:05 · 拉取: 2026-11-28 09:10 · 推送: 2026-11-28 09:12",
+    );
+
+    assert.deepEqual(extractSyncBanners(null), []);
+    assert.deepEqual(extractSyncBanners({ repoConfigured: false, lastPullError: "ignored" }), []);
+
+    assert.deepEqual(
+      extractSyncBanners({
+        repoConfigured: true,
+        pushEnabled: true,
+        lastPullError: "GitHub 401 Bad credentials",
+        lastPushError: "GitHub 403 Forbidden",
+      }, undefined, "en"),
+      [
+        { kind: "pull", status: "error", text: "Remote pull failed: GitHub 401 Bad credentials" },
+        { kind: "push", status: "error", text: "Publish failed: GitHub 403 Forbidden" },
+      ],
+    );
+
+    // Exact match with a device warning suppresses duplicate pull banner; different error stays visible.
+    assert.deepEqual(
+      extractSyncBanners(
+        {
+          repoConfigured: true,
+          pushEnabled: false,
+          lastPullError: "GitHub timeout",
+          lastPushError: "Should hide when push disabled",
+        },
+        [null, { deviceId: "2222222222222222", lastError: "GitHub timeout" }],
+        "en",
+      ),
+      [],
+    );
+
+    // Intentional zh assertion for localized error banners.
+    assert.deepEqual(
+      extractSyncBanners(
+        {
+          repoConfigured: true,
+          pushEnabled: true,
+          lastPullError: "Network timeout",
+          lastPushError: "Ref conflict",
+        },
+        [{ deviceId: "2222222222222222", lastError: "Different error" }],
+        "zh",
+      ),
+      [
+        { kind: "pull", status: "error", text: "远端拉取失败: Network timeout" },
+        { kind: "push", status: "error", text: "本地推送失败: Ref conflict" },
+      ],
     );
   });
 });

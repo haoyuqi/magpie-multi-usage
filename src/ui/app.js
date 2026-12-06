@@ -5,14 +5,17 @@ import {
   failSummaryRequest,
   isSessionExpiredResponse,
   planSessionRecovery,
+  shouldTriggerResumeRefresh,
 } from "./dashboard-state.mjs";
 import {
   buildTrendAxisModel,
   extractDeviceWarnings,
+  extractSyncBanners,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
   formatPercent,
+  formatSyncFooterMeta,
   formatTestConnectionFeedback,
   formatTimestamp,
   formatTrendPointTitle,
@@ -48,6 +51,8 @@ const state = {
   device: "all",
   breakdownTab: "agents",
   loading: false,
+  backgroundPulling: false,
+  lastResumeRefreshMs: 0,
   summary: null,
   summarySelection: null,
   chartStale: false,
@@ -362,13 +367,21 @@ function renderBanners(summary) {
     box.appendChild(info);
   }
 
-  for (const warn of extractDeviceWarnings(summary.devices || [])) {
+  const warnings = extractDeviceWarnings(summary.devices || []);
+  for (const warn of warnings) {
     const div = el("div", "banner banner-warn");
     div.appendChild(el("span", `dot dot-${warn.status}`));
     const ts = warn.lastSyncedAt ? ` (${formatTimestamp(warn.lastSyncedAt, state.lang)})` : "";
     const prefix = t(state.lang, "warningPrefix");
     const sep = state.lang === "zh" ? "" : " ";
     div.appendChild(el("span", "", `${prefix}${sep}${warn.displayName}${ts}: ${warn.lastError}`));
+    box.appendChild(div);
+  }
+
+  for (const banner of extractSyncBanners(summary.sync, warnings, state.lang)) {
+    const div = el("div", "banner banner-warn");
+    div.appendChild(el("span", `dot dot-${banner.status}`));
+    div.appendChild(el("span", "", banner.text));
     box.appendChild(div);
   }
 }
@@ -773,8 +786,7 @@ function renderSyncFooter(summary) {
     : t(state.lang, "relayLocalOnly");
   footer.appendChild(el("span", state.config?.repo ? "mono" : "", repoInfo));
 
-  const lastAt = summary.sync?.lastPullAt || summary.sync?.lastLocalSyncAt || null;
-  footer.appendChild(el("span", "", `${t(state.lang, "lastSynced")}: ${formatTimestamp(lastAt, state.lang)}`));
+  footer.appendChild(el("span", "", formatSyncFooterMeta(summary.sync, state.lang)));
 }
 
 function renderDashboard() {
@@ -1033,6 +1045,55 @@ async function syncLocalOnBoot() {
   }
 }
 
+async function syncRemoteIfStale({ alwaysFetch = false } = {}) {
+  if (state.backgroundPulling) {
+    return;
+  }
+  if (!alwaysFetch && (!state.config?.repo || (state.config?.autoSyncIntervalMin ?? DEFAULT_AUTO_SYNC_INTERVAL) <= 0)) {
+    return;
+  }
+  state.backgroundPulling = true;
+  const reqRange = state.range;
+  const reqDevice = state.device;
+  const startGen = state.requestGen;
+  try {
+    const result = await apiFetch("./api/refresh", {
+      method: "POST",
+      body: {
+        range: reqRange,
+        device: reqDevice,
+        push: false,
+        pull: false,
+        pullIfStale: true,
+      },
+    });
+    const saving = Boolean(document.getElementById("save-cfg-btn")?.disabled);
+    const canApplyDirectly = !state.loading
+      && !saving
+      && state.range === reqRange
+      && state.device === reqDevice
+      && state.requestGen === startGen
+      && state.pendingSelection === null;
+    if (canApplyDirectly) {
+      if (result.summary) {
+        const applyGen = ++state.requestGen;
+        beginSummaryRequest(state, { range: reqRange, device: reqDevice, gen: applyGen });
+        handleSummarySuccess(applyGen, reqRange, reqDevice, result.summary);
+      }
+    } else if (!state.loading && !saving && result.pull && !result.pull.skipped) {
+      await loadSummary();
+    }
+  } catch (err) {
+    if (err?.code === "SESSION_EXPIRED") {
+      state.requestError = err.message;
+      renderBanners(state.summary || { devices: [], sync: state.sync || null });
+    }
+    // Non-fatal background refresh; retain existing dashboard view.
+  } finally {
+    state.backgroundPulling = false;
+  }
+}
+
 async function loadSummary() {
   const gen = ++state.requestGen;
   const reqRange = state.range;
@@ -1274,6 +1335,20 @@ function wireEvents() {
       closeSettingsDrawer();
     }
   });
+  document.addEventListener("visibilitychange", () => {
+    const nowMs = Date.now();
+    if (!shouldTriggerResumeRefresh({
+      visible: document.visibilityState !== "hidden",
+      loading: state.loading,
+      settingsOpen: isSettingsDrawerOpen(),
+      lastResumeMs: state.lastResumeRefreshMs,
+      nowMs,
+    })) {
+      return;
+    }
+    state.lastResumeRefreshMs = nowMs;
+    void syncRemoteIfStale({ alwaysFetch: true });
+  });
 }
 
 async function bootDashboard() {
@@ -1282,6 +1357,7 @@ async function bootDashboard() {
   wireEvents();
   await Promise.all([loadConfigMeta(), loadSummary()]);
   await syncLocalOnBoot();
+  void syncRemoteIfStale();
 }
 
 bootDashboard();

@@ -67,7 +67,11 @@ Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch betw
 
 ### Scheduled sync
 
-With a configured repository and token, each scheduled cycle pulls other devices' usage. It also publishes this device's usage when **Publish this machine's usage** is enabled. The interval starts when the plugin service binds, which may happen when opening the plugin page. It continues while the service runs. **Manual** disables both scheduled sync and request-triggered publishing. **Sync now** and **Save and sync** remain available.
+With a configured repository and token, each scheduled cycle pulls other devices' usage and publishes this device's usage when **Publish this machine's usage** is enabled. The interval starts when the plugin service binds, which may happen when opening the plugin page, and continues while the service runs.
+
+Opening the dashboard or returning to a visible dashboard tab (subject to a 15-second resume cooldown) also refreshes local usage and performs a non-blocking background remote pull if the configured interval has elapsed since the last pull or pull attempt. Switching date ranges or device tabs never triggers remote sync. **Manual** pauses scheduled sync, automatic boot/resume remote pulls, and request-triggered publishing; **Sync now** and **Save and sync** remain available.
+
+The dashboard footer displays separate **Local**, **Pulled**, and (when publishing is enabled) **Pushed** timestamps, and warning banners surface remote pull or publish failures even before remote devices are cached.
 
 ### Actions
 

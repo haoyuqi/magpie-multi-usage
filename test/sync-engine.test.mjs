@@ -6,7 +6,13 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
-import { createSyncEngine, getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
+import {
+  createSyncEngine,
+  getAutoPullDecision,
+  getSharedSyncEngine,
+  parseIsoTimestampMs,
+  resetSharedSyncEngines,
+} from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
 async function withTempDir(fn) {
@@ -2093,6 +2099,172 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       const state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
       assert.ok(state.lastPushError.includes(GITHUB_API_BASE_ENV));
       assert.ok(state.lastPushAttemptAt);
+    });
+  });
+
+  it("evaluates pullIfStale decisions, respects failure cooldowns, advances scheduled baseline, and exposes sync metadata", async () => {
+    assert.equal(parseIsoTimestampMs(null), 0);
+    assert.equal(parseIsoTimestampMs("   "), 0);
+    assert.equal(parseIsoTimestampMs("not-a-date"), 0);
+    assert.equal(parseIsoTimestampMs("1970-01-01T00:00:00.000Z"), 0);
+    assert.equal(parseIsoTimestampMs("2026-11-28T00:00:00.000Z"), Date.parse("2026-11-28T00:00:00.000Z"));
+
+    assert.deepEqual(getAutoPullDecision(), { due: false, reason: "not_configured" });
+    assert.deepEqual(
+      getAutoPullDecision({ config: { repo: "owner/repo", autoSyncIntervalMin: 0 }, state: {}, nowMs: 1000 }),
+      { due: false, reason: "manual_sync" },
+    );
+    assert.deepEqual(
+      getAutoPullDecision({ config: { repo: "owner/repo", autoSyncIntervalMin: 3 }, state: {}, nowMs: 1000 }),
+      { due: true, reason: "never_pulled" },
+    );
+    const t0 = Date.parse("2026-11-28T03:00:00.000Z");
+    assert.deepEqual(
+      getAutoPullDecision({
+        config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
+        state: { lastPullAt: new Date(t0).toISOString() },
+        nowMs: t0 + 60_000,
+      }),
+      { due: false, reason: "fresh" },
+    );
+    assert.deepEqual(
+      getAutoPullDecision({
+        config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
+        state: { lastPullAttemptAt: new Date(t0).toISOString() },
+        nowMs: t0 + 179_999,
+      }),
+      { due: false, reason: "fresh" },
+    );
+    assert.deepEqual(
+      getAutoPullDecision({
+        config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
+        state: { lastPullAt: new Date(t0).toISOString() },
+        nowMs: t0 + 180_000,
+      }),
+      { due: true, reason: "stale" },
+    );
+    assert.deepEqual(
+      getAutoPullDecision({
+        config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
+        state: { lastPullAt: new Date(t0).toISOString() },
+        nowMs: t0 - 1_000,
+      }),
+      { due: true, reason: "stale" },
+    );
+
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        "utf8",
+      );
+
+      let clock = Date.parse("2026-11-28T03:00:00.000Z");
+      let listCalls = 0;
+      let failList = false;
+
+      const snapshot = buildMonthlySnapshot({
+        deviceId: "2222222222222222",
+        month: "2026-11",
+        rows: [normalizeFeedRow({
+          id: "r_1",
+          t: "2026-11-28T02:00:00Z",
+          agent: "codex",
+          provider: "openai",
+          model: "gpt-5",
+          in: 120,
+          out: 30,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.02,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        revision: 1,
+        updatedAt: "2026-11-28T02:05:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({
+        deviceId: "2222222222222222",
+        displayName: "Remote",
+        revision: 1,
+        snapshots: [snapshot],
+      });
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        env: {},
+        now: () => clock,
+        fetchImpl: async () => Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false }),
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => {
+            listCalls += 1;
+            if (failList) {
+              const err = new Error("GitHub unavailable");
+              err.code = "REMOTE_LIST_FAILED";
+              throw err;
+            }
+            return { deviceIds: ["2222222222222222"], target };
+          },
+          fetchDeviceManifest: async () => ({ status: "ok", manifest, etag: '"r1"' }),
+          fetchDeviceMonth: async () => ({ status: "ok", snapshot }),
+        })),
+      });
+
+      // 1. Unconfigured repo skips pullIfStale without touching remote store.
+      const unconfigured = await engine.refresh({ push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(unconfigured.pull.skipped, true);
+      assert.equal(unconfigured.pull.reason, "not_configured");
+      assert.equal(unconfigured.summary.sync.autoSyncIntervalMin, 3);
+      assert.equal(unconfigured.summary.sync.lastPullAttemptAt, null);
+      assert.equal(listCalls, 0);
+
+      // 2. Manual mode (autoSyncIntervalMin: 0) skips pullIfStale without touching remote store.
+      await saveConfig(dataDir, { repo: "owner/stub-repo", autoSyncIntervalMin: 0 });
+      await saveGitHubToken(dataDir, "github_pat_pull_if_stale_1234");
+      const manual = await engine.refresh({ push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(manual.pull.skipped, true);
+      assert.equal(manual.pull.reason, "manual_sync");
+      assert.equal(manual.summary.sync.autoSyncIntervalMin, 0);
+      assert.equal(listCalls, 0);
+
+      // 3. Enabled interval pulls once on never_pulled (even with default forcePush: true).
+      await saveConfig(dataDir, { autoSyncIntervalMin: 3, pushEnabled: false });
+      const firstPull = await engine.refresh({ push: false, pull: false, pullIfStale: true });
+      assert.equal(firstPull.pull.ok, true);
+      assert.equal(firstPull.pull.skipped, false);
+      assert.equal(firstPull.summary.totals.totalTokens, 150);
+      assert.equal(firstPull.summary.sync.autoSyncIntervalMin, 3);
+      assert.equal(firstPull.summary.sync.lastPullAt, new Date(clock).toISOString());
+      assert.equal(listCalls, 1);
+
+      // 4. Right after pullIfStale, scheduled sync does not double-pull and immediate pullIfStale is fresh.
+      clock += 60_000;
+      await engine.runScheduledSync();
+      const fresh = await engine.refresh({ push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(fresh.pull.skipped, true);
+      assert.equal(fresh.pull.reason, "fresh");
+      assert.equal(listCalls, 1);
+
+      // 5. After the interval elapses, pullIfStale triggers again; on failure, lastPullAttemptAt enforces cooldown.
+      clock += 120_000;
+      failList = true;
+      const failed = await engine.refresh({ push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(failed.pull.ok, false);
+      assert.equal(failed.pull.skipped, false);
+      assert.equal(failed.summary.sync.lastPullAttemptAt, new Date(clock).toISOString());
+      assert.equal(failed.summary.sync.lastPullError, "GitHub unavailable");
+      assert.equal(listCalls, 2);
+
+      // Within cooldown after failure, pullIfStale skips as fresh with zero extra remote calls.
+      clock += 30_000;
+      const cooledDown = await engine.refresh({ push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(cooledDown.pull.skipped, true);
+      assert.equal(cooledDown.pull.reason, "fresh");
+      assert.equal(listCalls, 2);
     });
   });
 });

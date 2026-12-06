@@ -11,6 +11,24 @@ export const SESSION_REAUTH_PARAM = "_reauth";
 export const SESSION_REAUTH_COOLDOWN_MS = 15_000;
 
 const SUMMARY_DEVICE_FIELDS = ["deviceId", "displayName", "status", "isLocal"];
+export const RESUME_REFRESH_COOLDOWN_MS = 15_000;
+
+export function shouldTriggerResumeRefresh({
+  visible = true,
+  loading = false,
+  settingsOpen = false,
+  lastResumeMs = 0,
+  nowMs = Date.now(),
+  cooldownMs = RESUME_REFRESH_COOLDOWN_MS,
+} = {}) {
+  if (!visible || loading || settingsOpen) {
+    return false;
+  }
+  if (lastResumeMs > 0 && nowMs >= lastResumeMs && nowMs - lastResumeMs < cooldownMs) {
+    return false;
+  }
+  return true;
+}
 
 export function isSessionExpiredResponse(status, data) {
   return status === 401 && (data?.code === "SESSION_EXPIRED" || data?.error === "Unauthorized");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  RESUME_REFRESH_COOLDOWN_MS,
   SESSION_REAUTH_COOLDOWN_MS,
   SESSION_REAUTH_PARAM,
   applySummaryResult,
@@ -11,6 +12,7 @@ import {
   isSessionExpiredResponse,
   isSummaryChartCurrent,
   planSessionRecovery,
+  shouldTriggerResumeRefresh,
   summaryChartDay,
 } from "../src/ui/dashboard-state.mjs";
 
@@ -304,6 +306,31 @@ describe("dashboard request lifecycle", () => {
       result: { ...makeSummary(), devices: undefined },
     }), true);
     assert.deepEqual(state.deviceChoices, []);
+  });
+
+  it("gates visibility-resume refreshes on visibility, active state, and cooldown", () => {
+    assert.equal(RESUME_REFRESH_COOLDOWN_MS, 15_000);
+    assert.equal(shouldTriggerResumeRefresh(), true);
+    assert.equal(shouldTriggerResumeRefresh({ visible: false }), false);
+    assert.equal(shouldTriggerResumeRefresh({ loading: true }), false);
+    assert.equal(shouldTriggerResumeRefresh({ settingsOpen: true }), false);
+
+    assert.equal(
+      shouldTriggerResumeRefresh({ lastResumeMs: 0, nowMs: 10_000 }),
+      true,
+    );
+    assert.equal(
+      shouldTriggerResumeRefresh({ lastResumeMs: 10_000, nowMs: 24_999 }),
+      false,
+    );
+    assert.equal(
+      shouldTriggerResumeRefresh({ lastResumeMs: 10_000, nowMs: 25_000 }),
+      true,
+    );
+    assert.equal(
+      shouldTriggerResumeRefresh({ lastResumeMs: 20_000, nowMs: 10_000 }),
+      true,
+    );
   });
 });
 

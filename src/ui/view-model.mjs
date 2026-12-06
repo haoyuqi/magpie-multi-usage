@@ -17,6 +17,11 @@ export const MESSAGES = Object.freeze({
     refreshing: "Syncing...",
     settings: "Settings",
     lastSynced: "Last synced",
+    syncLocalLabel: "Local",
+    syncPullLabel: "Pulled",
+    syncPushLabel: "Pushed",
+    syncPullErrorPrefix: "Remote pull failed",
+    syncPushErrorPrefix: "Publish failed",
     never: "Never",
     kpiRequests: "Calls",
     kpiErrorsSuffix: "failed",
@@ -141,6 +146,11 @@ export const MESSAGES = Object.freeze({
     refreshing: "同步中...",
     settings: "设置",
     lastSynced: "最近同步",
+    syncLocalLabel: "本地",
+    syncPullLabel: "拉取",
+    syncPushLabel: "推送",
+    syncPullErrorPrefix: "远端拉取失败",
+    syncPushErrorPrefix: "本地推送失败",
     never: "从未",
     kpiRequests: "调用次数",
     kpiErrorsSuffix: "失败",
@@ -636,6 +646,43 @@ export function extractDeviceWarnings(devices = []) {
       lastSyncedAt: d.lastSyncedAt || null,
       lastError: d.lastError,
     }));
+}
+
+export function formatSyncFooterMeta(sync, lang = "en") {
+  if (!sync?.repoConfigured) {
+    return `${t(lang, "lastSynced")}: ${formatTimestamp(sync?.lastLocalSyncAt, lang)}`;
+  }
+  const parts = [
+    `${t(lang, "syncLocalLabel")}: ${formatTimestamp(sync.lastLocalSyncAt, lang)}`,
+    `${t(lang, "syncPullLabel")}: ${formatTimestamp(sync.lastPullAt, lang)}`,
+  ];
+  if (sync.pushEnabled !== false) {
+    parts.push(`${t(lang, "syncPushLabel")}: ${formatTimestamp(sync.lastPushAt, lang)}`);
+  }
+  return parts.join(" · ");
+}
+
+export function extractSyncBanners(sync, deviceWarnings = [], lang = "en") {
+  if (!sync?.repoConfigured) {
+    return [];
+  }
+  const warnings = Array.isArray(deviceWarnings) ? deviceWarnings : [];
+  const banners = [];
+  if (sync.lastPullError && !warnings.some((warn) => warn && warn.lastError === sync.lastPullError)) {
+    banners.push({
+      kind: "pull",
+      status: "error",
+      text: `${t(lang, "syncPullErrorPrefix")}: ${sync.lastPullError}`,
+    });
+  }
+  if (sync.pushEnabled !== false && sync.lastPushError) {
+    banners.push({
+      kind: "push",
+      status: "error",
+      text: `${t(lang, "syncPushErrorPrefix")}: ${sync.lastPushError}`,
+    });
+  }
+  return banners;
 }
 
 /**
