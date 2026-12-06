@@ -66,7 +66,7 @@ magpie-multi-usage status
 magpie-multi-usage status --json
 ```
 
-Read-only guarantee: does not create missing `<dataDir>` or `state.json` files (`deviceId: null`, `source: "uninitialized"` if neither `usage-computer.json` nor `fallbackDeviceId` exists). When publishing is pinned to a previously pushed target ID that differs from the newly resolved ID, `identity.pinned` is `true` and `identityMismatch` is reported as `true`.
+Read-only guarantee: does not create missing `<dataDir>` or `state.json` files (`deviceId: null`, `source: "uninitialized"` if neither `usage-computer.json` nor `fallbackDeviceId` exists).
 
 ### `sync`
 
@@ -89,7 +89,6 @@ Notes:
 - `--local-only`, `--push-only`, and `--pull-only` are mutually exclusive (combining them exits `2`).
 - Invalid combinations (`--local-only` with `--if-stale` or `--force`, `--push-only` with `--if-stale`, `--pull-only` with `--force`) are rejected with exit `2`.
 - `--pull-only` performs zero local Magpie ingestion; with `--if-stale`, it skips without remote requests when still within `autoSyncIntervalMin`, in Manual mode (`0`), or unconfigured.
-- When pushing, publishing stays pinned to any existing `state.pushedTargets[<target>].deviceId` for that relay target (`pinned: true` in the result). When pulling, authoritative Git-tree enumeration prunes remote device IDs that were deleted from the relay repository (`prunedDevices`) and removes their `<dataDir>/remote-cache/<targetKey>/<deviceId>` directories. See [Troubleshooting · Duplicate device entries](configuration.md#6-troubleshooting) when cleaning up historical duplicates.
 
 ### `test` (read-only)
 
@@ -177,12 +176,10 @@ magpie-multi-usage devices audit --fetch --fail-on-findings --json
 ```
 
 `devices audit` reports:
-- `identity_mismatch`: when active Magpie identity (`usage-computer.json`) differs from persisted `fallbackDeviceId` or a pinned `pushedTargets[<target>].deviceId`.
+- `identity_mismatch`: when active Magpie identity (`usage-computer.json`) differs from persisted `fallbackDeviceId` or `pushedTargets[<target>].deviceId`.
 - `aggregate_day_match`: two devices share canonical daily totals on a calendar day.
 - `local_ledger_prefix_match`: local `local-months/<YYYY-MM>.json` `seq`-ordered rows prove an older fallback snapshot is an exact prefix of the local ledger day.
 - `partial_overlap`: overlapping dates between two devices without an exact match or local-ledger prefix proof.
-
-With `--fetch`, `devices audit` enumerates remote `<prefix>/<device-id>` entries via the relay's authoritative non-recursive Git-tree walk (falling back to Contents listing if the tree is truncated).
 
 ### `doctor` (read-only)
 
@@ -197,7 +194,7 @@ Checks performed:
 - `platform_trust` — verifies non-symlinked trusted ancestors and strict isolation outside Magpie config directories (warns on Windows where POSIX handle/ancestor guarantees are unavailable; when `fail`, skips `<dataDir>` reads and exits `3`).
 - `config_integrity`, `state_integrity` — strict JSON and handle verification.
 - `credentials` — verifies `0600` permissions on POSIX and warns if missing (`GITHUB_TOKEN_MISSING`).
-- `identity` — verifies `usage-computer.json` safely and detects `fallbackDeviceId` or `pushedTargets[*].deviceId` mismatches against the active identity (`IDENTITY_MISMATCH`).
+- `identity` — verifies `usage-computer.json` safely and detects `fallbackDeviceId` vs Magpie ID mismatches.
 - `magpie_gateway` — resolves loopback gateway address (`MAGPIE_ADDR` / `settings.json`).
 - `local_ledger` — validates local `local-months/*.json` files.
 - `remote_cache` — verifies cached remote device snapshots.

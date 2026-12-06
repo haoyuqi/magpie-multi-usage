@@ -70,6 +70,18 @@ function buildConfigScopeKey(config, apiBaseUrl) {
   return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
 
+/**
+ * Resolve the relay API base without throwing on invalid env overrides so
+ * read-only config/status views fall back to the default scope format.
+ */
+function safeResolveRelayApiBaseUrl(env, explicitBaseUrl) {
+  try {
+    return resolveGitHubApiBaseUrl(env, explicitBaseUrl);
+  } catch {
+    return DEFAULT_GITHUB_API_BASE_URL;
+  }
+}
+
 export function parseIsoTimestampMs(value) {
   if (typeof value !== "string" || !value.trim()) {
     return 0;
@@ -103,6 +115,38 @@ export function resolvePinnedPublishIdentity(identity, pushedRecord) {
     resolvedDeviceId: identity.deviceId,
     resolvedSource: identity.source,
   };
+}
+
+/**
+ * Resolve the effective device identity for config views and diagnostics,
+ * returning any target-pinned deviceId recorded in state.pushedTargets.
+ */
+export async function resolveEffectiveDeviceIdentity({
+  dataDir,
+  magpieConfigDir,
+  defaults,
+  env,
+  homeDir,
+  hostname,
+  apiBaseUrl,
+  persistFallback = true,
+}) {
+  const paths = getConfigPaths(dataDir);
+  const config = await loadConfig(paths.root, { defaults });
+  const identity = await resolveDeviceIdentity({
+    dataDir: paths.root,
+    magpieConfigDir,
+    deviceNameOverride: config.deviceName,
+    hostname,
+    env,
+    homeDir,
+    persistFallback,
+  });
+  const state = await readStateStrict(paths.stateFile);
+  const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
+  const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+  const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
+  return resolvePinnedPublishIdentity(identity, pushedRecord);
 }
 
 async function readCachedDeviceDirs(targetCacheDir) {
@@ -913,24 +957,11 @@ export function createSyncEngine({
     };
   }
 
-  /**
-   * Read-time relay API base resolution that never throws: an invalid
-   * MAGPIE_MULTI_USAGE_GITHUB_API_BASE keeps the pre-override scope format
-   * while push/pull/testConnection surface the typed failure.
-   */
-  function safeRelayApiBaseUrl() {
-    try {
-      return resolveGitHubApiBaseUrl(env, apiBaseUrl);
-    } catch {
-      return DEFAULT_GITHUB_API_BASE_URL;
-    }
-  }
-
   async function loadCachedRemoteDevices(selfDeviceId, config, state) {
     if (!config.repo) {
       return [];
     }
-    const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
+    const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
     const targetKey = state.scopeTargetMap?.[scopeKey] || null;
     if (!targetKey) {
       return [];
@@ -1158,7 +1189,7 @@ export function createSyncEngine({
         persistFallback,
       });
       const state = await readStateStrict(paths.stateFile);
-      const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
+      const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
       const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
       const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
       const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);

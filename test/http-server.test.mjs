@@ -1542,4 +1542,70 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       }
     });
   });
+
+  it("reports the target-pinned deviceId on GET and POST /api/config after usage-computer.json changes", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+      const pinnedId = "aaaaaaaaaaaaaaaa";
+      const changedMagpieId = "bbbbbbbbbbbbbbbb";
+      const scopeKey = crypto.createHash("sha256").update("owner/pinned-repo||devices").digest("hex").slice(0, 24);
+      await saveConfig(dataDir, { repo: "owner/pinned-repo", pushEnabled: true });
+      await fs.writeFile(
+        path.join(dataDir, "state.json"),
+        JSON.stringify({
+          fallbackDeviceId: pinnedId,
+          scopeTargetMap: { [scopeKey]: "target-pinned" },
+          pushedTargets: { "target-pinned": { deviceId: pinnedId, revision: 1 } },
+        }),
+        { mode: 0o600 },
+      );
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: changedMagpieId, name: "New Magpie Name" }),
+        { mode: 0o600 },
+      );
+
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+      });
+      try {
+        const getRes = await rawHttpRequest({
+          port: handle.port,
+          method: "GET",
+          requestPath: "/api/config",
+          headers: {
+            Host: `127.0.0.1:${handle.port}`,
+            [TOKEN_HEADER]: handle.token,
+          },
+        });
+        assert.equal(getRes.status, 200);
+        assert.equal(JSON.parse(getRes.text).deviceId, pinnedId);
+
+        const postRes = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: {
+            Host: `127.0.0.1:${handle.port}`,
+            [TOKEN_HEADER]: handle.token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ deviceName: "Updated Label" }),
+        });
+        assert.equal(postRes.status, 200);
+        const postBody = JSON.parse(postRes.text);
+        assert.equal(postBody.deviceId, pinnedId);
+        assert.equal(postBody.deviceName, "Updated Label");
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

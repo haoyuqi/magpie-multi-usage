@@ -11,8 +11,7 @@ import {
   resolveMagpieConfigDir,
   updateConfigAndToken,
 } from "./config.mjs";
-import { resolveDeviceIdentity } from "./magpie-client.mjs";
-import { createSyncEngine } from "./sync-engine.mjs";
+import { createSyncEngine, resolveEffectiveDeviceIdentity } from "./sync-engine.mjs";
 
 export const TOKEN_HEADER = "x-multi-usage-token";
 export const DEFAULT_PORT = DEFAULT_CONFIG.port;
@@ -227,6 +226,20 @@ export async function startHttpServer({
     };
   }
 
+  async function buildPublicConfigView() {
+    const identity = await resolveEffectiveDeviceIdentity({
+      dataDir: effectiveDataDir,
+      magpieConfigDir,
+      defaults,
+      env,
+    });
+    return getPublicConfigView(effectiveDataDir, {
+      deviceId: identity.deviceId,
+      defaults,
+      env,
+    });
+  }
+
   async function handleApi(req, res, method, pathname, searchParams) {
     const corsHeaders = buildScopedCorsHeaders(req);
 
@@ -291,17 +304,7 @@ export async function startHttpServer({
     }
 
     if (method === "GET" && pathname === "/api/config") {
-      const identity = await resolveDeviceIdentity({
-        dataDir: effectiveDataDir,
-        magpieConfigDir,
-        env,
-      });
-      const view = await getPublicConfigView(effectiveDataDir, {
-        deviceId: identity.deviceId,
-        defaults,
-        env,
-      });
-      sendJson(res, 200, view, corsHeaders);
+      sendJson(res, 200, await buildPublicConfigView(), corsHeaders);
       return;
     }
 
@@ -314,17 +317,7 @@ export async function startHttpServer({
           defaults,
         });
 
-        const identity = await resolveDeviceIdentity({
-          dataDir: effectiveDataDir,
-          magpieConfigDir,
-          env,
-        });
-        const view = await getPublicConfigView(effectiveDataDir, {
-          deviceId: identity.deviceId,
-          defaults,
-          env,
-        });
-        sendJson(res, 200, view, corsHeaders);
+        sendJson(res, 200, await buildPublicConfigView(), corsHeaders);
       } catch (err) {
         const status = err instanceof ConfigError && err.code !== "CONFIG_PARTIAL_WRITE" ? 400 : 500;
         sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" }, corsHeaders);

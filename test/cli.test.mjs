@@ -817,6 +817,35 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       );
       assert.equal(getUninit.exitCode, 0);
       assert.equal(JSON.parse(getUninit.stdout).config.deviceId, "");
+
+      // Read config get deviceId returns the target-pinned ID without touching disk
+      const pinnedCfgData = path.join(dir, "pinned-cfg-data");
+      const pinnedCfgMagpie = path.join(dir, "pinned-cfg-magpie");
+      await fs.mkdir(pinnedCfgData, { recursive: true, mode: 0o700 });
+      await fs.mkdir(pinnedCfgMagpie, { recursive: true, mode: 0o700 });
+      const cryptoMod = await import("node:crypto");
+      const scopeKey = cryptoMod.createHash("sha256").update("owner/cli-pinned||devices").digest("hex").slice(0, 24);
+      await saveConfig(pinnedCfgData, { repo: "owner/cli-pinned" });
+      await fs.writeFile(
+        path.join(pinnedCfgData, "state.json"),
+        JSON.stringify({
+          fallbackDeviceId: "aaaaaaaaaaaaaaaa",
+          scopeTargetMap: { [scopeKey]: "target-cli" },
+          pushedTargets: { "target-cli": { deviceId: "aaaaaaaaaaaaaaaa", revision: 1 } },
+        }),
+        { mode: 0o600 },
+      );
+      await fs.writeFile(
+        path.join(pinnedCfgMagpie, "usage-computer.json"),
+        JSON.stringify({ id: "bbbbbbbbbbbbbbbb", name: "Changed" }),
+        { mode: 0o600 },
+      );
+      const getPinnedId = await runCaptured(
+        ["--data-dir", pinnedCfgData, "--magpie-config-dir", pinnedCfgMagpie, "--json", "config", "get", "deviceId"],
+        { homeDir: envSetup.homeDir },
+      );
+      assert.equal(getPinnedId.exitCode, 0);
+      assert.equal(JSON.parse(getPinnedId.stdout).value, "aaaaaaaaaaaaaaaa");
     });
   });
 

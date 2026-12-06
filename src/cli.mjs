@@ -35,7 +35,11 @@ import {
   resolveDeviceIdentity,
   resolveGatewayBaseUrl,
 } from "./magpie-client.mjs";
-import { createSyncEngine, getAutoPullDecision } from "./sync-engine.mjs";
+import {
+  createSyncEngine,
+  getAutoPullDecision,
+  resolveEffectiveDeviceIdentity,
+} from "./sync-engine.mjs";
 
 const MAX_STDIN_TOKEN_BYTES = 4096;
 const HEALTH_PROBE_TIMEOUT_MS = 1000;
@@ -770,7 +774,7 @@ export async function runCli(argv, deps = {}) {
         if (positionals.length > 2) {
           throw new CliError(2, "INVALID_ARGUMENTS", "Usage: config get [key]");
         }
-        const identity = await resolveDeviceIdentity({
+        const identity = await resolveEffectiveDeviceIdentity({
           dataDir: resolvedDataDir,
           magpieConfigDir: resolvedMagpieConfigDir,
           env,

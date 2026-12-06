@@ -66,7 +66,7 @@ magpie-multi-usage status
 magpie-multi-usage status --json
 ```
 
-只读保证：不会创建缺失的 `<dataDir>` 或 `state.json`（若 `usage-computer.json` 与 `fallbackDeviceId` 均不存在，则返回 `deviceId: null`、`source: "uninitialized"`）。若某个目标已锁定到此前上报过的旧设备 ID 且与当前解析出的 ID 不同，则 `identity.pinned` 为 `true` 并将 `identityMismatch` 标记为 `true`。
+只读保证：不会创建缺失的 `<dataDir>` 或 `state.json`（若 `usage-computer.json` 与 `fallbackDeviceId` 均不存在，则返回 `deviceId: null`、`source: "uninitialized"`）。
 
 ### `sync`
 
@@ -89,7 +89,6 @@ magpie-multi-usage sync --pull-only [--if-stale]
 - `--local-only`、`--push-only`、`--pull-only` 相互排斥，同时指定多个返回退出码 `2`。
 - 非法组合（如 `--local-only` 搭配 `--if-stale` 或 `--force`、`--push-only` 搭配 `--if-stale`、`--pull-only` 搭配 `--force`）均以退出码 `2` 拒绝。
 - `--pull-only` 不读取本机 Magpie 网关；搭配 `--if-stale` 时若仍在 `autoSyncIntervalMin` 内、处于手动模式（`0`）或未配置仓库，则直接跳过而不发起 GitHub 请求。
-- 推送时，若该中继目标在 `state.json` 中已记录 `pushedTargets[<target>].deviceId`，后续推送会自动锁定到该已发布设备 ID（结果中返回 `pinned: true`）。拉取时通过权威 Git 树枚举清理已在远端删除的设备（结果返回 `prunedDevices`）并删除 `<dataDir>/remote-cache/<targetKey>/<deviceId>`。清理历史重复设备的步骤请参阅[配置指南 · 故障排查](configuration.zh-CN.md#6-故障排查)。
 
 ### `test`（只读）
 
@@ -177,12 +176,10 @@ magpie-multi-usage devices audit --fetch --fail-on-findings --json
 ```
 
 `devices audit` 会检查并分类以下异常：
-- `identity_mismatch`：当前 Magpie 身份（`usage-computer.json`）与持久化 `fallbackDeviceId` 或已锁定的 `pushedTargets[<target>].deviceId` 不一致。
+- `identity_mismatch`：当前 Magpie 身份（`usage-computer.json`）与持久化 `fallbackDeviceId` 或 `pushedTargets[<target>].deviceId` 不一致。
 - `aggregate_day_match`：两个设备在同一天拥有完全一致的日聚合指标。
 - `local_ledger_prefix_match`：通过本地 `local-months/<YYYY-MM>.json` 中按 `seq` 排序的逐条记录，可证明旧备用设备快照恰好是本机当天台账的前缀。
 - `partial_overlap`：两个设备存在重叠日期，但既不完全相等也无本地台账前缀证明。
-
-加上 `--fetch` 后，会优先通过非递归 Git 树完整枚举远端 `<prefix>/<device-id>` 目录（若遇到 Git 树截断则回退为 Contents 目录枚举）。
 
 ### `doctor`（只读）
 
@@ -197,7 +194,7 @@ magpie-multi-usage doctor --strict --json
 - `platform_trust` — 校验 `<dataDir>` 上游目录不含符号链接且位于 Magpie 配置目录之外（在 Windows 上缺少 POSIX 句柄/祖先权限保证时会给出 `warn`；若为 `fail`，将跳过对 `<dataDir>` 的文件读取并返回退出码 `3`）。
 - `config_integrity`、`state_integrity` — 句柄校验与严格 JSON 解析。
 - `credentials` — POSIX 下验证 `credentials.json` 是否为 `0600` 权限，缺失时标记为 `warn`（`GITHUB_TOKEN_MISSING`）。
-- `identity` — 句柄只读校验 `usage-computer.json`，并检查是否存在 `fallbackDeviceId` 或 `pushedTargets[*].deviceId` 与当前身份不一致的 `IDENTITY_MISMATCH`（或尚未初始化）。
+- `identity` — 句柄只读校验 `usage-computer.json`，并检查是否存在 `IDENTITY_MISMATCH` 或尚未初始化。
 - `magpie_gateway` — 校验回环网关地址解析（`MAGPIE_ADDR` / 只读 `settings.json`）。
 - `local_ledger` — 校验 `local-months/*.json` 月度台账完整性。
 - `remote_cache` — 检查已缓存远端设备快照状态与完整性。
