@@ -274,7 +274,7 @@ describe("CLI subcommands: status and test", () => {
         assert.ok(noMismatch.stdout.includes("GitHub token:   not configured"));
         assert.ok(noMismatch.stdout.includes("Identity split: no"));
 
-        // Status via MAGPIE_MULTI_USAGE_DATA_DIR (omitting --data-dir), 200 {ok:false}, pushedTargets split, and version override
+        // Status via MAGPIE_MULTI_USAGE_DATA_DIR (omitting --data-dir), 200 {ok:false}, pushedTargets split, pinned identity, and version override
         const pushedSplitStatus = await runCaptured(
           ["--json", "status"],
           {
@@ -296,6 +296,33 @@ describe("CLI subcommands: status and test", () => {
         assert.equal(splitParsed.identityMismatch, true);
         assert.equal(splitParsed.pushedDeviceId, "2222222222222222");
         assert.equal(splitParsed.service.error, "HTTP 200");
+
+        const pinnedStatus = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "status"],
+          {
+            homeDir,
+            createSyncEngineImpl: () => ({
+              inspectState: async () => ({
+                identity: {
+                  deviceId: "cccccccccccccccc",
+                  source: "pinned",
+                  pinned: true,
+                  resolvedDeviceId: "bbbbbbbbbbbbbbbb",
+                  resolvedSource: "magpie",
+                },
+                activeTargetKey: "k1",
+                state: { pushedTargets: { k1: { deviceId: "cccccccccccccccc" } } },
+                summary: { sync: {} },
+              }),
+            }),
+            fetchImpl: async () => {
+              throw new Error("offline");
+            },
+          },
+        );
+        assert.equal(pinnedStatus.exitCode, 0);
+        assert.ok(pinnedStatus.stdout.includes("(pinned, magpie=bbbbbbbbbbbbbbbb)"));
+        assert.ok(pinnedStatus.stdout.includes("Identity split: YES"));
 
         const timeoutRes = await runCaptured(
           ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
@@ -921,6 +948,101 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.ok(kinds.has("aggregate_day_match"));
       assert.ok(kinds.has("partial_overlap"));
 
+      // Pinned identity finding in devices audit + listAuthoritativeDeviceIds() & GITHUB_TREE_TRUNCATED fallback under --fetch
+      const pinnedAudit = await runCaptured(
+        [...base, "--json", "devices", "audit", "--fetch", "--fail-on-findings"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "owner/usage-relay", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: {
+                deviceId: "2222222222222222",
+                displayName: "Pinned Box",
+                source: "pinned",
+                pinned: true,
+                resolvedDeviceId: "1111111111111111",
+                resolvedSource: "magpie",
+              },
+              state: { pushedTargets: { k1: { deviceId: "2222222222222222" } } },
+              activeTargetKey: "k1",
+              localSnapshots: [],
+              remoteDevices: [],
+              summary: { devices: [] },
+            }),
+          }),
+          createStoreImpl: () => ({
+            listAuthoritativeDeviceIds: async () => {
+              const err = new Error("truncated");
+              err.code = "GITHUB_TREE_TRUNCATED";
+              throw err;
+            },
+            listDeviceIds: async () => ({
+              deviceIds: ["2222222222222222"],
+              target: { repo: "owner/usage-relay", branch: "main", prefix: "devices" },
+            }),
+          }),
+        },
+      );
+      assert.equal(pinnedAudit.exitCode, 3);
+      assert.equal(JSON.parse(pinnedAudit.stdout).findings[0].pinned, true);
+
+      let authCalls = 0;
+      const authAudit = await runCaptured(
+        [...base, "--json", "devices", "audit", "--fetch"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "owner/usage-relay", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie", pinned: false },
+              state: {},
+              activeTargetKey: null,
+              localSnapshots: [],
+              remoteDevices: [],
+              summary: { devices: [] },
+            }),
+          }),
+          createStoreImpl: () => ({
+            listAuthoritativeDeviceIds: async () => {
+              authCalls += 1;
+              return { deviceIds: ["1111111111111111"], target: {} };
+            },
+            listDeviceIds: async () => {
+              throw new Error("should not call listDeviceIds");
+            },
+          }),
+        },
+      );
+      assert.equal(authAudit.exitCode, 0);
+      assert.equal(authCalls, 1);
+
+      await assert.doesNotReject(async () => {
+        const nonTruncatedAudit = await runCaptured(
+          [...base, "--json", "devices", "audit", "--fetch"],
+          {
+            homeDir: envSetup.homeDir,
+            createSyncEngineImpl: () => ({
+              inspectState: async () => ({
+                config: { repo: "owner/usage-relay", branch: "main", prefix: "devices", filterForwarded: true },
+                identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+                state: {},
+                activeTargetKey: null,
+                localSnapshots: [],
+                remoteDevices: [],
+                summary: { devices: [] },
+              }),
+            }),
+            createStoreImpl: () => ({
+              listAuthoritativeDeviceIds: async () => {
+                throw new Error("auth error");
+              },
+            }),
+          },
+        );
+        assert.equal(nonTruncatedAudit.exitCode, 1);
+      });
+
       // Sparse {} bucket & human output formatting with findings + pushedTargets mismatch without fallbackDeviceId
       const sparseMonth = { month: "2026-12", days: { "2026-12-03": {} } };
       const sparseMismatch = await runCaptured(
@@ -1157,6 +1279,17 @@ describe("CLI subcommands: config, devices, and doctor", () => {
         { mode: 0o600 },
       );
       await saveGitHubToken(envSetup.dataDir, "github_pat_cli_test_secret_9876");
+      await fs.writeFile(
+        validPaths.stateFile,
+        JSON.stringify({ pushedTargets: { k1: { deviceId: "8888888888888888" } } }),
+        { mode: 0o600 },
+      );
+      const pushedMismatchDoc = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(JSON.parse(pushedMismatchDoc.stdout).checks.find((c) => c.name === "identity").code, "IDENTITY_MISMATCH");
+
       await fs.writeFile(validPaths.stateFile, JSON.stringify({ fallbackDeviceId: "9999999999999999" }), { mode: 0o600 });
       const mismatchDoc = await runCaptured([...base, "--json", "doctor"], {
         homeDir: envSetup.homeDir,

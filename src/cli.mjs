@@ -547,11 +547,15 @@ export async function runCli(argv, deps = {}) {
         ? inspected.state.pushedTargets?.[inspected.activeTargetKey] || null
         : null;
       const fallbackId = inspected.state.fallbackDeviceId || null;
+      const resolvedSelfId = inspected.identity.resolvedDeviceId ?? inspected.identity.deviceId;
       const identityMismatch = Boolean(
-        inspected.identity.deviceId
-        && (
-          (inspected.identity.source === "magpie" && fallbackId && fallbackId !== inspected.identity.deviceId)
-          || (pushedRecord?.deviceId && pushedRecord.deviceId !== inspected.identity.deviceId)
+        inspected.identity.pinned
+        || (
+          inspected.identity.deviceId
+          && (
+            (inspected.identity.source === "magpie" && fallbackId && fallbackId !== inspected.identity.deviceId)
+            || (pushedRecord?.deviceId && pushedRecord.deviceId !== resolvedSelfId)
+          )
         ),
       );
       const service = await probeServiceHealth(pubConfig.port, fetchImpl, probeTimeoutMs);
@@ -567,10 +571,13 @@ export async function runCli(argv, deps = {}) {
         service,
         sync: inspected.summary.sync,
       };
+      const identityLabel = inspected.identity.pinned
+        ? `pinned, ${inspected.identity.resolvedSource}=${inspected.identity.resolvedDeviceId}`
+        : inspected.identity.source;
       const humanLines = [
         paint("Magpie Multi-Usage Status", "1", useColor),
         `  Data dir:       ${resolvedDataDir}`,
-        `  Identity:       ${inspected.identity.deviceId || "(uninitialized)"} (${inspected.identity.source})`,
+        `  Identity:       ${inspected.identity.deviceId || "(uninitialized)"} (${identityLabel})`,
         `  Repository:     ${pubConfig.repo || "(not configured)"}`,
         `  GitHub token:   ${pubConfig.tokenConfigured ? `${pubConfig.tokenHint} (${pubConfig.tokenSource})` : "not configured"}`,
         `  Service:        ${service.running ? `running on port ${service.port}` : `not running (${service.error})`}`,
@@ -891,7 +898,17 @@ export async function runCli(argv, deps = {}) {
           ? inspected.state.pushedTargets?.[inspected.activeTargetKey] || null
           : null;
 
-        if (
+        if (inspected.identity.pinned) {
+          findings.push({
+            kind: "identity_mismatch",
+            oldDeviceId: inspected.identity.deviceId,
+            newDeviceId: inspected.identity.resolvedDeviceId,
+            fallbackWasPushed: pushedRecord?.deviceId === inspected.identity.deviceId,
+            pushedDeviceId: pushedRecord?.deviceId || null,
+            pinned: true,
+            message: "Publishing remains pinned to the prior target device ID because active local identity changed.",
+          });
+        } else if (
           selfId
           && (
             (inspected.identity.source === "magpie" && fallbackId && fallbackId !== selfId)
@@ -927,7 +944,19 @@ export async function runCli(argv, deps = {}) {
             fetchImpl,
             pluginVersion: version,
           });
-          const remoteListing = await store.listDeviceIds();
+          let remoteListing;
+          if (typeof store.listAuthoritativeDeviceIds === "function") {
+            try {
+              remoteListing = await store.listAuthoritativeDeviceIds();
+            } catch (treeErr) {
+              if (treeErr?.code !== "GITHUB_TREE_TRUNCATED") {
+                throw treeErr;
+              }
+              remoteListing = await store.listDeviceIds();
+            }
+          } else {
+            remoteListing = await store.listDeviceIds();
+          }
           for (const remoteId of remoteListing.deviceIds) {
             if (remoteId === selfId || deviceSnapshots.some((d) => d.deviceId === remoteId)) {
               continue;
@@ -1085,7 +1114,13 @@ export async function runCli(argv, deps = {}) {
           persistFallback: false,
         });
         const fallbackId = stateRead.value?.fallbackDeviceId;
-        const mismatch = identity.source === "magpie" && DEVICE_ID_PATTERN.test(String(fallbackId || "")) && fallbackId !== identity.deviceId;
+        const pushedEntries = Object.values(stateRead.value?.pushedTargets || {});
+        const pushedMismatch = Boolean(
+          identity.deviceId
+          && pushedEntries.some((entry) => DEVICE_ID_PATTERN.test(String(entry?.deviceId || "")) && entry.deviceId !== identity.deviceId),
+        );
+        const mismatch = pushedMismatch
+          || (identity.source === "magpie" && DEVICE_ID_PATTERN.test(String(fallbackId || "")) && fallbackId !== identity.deviceId);
         checks.push({
           name: "identity",
           status: !identity.deviceId || mismatch ? "warn" : "ok",
@@ -1093,7 +1128,7 @@ export async function runCli(argv, deps = {}) {
           message: !identity.deviceId
             ? "No usage-computer.json or fallbackDeviceId exists yet."
             : mismatch
-              ? "fallbackDeviceId differs from active Magpie identity."
+              ? "Persisted fallback or target-pinned deviceId differs from active Magpie identity."
               : `Resolved ${identity.deviceId} (${identity.source}).`,
         });
       } catch (err) {

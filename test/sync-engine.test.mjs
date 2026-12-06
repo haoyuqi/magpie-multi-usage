@@ -12,6 +12,7 @@ import {
   getSharedSyncEngine,
   parseIsoTimestampMs,
   resetSharedSyncEngines,
+  resolvePinnedPublishIdentity,
 } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 
@@ -2329,6 +2330,224 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       const stateWriteFail = await badBaseEngine.testConnection({ recordState: true });
       assert.equal(stateWriteFail.ok, false);
       assert.equal(stateWriteFail.code, "GITHUB_API_BASE_INVALID");
+    });
+  });
+
+  it("pins publishing identity per target after usage-computer.json appears and prunes deleted remote cache entries authoritatively", async () => {
+    await withTempDir(async (dir) => {
+      const localDataDir = path.join(dir, "local-data");
+      const localMagpieDir = path.join(dir, "local-magpie");
+      const viewerDataDir = path.join(dir, "viewer-data");
+      const viewerMagpieDir = path.join(dir, "viewer-magpie");
+      await fs.mkdir(localMagpieDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(viewerMagpieDir, { recursive: true, mode: 0o700 });
+
+      const peerA = "aaaaaaaaaaaaaaaa";
+      const peerB = "bbbbbbbbbbbbbbbb";
+      const newMagpieId = "9999999999999999";
+      await fs.writeFile(
+        path.join(viewerMagpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "cccccccccccccccc", name: "Viewer Box" }),
+        { mode: 0o600 },
+      );
+
+      assert.deepEqual(
+        resolvePinnedPublishIdentity({ deviceId: null, source: "uninitialized" }, null),
+        { deviceId: null, source: "uninitialized", pinned: false, resolvedDeviceId: null, resolvedSource: "uninitialized" },
+      );
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: {
+          "owner/relay": { private: true, empty: true, defaultBranch: "main" },
+        },
+        expectedToken: "github_pat_pin_prune_token_123",
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+      try {
+        // 1. Publish initially with fallback identity (no usage-computer.json yet), alongside two peer devices.
+        const rowNov = normalizeFeedRow({
+          id: "u1", seq: 1, t: "2026-11-28T10:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet", input: 100, output: 50, total_tokens: 150, cost_usd: 0.01,
+        }, { timeZone: "UTC" });
+        const feedRows = [{
+          id: rowNov.id,
+          seq: 1,
+          t: "2026-11-28T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet",
+          input: 100,
+          output: 50,
+          total_tokens: 150,
+          cost_usd: 0.01,
+        }];
+
+        await saveConfig(localDataDir, { repo: "owner/relay", branch: "main", pushEnabled: true, deviceName: "Server A" });
+        await saveGitHubToken(localDataDir, "github_pat_pin_prune_token_123");
+        const gateway = http.createServer((req, res) => {
+          const url = new URL(req.url, "http://127.0.0.1");
+          const cursor = url.searchParams.get("cursor") || "start";
+          const offset = cursor === "start" ? 0 : Number(cursor.replace(/^c_/, "")) || 0;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({
+            rows: feedRows.slice(offset),
+            deleted: [],
+            next_cursor: `c_${feedRows.length}`,
+            has_more: false,
+          }));
+        });
+        await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+        const gatewayUrl = `http://127.0.0.1:${gateway.address().port}`;
+        try {
+          const localEngine = createSyncEngine({
+            dataDir: localDataDir,
+            magpieConfigDir: localMagpieDir,
+            apiBaseUrl,
+            gatewayBaseUrl: gatewayUrl,
+            timeZone: "UTC",
+            now: () => Date.parse("2026-12-06T00:00:00Z"),
+          });
+
+          const firstPush = await localEngine.pushLocal({ force: true });
+          assert.equal(firstPush.pushed, true);
+          assert.equal(firstPush.pinned, false);
+          const originalId = firstPush.deviceId;
+          assert.match(originalId, /^[0-9a-f]{32}$/);
+
+          // Now Magpie creates usage-computer.json with a brand-new ID: publisher MUST remain pinned to originalId.
+          await fs.writeFile(
+            path.join(localMagpieDir, "usage-computer.json"),
+            JSON.stringify({ id: newMagpieId, name: "New Magpie Name" }),
+            { mode: 0o600 },
+          );
+          const upToDatePinned = await localEngine.pushLocal({ force: true });
+          assert.equal(upToDatePinned.pushed, false);
+          assert.equal(upToDatePinned.reason, "up_to_date");
+          assert.equal(upToDatePinned.deviceId, originalId);
+          assert.equal(upToDatePinned.pinned, true);
+
+          // Add another usage row so a real second commit runs: still publishes ONLY to originalId.
+          feedRows.push({
+            id: "u2",
+            seq: 2,
+            t: "2026-12-01T10:00:00Z",
+            agent: "claude",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            input: 200,
+            output: 80,
+            total_tokens: 280,
+            cost_usd: 0.02,
+          });
+          const secondPush = await localEngine.pushLocal({ force: true });
+          assert.equal(secondPush.pushed, true);
+          assert.equal(secondPush.revision, 2);
+          assert.equal(secondPush.deviceId, originalId);
+          assert.equal(secondPush.pinned, true);
+
+          const repoFiles = fakeGitHub.repoStates.get("owner/relay").files;
+          assert.equal(Array.from(repoFiles.keys()).some((p) => p.includes(newMagpieId)), false);
+          assert.equal(repoFiles.has(`devices/${originalId}/manifest.json`), true);
+
+          const inspectedPinned = await localEngine.inspectState({ persistFallback: false });
+          assert.equal(inspectedPinned.identity.deviceId, originalId);
+          assert.equal(inspectedPinned.identity.pinned, true);
+          assert.equal(inspectedPinned.identity.resolvedDeviceId, newMagpieId);
+
+          const pullSelfCheck = await localEngine.pullRemote();
+          assert.equal(pullSelfCheck.devices[originalId], undefined);
+        } finally {
+          await new Promise((resolve) => gateway.close(resolve));
+        }
+
+        // 2. Seed peerA and peerB on GitHub and pull onto viewer, then delete peerB on GitHub.
+        seedRemoteDevice(fakeGitHub, "owner/relay", {
+          deviceId: peerA,
+          displayName: "Peer Alpha",
+          rows: [{ id: "pa1", seq: 1, t: "2026-12-01T08:00:00Z", agent: "codex", provider: "openai", model: "gpt-5", input: 50, output: 10, total_tokens: 60, cost_usd: 0.01 }],
+        });
+        seedRemoteDevice(fakeGitHub, "owner/relay", {
+          deviceId: peerB,
+          displayName: "Peer Beta (duplicate)",
+          rows: [{ id: "pb1", seq: 1, t: "2026-12-01T09:00:00Z", agent: "codex", provider: "openai", model: "gpt-5", input: 50, output: 10, total_tokens: 60, cost_usd: 0.01 }],
+        });
+        // Seed commits/tree in fakeGitHub so listAuthoritativeDeviceIds sees seeded files.
+        const relayState = fakeGitHub.repoStates.get("owner/relay");
+        relayState.branchExists = true;
+        relayState.empty = false;
+        const seededTreeSha = `tree-${Date.now()}`;
+        relayState.trees.set(seededTreeSha, new Map(relayState.files));
+        relayState.commits.set(relayState.headSha, { sha: relayState.headSha, tree: { sha: seededTreeSha }, parents: [] });
+        relayState.baseTreeSha = seededTreeSha;
+
+        await saveConfig(viewerDataDir, { repo: "owner/relay", branch: "main", pushEnabled: false });
+        await saveGitHubToken(viewerDataDir, "github_pat_pin_prune_token_123");
+        const viewerEngine = createSyncEngine({
+          dataDir: viewerDataDir,
+          magpieConfigDir: viewerMagpieDir,
+          apiBaseUrl,
+          gatewayBaseUrl: "http://127.0.0.1:1",
+          timeZone: "UTC",
+          now: () => Date.parse("2026-12-06T00:00:00Z"),
+        });
+
+        const firstPull = await viewerEngine.pullRemote();
+        assert.equal(firstPull.ok, true);
+        assert.ok(firstPull.devices[peerA]);
+        assert.ok(firstPull.devices[peerB]);
+
+        // Delete peerB on GitHub; viewer pullRemote() must prune it from state & disk.
+        fakeGitHub.deletePrefix("owner/relay", `devices/${peerB}`);
+        const prunedPull = await viewerEngine.pullRemote();
+        assert.equal(prunedPull.ok, true);
+        assert.deepEqual(prunedPull.prunedDevices, [peerB]);
+
+        const viewerSummary = await viewerEngine.getSummary({ range: "all" });
+        assert.equal(viewerSummary.devices.some((d) => d.deviceId === peerB), false);
+        assert.equal(viewerSummary.devices.some((d) => d.deviceId === peerA), true);
+
+        const viewerState = JSON.parse(await fs.readFile(getConfigPaths(viewerDataDir).stateFile, "utf8"));
+        const targetKey = Object.values(viewerState.scopeTargetMap)[0];
+        const targetCacheDir = path.join(getConfigPaths(viewerDataDir).remoteCacheDir, targetKey);
+        await assert.rejects(() => fs.lstat(path.join(targetCacheDir, peerB)), { code: "ENOENT" });
+
+        // Zombie-resurrection guard: a leftover dir under remote-cache/<targetKey>/ must not reappear when authoritative === true.
+        await fs.mkdir(path.join(targetCacheDir, peerB, "generations", "g1"), { recursive: true });
+        const afterZombieSummary = await viewerEngine.getSummary({ range: "all" });
+        assert.equal(afterZombieSummary.devices.some((d) => d.deviceId === peerB), false);
+        await fs.rm(path.join(targetCacheDir, peerB), { recursive: true, force: true });
+
+        // Fail-closed / truncated fallback: when Git tree is truncated, pullRemote falls back to listDeviceIds (authoritative=false) without pruning peerA.
+        relayState.truncateTrees = true;
+        const truncatedPull = await viewerEngine.pullRemote();
+        assert.equal(truncatedPull.ok, true);
+        assert.deepEqual(truncatedPull.prunedDevices, []);
+        assert.ok((await viewerEngine.getSummary({ range: "all" })).devices.some((d) => d.deviceId === peerA));
+        relayState.truncateTrees = false;
+
+        // Partial failure + best-effort removeDirSafe error handling:
+        // peerB has a symlink trap on disk while removed remotely, AND peerA manifest returns corrupt JSON -> peerB logically pruned without throwing, peerA preserved stale.
+        const peerC = "dddddddddddddddd";
+        seedRemoteDevice(fakeGitHub, "owner/relay", { deviceId: peerC, displayName: "Peer C", rows: [] });
+        relayState.trees.set("tree-c", new Map(relayState.files));
+        relayState.commits.set(relayState.headSha, { sha: relayState.headSha, tree: { sha: "tree-c" }, parents: [] });
+        relayState.baseTreeSha = "tree-c";
+        await viewerEngine.pullRemote();
+
+        await fs.rm(path.join(targetCacheDir, peerC), { recursive: true, force: true });
+        await fs.symlink(dir, path.join(targetCacheDir, peerC));
+        fakeGitHub.deletePrefix("owner/relay", `devices/${peerC}`);
+        relayState.brokenPaths.set(`devices/${peerA}/manifest.json`, "corrupt");
+
+        const partialPull = await viewerEngine.pullRemote();
+        assert.equal(partialPull.ok, false);
+        assert.deepEqual(partialPull.prunedDevices, [peerC]);
+        assert.equal(partialPull.devices[peerA].status, "stale");
+        const finalSummary = await viewerEngine.getSummary({ range: "all" });
+        assert.equal(finalSummary.devices.some((d) => d.deviceId === peerC), false);
+        assert.equal(finalSummary.devices.some((d) => d.deviceId === peerA), true);
+      } finally {
+        await fakeGitHub.close();
+      }
     });
   });
 });

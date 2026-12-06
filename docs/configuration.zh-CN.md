@@ -48,7 +48,7 @@
 | 界面字段 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | **界面语言** | `lang` | `"auto"` | 界面显示语言：**跟随系统**（`auto`）、**English**（`en`）或 **中文**（`zh`）。切换后立即生效并持久化到 `<dataDir>/config.json`。 |
-| **持久设备 ID** | *（只读）* | *（自动）* | 决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。插件优先使用 Magpie `usage-computer.json` 中的设备 ID，其次使用 `<dataDir>/state.json` 中已保存的备用 ID。两者都不可用时，插件会生成并保存由 32 个十六进制字符组成的备用 ID。现有设备 ID 和历史用量无需迁移。 |
+| **持久设备 ID** | *（只读）* | *（自动）* | 决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。插件优先解析 Magpie `usage-computer.json` 中的设备 ID，其次使用 `<dataDir>/state.json` 中已保存的备用 ID（两者都不可用时生成并保存 32 个十六进制字符的备用 ID）。只要本机向某个中继目标上报过快照（记录在 `state.json` 的 `pushedTargets[<target>].deviceId`），即使后续新生成或变更了 `usage-computer.json`，后续推送仍会自动锁定（pin）到最初上报的设备 ID，同时在 `status`、`devices audit` 与 `doctor` 中提示身份不一致。现有设备 ID 和历史用量无需迁移。 |
 | **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
 | **排除转发请求** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
 | **自动同步间隔** | `autoSyncIntervalMin` | `3` | 可选 **手动**、**3 分钟**、**15 分钟**、**30 分钟**或 **60 分钟**。详见[定时同步](#定时同步)。 |
@@ -135,4 +135,8 @@
   - **轮换**：在 GitHub 生成新的 Fine-grained PAT，粘贴到 **同步仓库** 的 **GitHub Fine-grained PAT** 输入框，点击 **测试连接** 再点击 **保存并同步**（或更新 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 并重启 Magpie）。
   - **清除**：在 **同步仓库** 中点击 **清除令牌**，再点击 **保存并同步** 以删除 `<dataDir>/credentials.json`。若令牌来自 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`，请取消该环境变量并重启 Magpie。
 - **设备名显示为主机名或设备 ID**：在 **设置 → 常规 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
+- **早期版本产生的重复设备条目（清理旧设备 ID）**：旧版本中，如果机器曾先以备用 ID 上报，随后创建或更新了 `usage-computer.json`，可能在同一仓库中留下同一个主机的两个 `<prefix>/<device-id>/` 目录。新版插件已按中继目标自动锁定上报身份，并在远端目录被删除后自动清理所有客户端的本地缓存：
+  1. 运行 `magpie-multi-usage devices audit --fetch`（必要时结合 `magpie-multi-usage status` 或 `doctor`）识别当前活跃/锁定的设备 ID 与存在重叠日期的重复旧 ID。
+  2. 仅从你的专用私有 GitHub 中继仓库中删除不需要的旧 `<prefix>/<device-id>/` 目录（务必保留当前正在上报的目录）。
+  3. 在各台客户端运行一次 `magpie-multi-usage sync --pull-only`（或在面板中点击刷新）：当完整树枚举确认远端目录已删除时，客户端会自动清理 `remote-cache` 中的对应设备目录，不再残留幽灵数据。
 - **重置插件本地数据**：删除 `<dataDir>`（POSIX 默认 `~/.local/share/magpie-multi-usage`，Windows 默认 `%LOCALAPPDATA%\magpie-multi-usage`）。Magpie 自身在 `~/.config/magpie` 中的数据不受影响，下次打开会自动重新拉取。

@@ -1093,4 +1093,104 @@ describe("github-store failpoint matrix", () => {
       await fake.close();
     }
   });
+
+  it("enumerates device IDs authoritatively from Git trees and fails closed on truncation or invalid payloads", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/multi-prefix": { private: true, defaultBranch: "main" },
+        "owner/empty-repo": { private: true, empty: true, defaultBranch: "main" },
+        "owner/missing-branch": { private: true, branchExists: false, defaultBranch: "main" },
+        "owner/truncated": { private: true, truncateTrees: true, defaultBranch: "main" },
+        "owner/file-prefix": { private: true, defaultBranch: "main" },
+      },
+    });
+    fake.seedFile("owner/multi-prefix", "team/sub/devices/aaaaaaaaaaaaaaaa/manifest.json", { schemaVersion: 1 });
+    fake.seedFile("owner/multi-prefix", "team/sub/devices/bbbbbbbbbbbbbbbb/manifest.json", { schemaVersion: 1 });
+    fake.seedFile("owner/multi-prefix", "team/sub/devices/README.md", "note");
+    fake.seedFile("owner/file-prefix", "devices", "not-a-directory");
+    fake.seedFile("owner/truncated", "devices/cccccccccccccccc/manifest.json", { schemaVersion: 1 });
+
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({
+        repo: "owner/multi-prefix",
+        prefix: "team/sub/devices",
+        token: TOKEN,
+        apiBaseUrl,
+      });
+      const res = await store.listAuthoritativeDeviceIds();
+      assert.equal(res.authoritative, true);
+      assert.equal(res.emptyRepo, false);
+      assert.deepEqual(res.deviceIds, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]);
+
+      const absentPrefix = createGitHubRelayStore({
+        repo: "owner/multi-prefix",
+        prefix: "other/missing",
+        token: TOKEN,
+        apiBaseUrl,
+      });
+      const emptyPrefixRes = await absentPrefix.listAuthoritativeDeviceIds();
+      assert.equal(emptyPrefixRes.authoritative, true);
+      assert.deepEqual(emptyPrefixRes.deviceIds, []);
+
+      const emptyStore = createGitHubRelayStore({ repo: "owner/empty-repo", token: TOKEN, apiBaseUrl });
+      const emptyRes = await emptyStore.listAuthoritativeDeviceIds();
+      assert.equal(emptyRes.authoritative, false);
+      assert.equal(emptyRes.emptyRepo, true);
+      assert.deepEqual(emptyRes.deviceIds, []);
+
+      const missingBranch = createGitHubRelayStore({ repo: "owner/missing-branch", token: TOKEN, apiBaseUrl });
+      await assert.rejects(
+        () => missingBranch.listAuthoritativeDeviceIds(),
+        { code: "BRANCH_NOT_FOUND" },
+      );
+
+      const filePrefix = createGitHubRelayStore({ repo: "owner/file-prefix", prefix: "devices", token: TOKEN, apiBaseUrl });
+      await assert.rejects(
+        () => filePrefix.listAuthoritativeDeviceIds(),
+        { code: "GITHUB_INVALID_PREFIX_TARGET" },
+      );
+
+      const truncatedStore = createGitHubRelayStore({ repo: "owner/truncated", prefix: "devices", token: TOKEN, apiBaseUrl });
+      await assert.rejects(
+        () => truncatedStore.listAuthoritativeDeviceIds(),
+        { code: "GITHUB_TREE_TRUNCATED" },
+      );
+    } finally {
+      await fake.close();
+    }
+
+    let badRefMode = "missing-sha";
+    const scripted = createScriptedGitHub((op) => {
+      if (op.path === "/repos/owner/bad") {
+        return { status: 200, body: repoMetadata() };
+      }
+      if (op.path === "/repos/owner/bad/git/ref/heads/main") {
+        return badRefMode === "missing-sha"
+          ? { status: 200, body: { object: {} } }
+          : { status: 200, body: { object: { sha: "commit-1" } } };
+      }
+      if (op.path === "/repos/owner/bad/git/commits/commit-1") {
+        return badRefMode === "missing-tree"
+          ? { status: 200, body: { tree: {} } }
+          : { status: 200, body: { tree: { sha: "tree-1" } } };
+      }
+      if (op.path === "/repos/owner/bad/git/trees/tree-1") {
+        return { status: 200, body: { truncated: false, tree: "not-array" } };
+      }
+      return { status: 404, body: {} };
+    });
+    const badBase = await scripted.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/bad", token: TOKEN, apiBaseUrl: badBase });
+      await assert.rejects(() => store.listAuthoritativeDeviceIds(), { code: "GITHUB_INVALID_PAYLOAD" });
+      badRefMode = "missing-tree";
+      await assert.rejects(() => store.listAuthoritativeDeviceIds(), { code: "GITHUB_INVALID_PAYLOAD" });
+      badRefMode = "bad-tree";
+      await assert.rejects(() => store.listAuthoritativeDeviceIds(), { code: "GITHUB_INVALID_PAYLOAD" });
+    } finally {
+      await scripted.close();
+    }
+  });
 });

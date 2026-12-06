@@ -29,6 +29,7 @@ export function createFakeGitHubServer({
       conflictOnce: Boolean(config.conflictOnce),
       conflictTriggered: false,
       flipPublicBeforeRefPatch: Boolean(config.flipPublicBeforeRefPatch),
+      truncateTrees: Boolean(config.truncateTrees),
       omitInlineContentForPaths: new Set(config.omitInlineContentForPaths || []),
       brokenPaths: new Map(),
       files: new Map(),
@@ -64,6 +65,69 @@ export function createFakeGitHubServer({
       currentBaseTree.set(repoPath, fileEntry);
     }
     return { sha: blobSha, etag };
+  }
+
+  function deletePrefix(fullName, prefixPath) {
+    const state = repoStates.get(fullName);
+    if (!state) {
+      throw new Error(`Unknown fake repo: ${fullName}`);
+    }
+    const clean = String(prefixPath || "").replace(/^\/+|\/+$/g, "");
+    const prefixWithSlash = `${clean}/`;
+    const nextFiles = new Map();
+    for (const [k, v] of state.files.entries()) {
+      if (k !== clean && !k.startsWith(prefixWithSlash)) {
+        nextFiles.set(k, v);
+      }
+    }
+    const newTreeSha = sha1(JSON.stringify(Array.from(nextFiles.entries())));
+    state.trees.set(newTreeSha, nextFiles);
+    const newCommitSha = sha1(`delete:${state.headSha}:${clean}:${newTreeSha}`);
+    state.commits.set(newCommitSha, {
+      sha: newCommitSha,
+      tree: { sha: newTreeSha },
+      parents: [{ sha: state.headSha }],
+    });
+    state.headSha = newCommitSha;
+    state.baseTreeSha = newTreeSha;
+    state.files = nextFiles;
+    return newCommitSha;
+  }
+
+  function listTreeLevel(state, requestedSha) {
+    for (const [rootTreeSha, filesMap] of state.trees.entries()) {
+      const folders = new Map([["", new Map()]]);
+      for (const [filePath, fileEntry] of filesMap.entries()) {
+        const parts = filePath.split("/").filter(Boolean);
+        for (let depth = 0; depth < parts.length; depth += 1) {
+          const parentPrefix = parts.slice(0, depth).join("/");
+          const childName = parts[depth];
+          if (!folders.has(parentPrefix)) {
+            folders.set(parentPrefix, new Map());
+          }
+          const bucket = folders.get(parentPrefix);
+          if (depth === parts.length - 1) {
+            bucket.set(childName, { path: childName, type: "blob", sha: fileEntry.sha });
+          } else {
+            const childPrefix = parentPrefix ? `${parentPrefix}/${childName}` : childName;
+            bucket.set(childName, {
+              path: childName,
+              type: "tree",
+              sha: sha1(`sub:${rootTreeSha}:${childPrefix}`),
+            });
+          }
+        }
+      }
+      if (requestedSha === rootTreeSha) {
+        return Array.from(folders.get("").values());
+      }
+      for (const [folderPrefix, bucket] of folders.entries()) {
+        if (folderPrefix && sha1(`sub:${rootTreeSha}:${folderPrefix}`) === requestedSha) {
+          return Array.from(bucket.values());
+        }
+      }
+    }
+    return null;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -177,6 +241,23 @@ export function createFakeGitHubServer({
         sha: blobSha,
         encoding: "base64",
         content: Buffer.from(text, "utf8").toString("base64"),
+      }));
+      return;
+    }
+
+    // Git Data API: GET /git/trees/:sha
+    if (req.method === "GET" && rest.startsWith("git/trees/")) {
+      const treeSha = decodeURIComponent(rest.slice("git/trees/".length));
+      const entries = listTreeLevel(state, treeSha);
+      if (!entries) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: "Tree not found" }));
+        return;
+      }
+      res.end(JSON.stringify({
+        sha: treeSha,
+        tree: entries,
+        truncated: Boolean(state.truncateTrees),
       }));
       return;
     }
@@ -347,6 +428,7 @@ export function createFakeGitHubServer({
     operations,
     ensureRepo,
     seedFile,
+    deletePrefix,
     async listen() {
       await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
       return `http://127.0.0.1:${server.address().port}`;

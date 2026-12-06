@@ -89,6 +89,7 @@ Only aggregate counters (`calls`, `errors`, `excludedForwarded`, `input`, `outpu
 - **`PUBLIC_REPO_REFUSED`**: the configured repository is public; switch to a dedicated private one.
 - **`BRANCH_NOT_FOUND` on Test connection**: the configured custom branch does not exist yet (or the repository is empty and a non-default branch was specified); leave **Branch** blank to use the repository's default branch, or create the custom branch on GitHub first.
 - **Device name shows the hostname**: set a friendly name in **Settings → Device display name**, then save and sync.
+- **Duplicate device entries for one host**: Current versions pin each target to its first published device ID and automatically clean up local caches when you remove an old folder from GitHub. See [Configuration Guide · Troubleshooting](docs/configuration.md#6-troubleshooting) for the 3-step cleanup workflow.
 - **Want to reset local plugin state**: remove `<dataDir>` (default `~/.local/share/magpie-multi-usage`); Magpie's own data is untouched and re-ingests cleanly on next open.
 
 See [Configuration Guide · Troubleshooting](docs/configuration.md#6-troubleshooting) for additional setup and token troubleshooting.

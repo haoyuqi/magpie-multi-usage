@@ -436,6 +436,24 @@ export function createGitHubRelayStore({
     return decodeBase64Json(blob?.content, label);
   }
 
+  async function fetchTreeEntries(treeSha) {
+    const payload = await requestJsonOrThrow(
+      "GET",
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/git/trees/${encodeURIComponent(treeSha)}`,
+      { label: `tree ${treeSha}` },
+    );
+    if (payload?.truncated === true) {
+      throw new GitHubStoreError(
+        "GITHUB_TREE_TRUNCATED",
+        "GitHub tree response was truncated; refusing authoritative cache pruning.",
+      );
+    }
+    if (payload?.truncated !== false || !Array.isArray(payload.tree)) {
+      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Git tree response was malformed.");
+    }
+    return payload.tree;
+  }
+
   async function decodeContentsEnvelope(envelope, label) {
     if (typeof envelope?.content === "string" && envelope.content.trim() !== "") {
       return decodeBase64Json(envelope.content, label);
@@ -706,6 +724,84 @@ export function createGitHubRelayStore({
         .sort();
 
       return { deviceIds, target };
+    },
+
+    /**
+     * Authoritatively enumerate device directories under <prefix>/ by walking
+     * ref -> commit -> prefix subtree without recursive tree truncation.
+     */
+    async listAuthoritativeDeviceIds({ verified } = {}) {
+      const target = verified || await verifyPrivateRepo({ requirePush: false });
+      const repoApiBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
+      const refRes = await request("GET", `${repoApiBase}/git/ref/heads/${encodeRepoPath(target.branch)}`);
+      if (isEmptyRepoResponse(refRes.status, refRes.text)) {
+        return {
+          authoritative: false,
+          emptyRepo: true,
+          headCommitSha: null,
+          deviceIds: [],
+          target,
+        };
+      }
+      if (refRes.status === 404) {
+        throw new GitHubStoreError(
+          "BRANCH_NOT_FOUND",
+          `Branch "${target.branch}" does not exist in "${target.repo}".`,
+          { status: 404 },
+        );
+      }
+
+      const refPayload = parseJsonResponseOrThrow(refRes, "git ref");
+      const headCommitSha = refPayload?.object?.sha;
+      if (typeof headCommitSha !== "string" || !headCommitSha) {
+        throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Branch reference response is missing head SHA.");
+      }
+
+      const commitPayload = await requestJsonOrThrow(
+        "GET",
+        `${repoApiBase}/git/commits/${encodeURIComponent(headCommitSha)}`,
+        { label: `commit ${headCommitSha}` },
+      );
+      let treeSha = commitPayload?.tree?.sha;
+      if (typeof treeSha !== "string" || !treeSha) {
+        throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Head commit response is missing tree SHA.");
+      }
+
+      const segments = normalizedPrefix.split("/").filter(Boolean);
+      for (const segment of segments) {
+        const entries = await fetchTreeEntries(treeSha);
+        const match = entries.find((entry) => entry && entry.path === segment);
+        if (!match) {
+          return {
+            authoritative: true,
+            emptyRepo: false,
+            headCommitSha,
+            deviceIds: [],
+            target,
+          };
+        }
+        if (match.type !== "tree" || typeof match.sha !== "string" || !match.sha) {
+          throw new GitHubStoreError(
+            "GITHUB_INVALID_PREFIX_TARGET",
+            `Configured prefix "${normalizedPrefix}" resolved to a file rather than a directory.`,
+          );
+        }
+        treeSha = match.sha;
+      }
+
+      const prefixEntries = await fetchTreeEntries(treeSha);
+      const deviceIds = prefixEntries
+        .filter((entry) => entry && entry.type === "tree" && typeof entry.path === "string" && DEVICE_ID_PATTERN.test(entry.path))
+        .map((entry) => entry.path)
+        .sort();
+
+      return {
+        authoritative: true,
+        emptyRepo: false,
+        headCommitSha,
+        deviceIds,
+        target,
+      };
     },
 
     async fetchDeviceManifest(deviceId, { etag = null, verified } = {}) {
