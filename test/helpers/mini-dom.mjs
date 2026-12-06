@@ -411,7 +411,13 @@ export function createDom(html) {
 
 export function createWindow(document) {
   const window = {
-    location: { search: "" },
+    location: {
+      pathname: "/",
+      search: "",
+      hash: "",
+      replace() {},
+      reload() {},
+    },
     __MULTI_USAGE_TOKEN__: "offline-page-test-token",
     document,
   };

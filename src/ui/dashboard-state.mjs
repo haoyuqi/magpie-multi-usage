@@ -7,7 +7,52 @@
 
 import { summarySelectionKey } from "./view-model.mjs";
 
+export const SESSION_REAUTH_PARAM = "_reauth";
+export const SESSION_REAUTH_COOLDOWN_MS = 15_000;
+
 const SUMMARY_DEVICE_FIELDS = ["deviceId", "displayName", "status", "isLocal"];
+
+export function isSessionExpiredResponse(status, data) {
+  return status === 401 && (data?.code === "SESSION_EXPIRED" || data?.error === "Unauthorized");
+}
+
+/**
+ * Plan recovery for a local 401 session-expiry response without touching
+ * sessionStorage, localStorage, or history.replaceState (all of which throw
+ * inside sandbox="allow-scripts" opaque-origin iframes).
+ */
+export function planSessionRecovery({
+  search = "",
+  nowMs = Date.now(),
+  cooldownMs = SESSION_REAUTH_COOLDOWN_MS,
+  alreadyReloading = false,
+  allowReload = true,
+} = {}) {
+  if (!allowReload) {
+    return { action: "manual" };
+  }
+  if (alreadyReloading) {
+    return { action: "pending" };
+  }
+  const params = new URLSearchParams(search || "");
+  const rawPrev = params.get(SESSION_REAUTH_PARAM);
+  if (rawPrev !== null && /^\d+$/.test(rawPrev)) {
+    const prevMs = Number(rawPrev);
+    if (Number.isSafeInteger(prevMs) && nowMs >= prevMs && nowMs - prevMs < cooldownMs) {
+      return { action: "exhausted" };
+    }
+  }
+  params.set(SESSION_REAUTH_PARAM, String(Math.max(0, Math.floor(nowMs))));
+  return {
+    action: "reload",
+    nextSearch: `?${params.toString()}`,
+  };
+}
+
+export function buildSessionReloadTarget(location, nextSearch = "") {
+  const { pathname = "/", hash = "" } = location || {};
+  return `${pathname || "./"}${nextSearch || ""}${hash || ""}`;
+}
 
 export function formatDayInTimeZone(value, timeZone) {
   const date = value instanceof Date ? value : new Date(value);

@@ -248,7 +248,7 @@ export async function startHttpServer({
 
     const presentedToken = req.headers?.[TOKEN_HEADER];
     if (!timingSafeEqualString(presentedToken, sessionToken)) {
-      sendJson(res, 401, { error: "Unauthorized" }, corsHeaders);
+      sendJson(res, 401, { error: "Unauthorized", code: "SESSION_EXPIRED" }, corsHeaders);
       return;
     }
 
