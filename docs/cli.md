@@ -99,7 +99,7 @@ magpie-multi-usage sync --pull-only [--if-stale]
 Notes:
 - `--local-only`, `--push-only`, and `--pull-only` are mutually exclusive (combining them exits `2`).
 - Invalid combinations (`--local-only` with `--if-stale` or `--force`, `--push-only` with `--if-stale`, `--pull-only` with `--force`) are rejected with exit `2`.
-- `--pull-only` performs zero local Magpie ingestion; with `--if-stale`, it skips without remote requests when still within `autoSyncIntervalMin`, in Manual mode (`0`), or unconfigured.
+- `--pull-only` performs zero local Magpie ingestion. With `--if-stale`, it uses the active relay's own `autoSyncIntervalMin` cooldown and skips remote requests while fresh, in Manual mode (`0`), or when unconfigured. CLI and dashboard pulls sharing a data directory are serialized.
 
 ### `test` (read-only)
 

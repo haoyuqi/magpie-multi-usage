@@ -444,7 +444,7 @@ async function inspectLockArtifacts(
     platform = process.platform,
     killImpl = process.kill,
     readdirImpl = fs.readdir,
-    lockPrefixes = [".sync.lock", ".config.lock"],
+    lockPrefixes = [".sync.lock", ".config.lock", ".pull.lock"],
   } = {},
 ) {
   let entries = [];
@@ -737,15 +737,16 @@ export async function runCli(argv, deps = {}) {
             throw new CliError(1, stateRead.code, "Failed to read state.json.");
           }
           const state = stateRead.value ?? {};
-          const decision = getAutoPullDecision({ config, state, nowMs: now() });
+          const decision = getAutoPullDecision({ config, state, env, nowMs: now() });
           if (!decision.due) {
             const payload = { ok: true, mode: "pull-only", pull: { ok: true, skipped: true, reason: decision.reason } };
             emitResult(flags, true, payload, `Pull skipped (${decision.reason}).`);
             return finishSync(0);
           }
-          const pull = await engine.pullRemote({ automatic: true });
+          const pull = await engine.pullRemote({ automatic: true, ifStale: true });
           const pullOk = Boolean(pull.ok);
-          emitResult(flags, pullOk, { ok: pullOk, mode: "pull-only", pull }, pullOk ? "Pull complete." : `Pull failed: ${formatFailure(pull, "PULL_FAILED").message}`);
+          const message = pull.skipped ? `Pull skipped (${pull.reason}).` : "Pull complete.";
+          emitResult(flags, pullOk, { ok: pullOk, mode: "pull-only", pull }, pullOk ? message : `Pull failed: ${formatFailure(pull, "PULL_FAILED").message}`);
           return finishSync(pullOk ? 0 : 1);
         }
         const pull = await engine.pullRemote();

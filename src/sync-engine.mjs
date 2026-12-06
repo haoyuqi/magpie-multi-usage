@@ -69,7 +69,7 @@ function buildTargetKey({ repoId, repo, branch, prefix }, apiBaseUrl) {
   return sha256Hex(`${idPart}|${branch || ""}|${prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
 
-function buildConfigScopeKey(config, apiBaseUrl) {
+export function buildConfigScopeKey(config, apiBaseUrl) {
   const basePart = apiBaseForScopeKeys(apiBaseUrl);
   return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
@@ -165,17 +165,23 @@ async function readCachedDeviceDirs(targetCacheDir) {
   }
 }
 
-export function getAutoPullDecision({ config = {}, state = {}, nowMs = Date.now() } = {}) {
+function buildPullActivityScope(config, env, apiBaseUrl) {
+  try {
+    return buildConfigScopeKey(config, resolveGitHubApiBaseUrl(env, apiBaseUrl));
+  } catch {
+    return buildConfigScopeKey(config, "invalid-relay-api-base");
+  }
+}
+
+export function getAutoPullDecision({ config = {}, state = {}, env, apiBaseUrl, nowMs = Date.now() } = {}) {
   if (!config.repo) {
     return { due: false, reason: "not_configured" };
   }
   if (config.autoSyncIntervalMin === 0) {
     return { due: false, reason: "manual_sync" };
   }
-  const lastActivityMs = Math.max(
-    parseIsoTimestampMs(state.lastPullAt),
-    parseIsoTimestampMs(state.lastPullAttemptAt),
-  );
+  const scopeKey = buildPullActivityScope(config, env, apiBaseUrl);
+  const lastActivityMs = parseIsoTimestampMs(state.pullActivityByScope?.[scopeKey]);
   const intervalMs = config.autoSyncIntervalMin * 60_000;
   if (lastActivityMs > 0 && nowMs >= lastActivityMs && nowMs - lastActivityMs < intervalMs) {
     return { due: false, reason: "fresh" };
@@ -303,8 +309,10 @@ export function createSyncEngine({
   let ingestInFlight = null;
   let pushInFlight = null;
   let pullInFlight = null;
+  let pullCanSkip = false;
   let lastDebouncedPushMs = 0;
-  let lastScheduledSyncMs = null;
+  let lastScheduledPushMs = null;
+  let lastScheduledPullMs = null;
   let scheduledSyncInFlight = null;
   let explicitRefreshInFlight = null;
   let localSyncStatus = {
@@ -844,12 +852,34 @@ export function createSyncEngine({
     }
   }
 
-  async function runPullRemote({ automatic = false } = {}) {
-    const startMs = Date.now();
+  async function runPullRemote({ automatic = false, ifStale = false } = {}) {
     await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
+    }
+    if (!config.repo) {
+      return { ok: true, skipped: true, reason: "not_configured", devices: {} };
+    }
+    return withFileLock(paths.pullLockFile, async () => {
+      await verifyPluginStorage();
+      const current = await loadConfig(resolvedDataDir, { defaults });
+      return pullLocked(current, { automatic, ifStale });
+    });
+  }
+
+  async function pullLocked(config, { automatic, ifStale }) {
+    const startMs = Date.now();
+    if (automatic && config.autoSyncIntervalMin === 0) {
+      return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
+    }
+    const activityScope = buildPullActivityScope(config, env, apiBaseUrl);
+    if (ifStale) {
+      const state = await readStateStrict(paths.stateFile);
+      const decision = getAutoPullDecision({ config, state, env, apiBaseUrl, nowMs: now() });
+      if (!decision.due) {
+        return { ok: true, skipped: true, reason: decision.reason, devices: {} };
+      }
     }
     // Relay validation precedes identity resolution: identity falls back to
     // state.json for a persistent device id, and a corrupt state file there
@@ -867,6 +897,7 @@ export function createSyncEngine({
           ...prev,
           lastPullAttemptAt: attemptIso,
           lastPullError: safeMessage,
+          pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
         }));
       } catch (stateError) {
         // A failed state write must not mask the typed relay failure.
@@ -949,6 +980,7 @@ export function createSyncEngine({
           : {}),
         lastPullAttemptAt: attemptIso,
         lastPullError: safeMessage,
+        pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
       }));
       activeLogger.error("pull.failed", {
         code: error?.code || "REMOTE_LIST_FAILED",
@@ -1044,6 +1076,7 @@ export function createSyncEngine({
       },
       lastPullAt: attemptIso,
       lastPullError: hadFailure ? "One or more remote devices failed to refresh." : null,
+      pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
     }));
 
     for (const removedId of prunedDevices) {
@@ -1143,12 +1176,17 @@ export function createSyncEngine({
     await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     const tickMs = now();
-    lastScheduledSyncMs ??= tickMs;
+    lastScheduledPushMs ??= tickMs;
+    lastScheduledPullMs ??= tickMs;
     if (!config.repo || config.autoSyncIntervalMin === 0) {
-      lastScheduledSyncMs = tickMs;
+      lastScheduledPushMs = tickMs;
+      lastScheduledPullMs = tickMs;
       return;
     }
-    const due = !explicitRefreshInFlight && tickMs - lastScheduledSyncMs >= config.autoSyncIntervalMin * 60_000;
+    const intervalMs = config.autoSyncIntervalMin * 60_000;
+    const pullDue = tickMs - lastScheduledPullMs >= intervalMs;
+    const pushDue = config.pushEnabled && tickMs - lastScheduledPushMs >= intervalMs;
+    const due = !explicitRefreshInFlight && (pullDue || pushDue);
     activeLogger.debug("scheduled.tick", {
       intervalMin: config.autoSyncIntervalMin,
       due,
@@ -1157,9 +1195,16 @@ export function createSyncEngine({
       return;
     }
 
-    lastScheduledSyncMs = tickMs;
-    const operations = [engine.pullRemote({ automatic: true })];
-    if (config.pushEnabled) {
+    const operations = [];
+    if (pullDue) {
+      operations.push(engine.pullRemote({ automatic: true, ifStale: true }).then((result) => {
+        if (result.reason !== "fresh") {
+          lastScheduledPullMs = tickMs;
+        }
+      }));
+    }
+    if (pushDue) {
+      lastScheduledPushMs = tickMs;
       const options = { force: true, automatic: true };
       operations.push(engine.pushLocal(options).then((result) => {
         // A request-triggered push may still be checking its cooldown.
@@ -1183,15 +1228,7 @@ export function createSyncEngine({
     if (pull) {
       pullResult = await engine.pullRemote();
     } else if (pullIfStale) {
-      const config = await loadConfig(resolvedDataDir, { defaults });
-      const state = await readStateStrict(paths.stateFile);
-      const decision = getAutoPullDecision({ config, state, nowMs: now() });
-      if (!decision.due) {
-        pullResult = { ok: true, skipped: true, reason: decision.reason };
-      } else {
-        pullResult = await engine.pullRemote({ automatic: true });
-        lastScheduledSyncMs = now();
-      }
+      pullResult = await engine.pullRemote({ automatic: true, ifStale: true });
     } else {
       pullResult = { ok: true, skipped: true };
     }
@@ -1242,9 +1279,12 @@ export function createSyncEngine({
 
     pullRemote(options = {}) {
       if (!pullInFlight) {
+        pullCanSkip = Boolean(options.ifStale || options.automatic);
         pullInFlight = runPullRemote(options).finally(() => {
           pullInFlight = null;
         });
+      } else if (pullCanSkip && !options.ifStale && !options.automatic) {
+        return pullInFlight.then((result) => result.skipped ? engine.pullRemote(options) : result);
       }
       return pullInFlight;
     },

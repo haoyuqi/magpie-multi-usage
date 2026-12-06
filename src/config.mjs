@@ -174,6 +174,7 @@ export function getConfigPaths(dataDir) {
     stateFile: path.join(root, "state.json"),
     configLockFile: path.join(root, ".config.lock"),
     syncLockFile: path.join(root, ".sync.lock"),
+    pullLockFile: path.join(root, ".pull.lock"),
     localMonthsDir: path.join(root, "local-months"),
     localRowIndexFile: path.join(root, "local-row-index.json"),
     remoteCacheDir: path.join(root, "remote-cache"),

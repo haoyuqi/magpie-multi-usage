@@ -70,6 +70,7 @@ All plugin-owned files live inside `<dataDir>` strictly outside `~/.config/magpi
 - `<dataDir>/state.json` (`0600`): fallback persistent device ID, local feed cursor, target-scoped push state, and remote sync metadata/ETags.
 - `<dataDir>/.config.lock` (`0600`): cooperative cross-process lockfile serializing `config.json` + `credentials.json` transactions between CLI `config` commands and `POST /api/config`.
 - `<dataDir>/.sync.lock` (`0600`): cooperative cross-process lockfile serializing ledger and state writes.
+- `<dataDir>/.pull.lock` (`0600`): cooperative cross-process lockfile spanning remote enumeration, cache commit, and pruning. `state.json` tracks automatic pull freshness in `pullActivityByScope`.
 - `<dataDir>/logs/plugin.jsonl` (`0600`), `.1..N` (`0600`), `.owner` (`0600`), `.lock` (`0600`): structured diagnostic JSONL logs, rotated archives, target ownership binding, and log lockfile (created only once logging is enabled via `logLevel` or `MAGPIE_MULTI_USAGE_LOG_LEVEL`; overrideable via `MAGPIE_MULTI_USAGE_LOG_FILE`).
 - `<dataDir>/local-months/<YYYY-MM>.json` (`0600`): sanitized local ledger partitions keyed by Magpie row ID.
 - `<dataDir>/local-row-index.json` (`0600`): compact `rowId -> YYYY-MM` index for tombstone deletions (auto-rebuilt if missing).

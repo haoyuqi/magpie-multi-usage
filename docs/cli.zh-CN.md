@@ -99,7 +99,7 @@ magpie-multi-usage sync --pull-only [--if-stale]
 说明：
 - `--local-only`、`--push-only`、`--pull-only` 相互排斥，同时指定多个返回退出码 `2`。
 - 非法组合（如 `--local-only` 搭配 `--if-stale` 或 `--force`、`--push-only` 搭配 `--if-stale`、`--pull-only` 搭配 `--force`）均以退出码 `2` 拒绝。
-- `--pull-only` 不读取本机 Magpie 网关；搭配 `--if-stale` 时若仍在 `autoSyncIntervalMin` 内、处于手动模式（`0`）或未配置仓库，则直接跳过而不发起 GitHub 请求。
+- `--pull-only` 不读取本机 Magpie 网关。搭配 `--if-stale` 时按当前中继独立计算 `autoSyncIntervalMin`，仍在间隔内、处于手动模式（`0`）或未配置仓库时跳过 GitHub 请求。共用数据目录的 CLI 和仪表盘拉取会依次执行。
 
 ### `test`（只读）
 
