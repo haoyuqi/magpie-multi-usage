@@ -4,19 +4,19 @@
 
 [← Back to README](../README.md) · [Configuration Guide →](configuration.md)
 
-The `magpie-multi-usage` CLI provides headless configuration, relay testing, syncing, usage reporting, device identity auditing, and read-only diagnostics without requiring the web UI. It shares the same isolated data directory (`<dataDir>`), cross-process locks, and strict Magpie boundaries as the plugin service and gateway hooks.
+The `magpie-multi-usage` CLI provides headless configuration, relay testing, syncing, usage reporting, device identity auditing, log inspection, and read-only diagnostics without requiring the web UI. It shares the same isolated [data directory (`<dataDir>`)](configuration.md#data-directory-datadir), cross-process locks, and strict Magpie boundaries as the plugin service and gateway hooks.
 
 ## 1. Invocation
 
-Run through any of the following forms using Node 22+ or Bun:
+Run with Node 22+ or Bun:
 
 ```bash
-# Installed globally or linked on PATH
-magpie-multi-usage <command> [options]
-
-# Or invoke the bundled executable directly
+# Directly from a cloned or installed plugin directory
 node /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
 bun /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
+
+# Or via the linked binary when available on PATH
+magpie-multi-usage <command> [options]
 ```
 
 Print built-in help or version information at any time:
@@ -56,6 +56,17 @@ magpie-multi-usage --version
 | `3` | Findings present on `devices audit --fail-on-findings`, or `doctor` reported any `fail` check (or any `warn` check when `--strict` is set). |
 
 ## 3. Commands
+
+| Command | Mode | Purpose |
+| --- | --- | --- |
+| `status` | Read-only | Inspect config summary, logging config, device identity, sync timestamps, and daemon health |
+| `sync` | Mutating | Pull local Magpie usage, publish snapshots, and/or pull remote devices |
+| `test` | Read-only | Verify private repository visibility, branch reachability, and token permissions |
+| `summary` | Read-only unless `--local-sync` | Show combined and per-device token usage summaries |
+| `config` | Read-only (`get`) / Mutating (`set`, `set-token`, `clear-token`) | Read or update `config.json` and `0600` `credentials.json` |
+| `devices` | Read-only | List devices or audit identity splits and overlapping ledgers |
+| `logs` | Read-only unless `--clear` | View, filter, tail, or clear structured JSONL logs |
+| `doctor` | Read-only | Run storage, permission, lock, logging, and health diagnostics |
 
 ### `status` (read-only)
 
@@ -246,6 +257,14 @@ magpie-multi-usage sync --if-stale
 
 ```bash
 magpie-multi-usage doctor --strict --json
+```
+
+### Diagnostic logging
+
+```bash
+magpie-multi-usage config set logLevel debug
+magpie-multi-usage logs --follow
+magpie-multi-usage logs --clear
 ```
 
 ## 5. Security & isolation boundaries
