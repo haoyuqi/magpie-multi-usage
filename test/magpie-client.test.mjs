@@ -37,6 +37,27 @@ async function withFakeServer(handler, fn) {
 }
 
 describe("magpie-client", () => {
+  it("rejects an untrusted ledger directory before looking up rows or creating a lock", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const unrelated = path.join(dir, "unrelated");
+      await fs.mkdir(dataDir, { mode: 0o700 });
+      await fs.mkdir(unrelated, { mode: 0o700 });
+      await fs.symlink(unrelated, getConfigPaths(dataDir).localMonthsDir, process.platform === "win32" ? "junction" : "dir");
+
+      await assert.rejects(listLocalMonths(dataDir), { code: "INSECURE_PATH" });
+      await assert.rejects(loadLocalMonthRows(dataDir, "2026-10"), { code: "LOCAL_LEDGER_READ_ERROR" });
+      await assert.rejects(syncLocalLedger({
+        dataDir,
+        baseUrl: "http://127.0.0.1:3425",
+        fetchImpl: () => assert.fail("Unsafe ledger must be rejected before the gateway request"),
+      }), { code: "INSECURE_PATH" });
+      assert.deepEqual(await fs.readdir(dataDir), ["local-months"]);
+      assert.deepEqual(await fs.readdir(unrelated), []);
+    });
+  });
+
   it("resolves loopback gateway URL from MAGPIE_ADDR, settings.json, or default port", async () => {
     await withTempDir(async (dir) => {
       const magpieDir = path.join(dir, "magpie");
@@ -662,7 +683,7 @@ describe("magpie-client", () => {
       // A local-months path that is a file (not a directory) is a hard read failure.
       await fs.rm(paths.localMonthsDir, { recursive: true, force: true });
       await fs.writeFile(paths.localMonthsDir, "not a directory", "utf8");
-      await assert.rejects(() => listLocalMonths(dataDir), (err) => err.code === "ENOTDIR");
+      await assert.rejects(() => listLocalMonths(dataDir), { code: "INSECURE_PATH" });
     });
   });
 

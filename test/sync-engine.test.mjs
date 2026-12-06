@@ -1053,6 +1053,39 @@ describe("sync-engine", () => {
       const generationsDir = path.join(deviceDir, "generations");
       const statePath = getConfigPaths(dataDir).stateFile;
 
+      // An untrusted remote generation directory leaves the last committed pointer intact.
+      const originalPointer = await fs.readFile(pointerPath, "utf8");
+      const savedGenerations = path.join(deviceDir, "saved-generations");
+      const unrelatedDir = path.join(await fs.realpath(dir), "unrelated");
+      await fs.mkdir(unrelatedDir, { mode: 0o700 });
+      await fs.rename(generationsDir, savedGenerations);
+      await fs.symlink(unrelatedDir, generationsDir, process.platform === "win32" ? "junction" : "dir");
+      const siblingId = "bbbbbbbbbbbbbbbb";
+      const siblingDir = path.join(remoteRoot, targetKey, siblingId);
+      const siblingGeneration = path.join(siblingDir, "generations", "g_sibling");
+      await fs.mkdir(siblingGeneration, { recursive: true });
+      await fs.writeFile(path.join(siblingDir, "current.json"), JSON.stringify({ generation: "g_sibling" }));
+      await fs.writeFile(path.join(siblingGeneration, "manifest.json"), JSON.stringify({
+        schemaVersion: 1,
+        deviceId: siblingId,
+        displayName: "Healthy sibling",
+        months: {},
+      }));
+      try {
+        const refused = await engine.pullRemote();
+        assert.equal(refused.ok, false);
+        assert.equal(refused.devices["aaaaaaaaaaaaaaaa"].status, "stale");
+        assert.equal(await fs.readFile(pointerPath, "utf8"), originalPointer);
+        assert.deepEqual(await fs.readdir(unrelatedDir), []);
+        const { remoteDevices } = await engine.inspectState({ todayDay: "2026-11-28" });
+        assert.equal(remoteDevices.find(({ deviceId }) => deviceId === "aaaaaaaaaaaaaaaa").status, "error");
+        assert.equal(remoteDevices.find(({ deviceId }) => deviceId === siblingId).verified, true);
+      } finally {
+        await fs.unlink(generationsDir);
+        await fs.rename(savedGenerations, generationsDir);
+        await fs.rm(siblingDir, { recursive: true });
+      }
+
       const statusOf = async () => {
         const summary = await engine.getSummary({ todayDay: "2026-11-28" });
         return summary.devices.find((device) => device.deviceId === "aaaaaaaaaaaaaaaa");
@@ -1161,7 +1194,7 @@ describe("sync-engine", () => {
       // A target cache path that is a file is a hard readdir failure, not an empty cache.
       await fs.rm(path.join(remoteRoot, targetKey), { recursive: true, force: true });
       await fs.writeFile(path.join(remoteRoot, targetKey), "not a directory", "utf8");
-      await assert.rejects(() => engine.getSummary({ todayDay: "2026-11-28" }), (error) => error.code === "ENOTDIR");
+      await assert.rejects(() => engine.getSummary({ todayDay: "2026-11-28" }), { code: "INSECURE_PATH" });
     });
   });
 

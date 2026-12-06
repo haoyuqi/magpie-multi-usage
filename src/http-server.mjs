@@ -250,6 +250,7 @@ export async function startHttpServer({
       resolveEffectiveLogConfig({
         dataDir: effectiveDataDir,
         magpieConfigDir,
+        getKnownHostDirs: syncEngine.getPluginHostDirs,
         defaults,
         env,
       }),
@@ -309,6 +310,8 @@ export async function startHttpServer({
       }
     }
 
+    await syncEngine.verifyPluginStorage?.();
+
     if (method === "GET" && pathname === "/api/summary") {
       const range = searchParams.get("range") || "7d";
       if (!ALLOWED_RANGES.has(range)) {
@@ -358,6 +361,7 @@ export async function startHttpServer({
           afterSave: (nextConfig) => enforceLogRetention({
             dataDir: effectiveDataDir,
             magpieConfigDir,
+            getKnownHostDirs: syncEngine.getPluginHostDirs,
             defaults,
             env,
             maxSizeMb: nextConfig.logMaxSizeMb,
@@ -413,6 +417,7 @@ export async function startHttpServer({
       const resPayload = await readLogEntries({
         dataDir: effectiveDataDir,
         magpieConfigDir,
+        getKnownHostDirs: syncEngine.getPluginHostDirs,
         env,
         limit,
         level,
@@ -427,6 +432,7 @@ export async function startHttpServer({
         const cleared = await clearLogFiles({
           dataDir: effectiveDataDir,
           magpieConfigDir,
+          getKnownHostDirs: syncEngine.getPluginHostDirs,
           env,
         });
         sendJson(res, 200, cleared, corsHeaders);
@@ -619,7 +625,8 @@ export async function startHttpServer({
   } catch (err) {
     if (err?.code !== "EADDRINUSE") {
       logger.error("server.bind_failed", { port: requestedPort, code: err?.code || "BIND_FAILED" });
-      rejectReady(err);
+      // Startup throws before handing ready to a caller, so settle it silently.
+      resolveReady(null);
       throw err;
     }
 

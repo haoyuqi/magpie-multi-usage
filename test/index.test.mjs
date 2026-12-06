@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
+import { DATA_DIR_ENV, MAGPIE_CONFIG_DIR_ENV } from "../src/config.mjs";
 import { DEFAULT_PORT } from "../src/http-server.mjs";
 import { makeTempDir } from "./helpers/temp-dir.mjs";
 
@@ -109,6 +110,31 @@ describe("index.mjs plugin entrypoint", () => {
     });
   });
 
+  it("contains an initial bind failure in the Magpie server entrypoint and allows a clean retry", async () => {
+    await withTempDir(async (dir) => {
+      const input = { directory: path.join(dir, "magpie") };
+      const options = { port: 0, dataDir: path.join(dir, "data") };
+      let failedAttempts = 0;
+      http.Server.prototype.listen = function patchedListen() {
+        failedAttempts += 1;
+        throwBindError("EACCES");
+      };
+      assert.deepEqual(await plugin.server(input, options), {});
+      await flushMicrotasks();
+      assert.equal(failedAttempts, 1);
+
+      http.Server.prototype.listen = originalListen;
+      assert.deepEqual(await plugin.server(input, options), {});
+      const handle = await startPluginServer(input, options);
+      assert.equal(await handle.ready, handle.port);
+      assert.ok(handle.port > 0);
+      assert.equal(handle.server.address().address, "127.0.0.1");
+      await stopPluginServerForTests();
+      assert.equal(handle.server.listening, false);
+      await assert.rejects(fs.stat(input.directory), { code: "ENOENT" });
+    });
+  });
+
   it("serves the Magpie server() entrypoint, reuses an active singleton, and never crashes on startup failures", async () => {
     await withTempDir(async (dir) => {
       const hostileOptions = Object.defineProperty({}, "port", {
@@ -132,7 +158,7 @@ describe("index.mjs plugin entrypoint", () => {
       assert.equal(plugin.id, "magpie-multi-usage");
       assert.equal(typeof plugin.server, "function");
 
-      const handle = await startPluginServer({ directory: dir }, { port: 0, dataDir: dir });
+      const handle = await startPluginServer({ directory: path.join(dir, "magpie") }, { port: 0, dataDir: dir });
       try {
         assert.equal(handle.server.address().address, "127.0.0.1");
         assert.ok(handle.token.length > 0);
@@ -153,6 +179,42 @@ describe("index.mjs plugin entrypoint", () => {
       // stopPluginServerForTests must be a safe no-op with no active handle.
       await stopPluginServerForTests();
     }
+  });
+
+  it("rejects unsafe data roots before starting the service and permits a safe retry", async (t) => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const host = path.join(dir, "host");
+      const configured = path.join(dir, "configured");
+      const dataDir = path.join(dir, "plugin");
+      const previousDataDir = process.env[DATA_DIR_ENV];
+      const previousMagpieDir = process.env[MAGPIE_CONFIG_DIR_ENV];
+      t.after(() => {
+        if (previousDataDir === undefined) delete process.env[DATA_DIR_ENV];
+        else process.env[DATA_DIR_ENV] = previousDataDir;
+        if (previousMagpieDir === undefined) delete process.env[MAGPIE_CONFIG_DIR_ENV];
+        else process.env[MAGPIE_CONFIG_DIR_ENV] = previousMagpieDir;
+      });
+      process.env[MAGPIE_CONFIG_DIR_ENV] = configured;
+      delete process.env[DATA_DIR_ENV];
+
+      await assert.rejects(startPluginServer({ directory: host }, { dataDir: host, port: 0 }), {
+        code: "DATA_DIR_INSIDE_MAGPIE",
+      });
+      process.env[DATA_DIR_ENV] = path.join(configured, "selected-by-environment");
+      await assert.rejects(startPluginServer({ directory: host }, { dataDir, port: 0 }), {
+        code: "DATA_DIR_INSIDE_MAGPIE",
+      });
+      assert.deepEqual(await fs.readdir(dir), []);
+
+      delete process.env[DATA_DIR_ENV];
+      const live = await startPluginServer({ directory: host }, { dataDir, port: 0 });
+      try {
+        assert.ok(live.listening);
+      } finally {
+        await stopPluginServerForTests();
+      }
+    });
   });
 
   it("wires structured file logger on startPluginServer when logLevel is enabled", async () => {

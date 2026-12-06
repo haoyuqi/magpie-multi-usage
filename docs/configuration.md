@@ -94,6 +94,7 @@ The dashboard footer displays separate **Local**, **Pulled**, and (when publishi
 ### Plugin options (`magpie plugin options`)
 
 Options configured via `magpie plugin options` act as defaults; values saved in `<dataDir>/config.json` override them.
+CLI writes preserve this precedence by saving only the requested override and retaining existing file overrides. If an earlier CLI write already saved unintended overrides, restore the intended settings through Settings or `config set`.
 
 | Option | Default | Constraints / Notes |
 | --- | --- | --- |
@@ -114,13 +115,15 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 
 ### Data directory (`<dataDir>`)
 
-All plugin state lives inside an isolated `<dataDir>` strictly outside `~/.config/magpie`. The path is resolved identically across the plugin service, hooks, and CLI in this precedence order:
+Plugin state lives inside an isolated `<dataDir>`. The plugin service, hooks, and CLI use this precedence order:
 
 1. Environment variable: `MAGPIE_MULTI_USAGE_DATA_DIR`
 2. Plugin option: `options.dataDir`
 3. OS default:
    - **Linux / macOS**: `$XDG_DATA_HOME/magpie-multi-usage` (defaults to `~/.local/share/magpie-multi-usage`)
    - **Windows**: `%LOCALAPPDATA%\magpie-multi-usage` (falls back to `%USERPROFILE%\AppData\Local\magpie-multi-usage`)
+
+The service and gateway hooks check `<dataDir>` against the Magpie host directory when available, the effective `MAGPIE_CONFIG_DIR`, `$XDG_CONFIG_HOME/magpie`, and `~/.config/magpie` before using plugin storage. Keep the data directory and its ledger and cache paths separate from those locations. The service and hooks resolve the real path of the OS data base for the default location. Explicit `<dataDir>` overrides require a trusted path without symlinks.
 
 Key paths inside `<dataDir>`:
 - `config.json` (`0600`) — non-sensitive persisted settings
@@ -137,7 +140,7 @@ Key paths inside `<dataDir>`:
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | Override `<dataDir>` outside `~/.config/magpie`. See [Data directory](#data-directory-datadir). |
 | `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | Optional GitHub Enterprise Server REST API base URL (must be an absolute `http://` or `https://` URL with no userinfo, query, or fragment; defaults to `https://api.github.com`). |
 | `MAGPIE_MULTI_USAGE_LOG_LEVEL` | Optional runtime log level override (`off`, `error`, `warn`, `info`, `debug`), taking precedence over `config.json` `logLevel`. |
-| `MAGPIE_MULTI_USAGE_LOG_FILE` | Optional absolute path override for the structured JSONL log file. Must stay outside Magpie config dirs, avoid reserved suffixes/storage paths, and match `.owner` ownership for the active `<dataDir>`. |
+| `MAGPIE_MULTI_USAGE_LOG_FILE` | Optional absolute path override for the structured JSONL log file. Use a fresh path or one with a matching `<logFile>.owner` for the active `<dataDir>`. An existing active file or numbered archive without that marker prevents use of the target. The path must stay outside Magpie config directories and avoid plugin storage paths and reserved suffixes. |
 | `MAGPIE_ADDR` | Optional loopback Magpie gateway address (falls back to read-only `<magpieConfigDir>/settings.json`, then `http://127.0.0.1:3425`). |
 | `MAGPIE_CONFIG_DIR` | Optional read-only Magpie configuration directory path (falls back to `$XDG_CONFIG_HOME/magpie`, then `~/.config/magpie`). |
 
@@ -177,5 +180,5 @@ On servers without a desktop UI, you can either manage settings directly with th
 - **Device name shows the hostname or device ID**: Set a friendly label in **Settings → General → Device display name**, then click **Save and sync**.
 - **Diagnostic logging (`INVALID_LOG_FILE_ENV`, `INSECURE_LOG_TARGET`, `LOG_TARGET_OWNER_CONFLICT`)**:
   - Logging defaults to `"off"` and writes nothing until enabled in **Settings → General → Logging** or `magpie-multi-usage config set logLevel debug` (inspect via `magpie-multi-usage logs` and clear with `magpie-multi-usage logs --clear` or **Clear logs**).
-  - If `MAGPIE_MULTI_USAGE_LOG_FILE` is rejected, verify that it is an absolute path outside `~/.config/magpie`, has private directory/file permissions on POSIX (`0700`/`0600`), does not collide with plugin storage filenames or reserved suffixes (`.1`, `.owner`, `.lock`, `.reclaim`, `.tmp`), and is not owned by a different `<dataDir>` via `<logFile>.owner`.
+  - If `MAGPIE_MULTI_USAGE_LOG_FILE` is rejected, check the [path and ownership rules](#environment-variables) and private POSIX permissions (`0700` for directories and `0600` for files).
 - **Resetting local plugin state**: Remove `<dataDir>` (default `~/.local/share/magpie-multi-usage` on POSIX or `%LOCALAPPDATA%\magpie-multi-usage` on Windows). Magpie's own data in `~/.config/magpie` is never modified and re-ingests cleanly on next open.

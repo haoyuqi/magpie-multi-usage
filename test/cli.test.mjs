@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import {
   getConfigPaths,
+  loadConfig,
   saveConfig,
   saveGitHubToken,
 } from "../src/config.mjs";
@@ -725,6 +726,77 @@ describe("CLI subcommands: sync and summary", () => {
 });
 
 describe("CLI subcommands: config, devices, and doctor", () => {
+  it("sets only the requested override and preserves Magpie plugin defaults", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const configFile = getConfigPaths(dataDir).configFile;
+      const defaults = { repo: "owner/host-relay", pushEnabled: false, autoSyncIntervalMin: 0 };
+      const base = ["--data-dir", dataDir, "--json", "config", "set"];
+
+      const first = await runCaptured([...base, "logLevel", "info"], { homeDir: dir });
+      assert.equal(first.exitCode, 0, first.stdout);
+      assert.equal(JSON.parse(first.stdout).config.logLevel, "info");
+      assert.deepEqual(JSON.parse(await fs.readFile(configFile, "utf8")), { logLevel: "info" });
+
+      await fs.writeFile(configFile, JSON.stringify({ deviceName: "Existing", port: null, token: "dummy-value" }));
+      const second = await runCaptured([...base, "logLevel", "INFO"], { homeDir: dir });
+      assert.equal(second.exitCode, 0, second.stdout);
+      assert.deepEqual(JSON.parse(await fs.readFile(configFile, "utf8")), {
+        deviceName: "Existing",
+        port: null,
+        logLevel: "info",
+      });
+      const config = await loadConfig(dataDir, { defaults: { ...defaults, port: 8200 } });
+      assert.equal(config.repo, defaults.repo);
+      assert.equal(config.pushEnabled, defaults.pushEnabled);
+      assert.equal(config.autoSyncIntervalMin, defaults.autoSyncIntervalMin);
+      assert.equal(config.port, 8200);
+
+      const explicit = await runCaptured([...base, "pushEnabled", "true"], { homeDir: dir });
+      assert.equal(explicit.exitCode, 0, explicit.stdout);
+      assert.equal((await loadConfig(dataDir, { defaults })).pushEnabled, true);
+    });
+  });
+
+  it("leaves host log retention alone unless a retention limit is set explicitly", async () => {
+    await withTempDir(async (dir) => {
+      const { homeDir, dataDir, magpieDir } = await seedStandardEnv(dir, { withToken: false });
+      const base = ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "config", "set"];
+      const set = async (key, value) => {
+        const result = await runCaptured([...base, key, value], { homeDir });
+        assert.equal(result.exitCode, 0, result.stdout);
+        return JSON.parse(result.stdout);
+      };
+
+      await set("logLevel", "debug");
+      const logFile = getConfigPaths(dataDir).defaultLogFile;
+      const archive = `${logFile}.4`;
+      const nearHostLimit = Buffer.alloc(1024 * 1024 - 1, 97);
+      const configFile = getConfigPaths(dataDir).configFile;
+      await fs.writeFile(configFile, JSON.stringify({ logLevel: "debug" }), { mode: 0o600 });
+      await fs.writeFile(logFile, nearHostLimit, { mode: 0o600 });
+      assert.equal((await set("logLevel", "debug")).retentionApplied, undefined);
+      assert.deepEqual(await fs.readFile(logFile), nearHostLimit);
+
+      const activeContents = Buffer.alloc(3 * 1024 * 1024, 97);
+      await fs.writeFile(logFile, activeContents, { mode: 0o600 });
+      await fs.writeFile(archive, "existing archive\n", { mode: 0o600 });
+
+      assert.equal((await set("logLevel", "debug")).retentionApplied, undefined);
+      assert.deepEqual(await fs.readFile(logFile), activeContents);
+      assert.equal(await fs.readFile(archive, "utf8"), "existing archive\n");
+
+      assert.equal((await set("logMaxSizeMb", "1")).retentionApplied, true);
+      assert.ok((await fs.stat(logFile)).size < 1024 * 1024);
+      assert.equal(await fs.readFile(archive, "utf8"), "existing archive\n");
+
+      await fs.writeFile(logFile, activeContents, { mode: 0o600 });
+      assert.equal((await set("logMaxFiles", "3")).retentionApplied, true);
+      await assert.rejects(() => fs.stat(archive), { code: "ENOENT" });
+      assert.deepEqual(await fs.readFile(logFile), activeContents);
+    });
+  });
+
   it("manages config get/set and stdin-only token storage securely", async () => {
     await withTempDir(async (dir) => {
       const envSetup = await seedStandardEnv(dir, { withToken: false });
@@ -1500,7 +1572,7 @@ describe("CLI subcommands: config, devices, and doctor", () => {
         homeDir: envSetup.homeDir,
       });
       assert.equal(setLvl.exitCode, 0);
-      assert.equal(JSON.parse(setLvl.stdout).retentionApplied, true);
+      assert.equal(JSON.parse(setLvl.stdout).retentionApplied, undefined);
 
       const getLogLevel = await runCaptured([...base, "--json", "config", "get", "effectiveLogLevel"], {
         homeDir: envSetup.homeDir,

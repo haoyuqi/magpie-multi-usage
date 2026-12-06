@@ -1,4 +1,4 @@
-import { getSharedSyncEngine } from "./src/sync-engine.mjs";
+import { getPluginSyncEngine } from "./src/sync-engine.mjs";
 
 /**
  * Strict no-op pass-through request hook.
@@ -19,9 +19,15 @@ export function onRequest() {
  * requiring the local HTTP server to have been started. Never throws or blocks.
  */
 export async function onResponse(_completedReply, ctx = {}) {
+  void scheduleBackgroundPush(ctx);
+}
+
+async function scheduleBackgroundPush(ctx) {
   try {
-    const engine = getSharedSyncEngine({
-      optionDataDir: ctx?.options?.dataDir || "",
+    const engine = await getPluginSyncEngine({
+      // The Bun plugin host starts in settings.Dir(). The request cwd can differ.
+      directory: process.cwd(),
+      optionDataDir: ctx?.options?.dataDir,
       defaults: ctx?.options || {},
     });
     engine.scheduleDebouncedPush();
