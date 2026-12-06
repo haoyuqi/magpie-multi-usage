@@ -36,6 +36,154 @@ async function withTempDir(fn) {
 }
 
 describe("structured logger module", () => {
+  it("rejects protected or reserved log directories before creating them", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const host = path.join(dir, "host");
+      const configured = path.join(dir, "configured");
+      const protectedDataDir = await resolveValidatedLogTarget({
+        dataDir: path.join(host, "plugin"),
+        magpieConfigDir: host,
+        env: {},
+        homeDir: dir,
+        ensureDir: true,
+      });
+      assert.equal(protectedDataDir.code, "INSECURE_LOG_TARGET");
+      for (const logDir of [path.join(host, "missing"), path.join(configured, "missing"), path.join(dataDir, "remote-cache", "missing")]) {
+        const target = await resolveValidatedLogTarget({
+          dataDir,
+          magpieConfigDir: host,
+          homeDir: dir,
+          env: { MAGPIE_CONFIG_DIR: configured, [LOG_FILE_ENV]: path.join(logDir, "output.jsonl") },
+          ensureDir: true,
+        });
+        assert.equal(target.code, "INSECURE_LOG_TARGET");
+        assert.deepEqual(await fs.readdir(dir), []);
+      }
+    });
+  });
+
+  it("fails closed when the data root fails validation before processing a log entry", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const logger = createLogger({
+        dataDir,
+        env: { [LOG_LEVEL_ENV]: "info" },
+        homeDir: dir,
+        verifyStorage: async () => { throw new Error("Unsafe data directory fixture"); },
+      });
+      assert.equal((await logger.reloadConfig()).logDisabledReason, "INSECURE_LOG_TARGET");
+      logger.info("server.ready", { port: 18792 });
+      await logger.flush();
+      assert.equal(logger.getStats().writtenCount, 0);
+      assert.deepEqual(await fs.readdir(dir), []);
+    });
+  });
+
+  it("leaves unclaimed custom files and all numbered archives untouched", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const logFilePath = path.join(dir, "output.jsonl");
+      const env = { [LOG_FILE_ENV]: logFilePath, [LOG_LEVEL_ENV]: "info" };
+      const options = { dataDir, env, homeDir: dir };
+      assert.deepEqual((await readLogEntries(options)).entries, []);
+      for (const name of ["output.jsonl", "output.jsonl.12"]) {
+        const existing = path.join(dir, name);
+        await fs.writeFile(existing, "unrelated fixture content\n", { mode: 0o600 });
+        assert.equal((await resolveValidatedLogTarget({ ...options, ensureDir: true })).code, "LOG_TARGET_OWNER_CONFLICT");
+        assert.equal((await readLogEntries(options)).logDisabledReason, "LOG_TARGET_OWNER_CONFLICT");
+        assert.equal((await enforceLogRetention(options)).retentionDeferredReason, "LOG_TARGET_OWNER_CONFLICT");
+        await assert.rejects(clearLogFiles(options), { code: "LOG_TARGET_OWNER_CONFLICT" });
+        const logger = createLogger(options);
+        logger.info("server.ready", { port: 18792 });
+        await logger.flush();
+        assert.equal(logger.getStats().writtenCount, 0);
+        assert.deepEqual(await fs.readdir(dir), [name]);
+        assert.equal(await fs.readFile(existing, "utf8"), "unrelated fixture content\n");
+        await fs.unlink(existing);
+      }
+
+      const logger = createLogger(options);
+      logger.info("server.ready", { port: 18792 });
+      await logger.flush();
+      assert.equal((await readLogEntries(options)).entries.length, 1);
+      assert.equal((await clearLogFiles(options)).removed, 1);
+    });
+  });
+
+  it("rechecks custom ownership after acquiring the log lock", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const logFilePath = path.join(dir, "output.jsonl");
+      const options = {
+        dataDir: path.join(dir, "plugin"),
+        homeDir: dir,
+        env: { [LOG_FILE_ENV]: logFilePath },
+        maxSizeMb: 1,
+        maxFiles: 1,
+      };
+      let retention;
+      await withFileLock(`${logFilePath}.lock`, async () => {
+        retention = enforceLogRetention(options);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await fs.writeFile(`${logFilePath}.12`, "arrived during claim\n", { mode: 0o600 });
+      });
+      assert.equal((await retention).retentionDeferredReason, "LOG_TARGET_OWNER_CONFLICT");
+      assert.deepEqual(await fs.readdir(dir), ["output.jsonl.12"]);
+    });
+  });
+
+  it("uses the filesystem's case rules for existing active logs and archives", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const logFilePath = path.join(dir, "output.jsonl");
+      const env = { [LOG_FILE_ENV]: logFilePath };
+      for (const suffix of ["", ".12"]) {
+        const existing = path.join(dir, `OUTPUT.JSONL${suffix}`);
+        await fs.writeFile(existing, "case fixture\n", { mode: 0o600 });
+        const aliasesRequestedPath = await fs.lstat(`${logFilePath}${suffix}`).then(() => true, (error) => {
+          assert.equal(error.code, "ENOENT");
+          return false;
+        });
+        const target = await resolveValidatedLogTarget({ dataDir, env, homeDir: dir, ensureDir: true });
+        assert.equal(target.code, aliasesRequestedPath ? "LOG_TARGET_OWNER_CONFLICT" : null);
+        assert.deepEqual(await fs.readdir(dir), [path.basename(existing)]);
+        await fs.unlink(existing);
+      }
+    });
+  });
+
+  it("protects host roots registered while a log retention operation waits for its lock", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const host = path.join(dir, "host");
+      await fs.mkdir(host, { mode: 0o700 });
+      const logFilePath = path.join(host, "output.jsonl");
+      const hostDirs = new Set();
+      const options = {
+        dataDir: path.join(dir, "plugin"),
+        getKnownHostDirs: () => hostDirs,
+        homeDir: dir,
+        env: { [LOG_FILE_ENV]: logFilePath },
+        maxSizeMb: 1,
+        maxFiles: 1,
+      };
+      assert.equal((await resolveValidatedLogTarget(options)).ok, true);
+      let retention;
+      await withFileLock(`${logFilePath}.lock`, async () => {
+        retention = enforceLogRetention(options);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        hostDirs.add(host);
+      });
+      assert.equal((await retention).retentionDeferredReason, "INSECURE_LOG_TARGET");
+      assert.deepEqual(await fs.readdir(host), []);
+    });
+  });
+
   it("validates log targets read-only, enforces reserved namespace and uniform owner binding", async () => {
     await withTempDir(async (dir) => {
       const homeDir = path.join(dir, "home");

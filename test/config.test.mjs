@@ -7,6 +7,7 @@ import {
   assertIsolatedDataDir,
   clearGitHubToken,
   ConfigError,
+  DATA_DIR_ENV,
   DEFAULT_CONFIG,
   DEFAULT_GITHUB_API_BASE_URL,
   getConfigPaths,
@@ -32,6 +33,7 @@ import {
   resolveDataDir,
   resolveGitHubApiBaseUrl,
   resolveMagpieConfigDir,
+  resolvePluginDataDir,
   sanitizeConfig,
   saveConfig,
   saveGitHubToken,
@@ -557,6 +559,57 @@ describe("resolveGitHubApiBaseUrl", () => {
 });
 
 describe("assertIsolatedDataDir and updateConfigAndToken", () => {
+  it("protects host, effective environment, XDG and home roots together", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const homeDir = path.join(dir, "home");
+      const host = path.join(dir, "host");
+      const explicit = path.join(dir, "configured");
+      const xdg = path.join(dir, "xdg");
+      const env = { [MAGPIE_CONFIG_DIR_ENV]: explicit, XDG_CONFIG_HOME: xdg };
+      const options = { magpieConfigDir: host, homeDir, env };
+      for (const root of [host, explicit, path.join(xdg, "magpie"), path.join(homeDir, ".config", "magpie")]) {
+        await assert.rejects(assertIsolatedDataDir(path.join(root, "plugin"), options), {
+          code: "DATA_DIR_INSIDE_MAGPIE",
+        });
+        await assert.rejects(fs.lstat(root), { code: "ENOENT" });
+      }
+
+      const dataDir = path.join(dir, "data");
+      for (const storageDir of ["local-months", "remote-cache"]) {
+        const nestedHost = path.join(dataDir, storageDir, "host");
+        await assert.rejects(assertIsolatedDataDir(dataDir, {
+          ...options,
+          knownHostDirs: [nestedHost],
+        }), { code: "DATA_DIR_INSIDE_MAGPIE" });
+      }
+      for (const separateHost of [path.join(dataDir, "host"), path.join(dir, "sibling-host")]) {
+        const validated = await assertIsolatedDataDir(dataDir, { ...options, knownHostDirs: [separateHost] });
+        assert.equal(validated, dataDir);
+      }
+      await assert.rejects(fs.lstat(dataDir), { code: "ENOENT" });
+    });
+  });
+
+  it("canonicalizes the OS data base and preserves explicit data directory spelling for validation", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const base = path.join(dir, "data-base");
+      const alias = path.join(dir, "alias");
+      await fs.mkdir(base, { mode: 0o700 });
+      await fs.symlink(base, alias, process.platform === "win32" ? "junction" : "dir");
+      const env = { XDG_DATA_HOME: alias };
+      const implicit = await resolvePluginDataDir({ env, platform: "linux" });
+      assert.equal(implicit, path.join(base, "magpie-multi-usage"));
+      assert.equal(await assertIsolatedDataDir(implicit, { env, homeDir: dir }), implicit);
+
+      const explicit = path.join(alias, "plugin");
+      assert.equal(await resolvePluginDataDir({ optionDataDir: explicit, env, platform: "linux" }), explicit);
+      assert.equal(await resolvePluginDataDir({ optionDataDir: base, env: { [DATA_DIR_ENV]: explicit } }), explicit);
+      await assert.rejects(assertIsolatedDataDir(explicit, { env, homeDir: dir }), { code: "INSECURE_PATH" });
+    });
+  });
+
   it("rejects data directories inside effective or default Magpie config dirs and symlinks to them", async () => {
     await withTempDir(async (dir) => {
       const homeDir = path.join(dir, "home");
@@ -648,9 +701,32 @@ describe("assertIsolatedDataDir and updateConfigAndToken", () => {
       // Non-ENOENT credential read failure inside updateConfigAndToken must propagate.
       await fs.mkdir(getConfigPaths(dataDir).credentialsFile, { recursive: true, mode: 0o700 });
       await assert.rejects(
-        () => updateConfigAndToken(dataDir, { patch: { repo: "owner/other" } }),
-        (err) => err.code === "EISDIR" || err.code === "EPERM",
+        () => updateConfigAndToken(dataDir, { patch: { repo: "owner/other" }, githubToken: "fixture_token" }),
+        (err) => ["EISDIR", "EPERM", "INSECURE_PATH"].includes(err.code),
       );
+    });
+  });
+
+  it("refuses an aliased rollback snapshot and skips credential reads for config-only updates", async () => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const dataDir = path.join(dir, "plugin");
+      const unrelatedFile = path.join(dir, "fixture.txt");
+      await saveConfig(dataDir, { repo: "owner/initial" });
+      await fs.writeFile(unrelatedFile, "unrelated fixture content\n", { mode: 0o600 });
+      await fs.link(unrelatedFile, getConfigPaths(dataDir).credentialsFile);
+
+      await assert.rejects(updateConfigAndToken(dataDir, {
+        patch: { repo: "owner/refused" },
+        githubToken: "fixture_new_token",
+      }), { code: "INSECURE_PATH" });
+      assert.equal((await loadConfig(dataDir)).repo, "owner/initial");
+      assert.equal(await fs.readFile(unrelatedFile, "utf8"), "unrelated fixture content\n");
+      assert.equal((await fs.lstat(unrelatedFile)).nlink, 2);
+
+      const saved = await updateConfigAndToken(dataDir, { patch: { repo: "owner/config-only" } });
+      assert.equal(saved.config.repo, "owner/config-only");
+      assert.equal((await fs.lstat(unrelatedFile)).nlink, 2);
     });
   });
 

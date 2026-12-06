@@ -1,7 +1,7 @@
-import { DEFAULT_CONFIG, resolveDataDir } from "./src/config.mjs";
+import { DEFAULT_CONFIG } from "./src/config.mjs";
 import { DEFAULT_PORT, startHttpServer } from "./src/http-server.mjs";
 import { createLogger } from "./src/logger.mjs";
-import { getSharedSyncEngine } from "./src/sync-engine.mjs";
+import { getPluginSyncEngine } from "./src/sync-engine.mjs";
 
 let startedPromise = null;
 let activeHandle = null;
@@ -28,30 +28,28 @@ export function startPluginServer(input = {}, options = {}) {
       const magpieConfigDir = typeof input?.directory === "string" && input.directory.trim()
         ? input.directory.trim()
         : undefined;
-      const dataDir = resolveDataDir({
-        optionDataDir: options?.dataDir || "",
-      });
       const port = resolveServicePort(options);
-      const { port: _optPort, dataDir: _optDataDir, ...nonServiceOptions } = options || {};
+      const { port: _optPort, dataDir: optionDataDir, ...nonServiceOptions } = options || {};
       const mergedDefaults = {
         ...DEFAULT_CONFIG,
         ...nonServiceOptions,
         ...(port >= 1024 && port <= 65535 ? { port } : {}),
       };
+      const engine = await getPluginSyncEngine({
+        directory: magpieConfigDir,
+        optionDataDir,
+        defaults: mergedDefaults,
+      });
+      await engine.verifyPluginStorage();
+      const { dataDir } = engine;
       const logger = createLogger({
         dataDir,
         magpieConfigDir,
+        getKnownHostDirs: engine.getPluginHostDirs,
         defaults: mergedDefaults,
+        verifyStorage: engine.verifyPluginStorage,
       });
-      const engine = getSharedSyncEngine({
-        dataDir,
-        magpieConfigDir,
-        defaults: mergedDefaults,
-        logger,
-      });
-      if (typeof engine.setLogger === "function") {
-        engine.setLogger(logger);
-      }
+      engine.setLogger(logger);
       const handle = await startHttpServer({
         port,
         dataDir,

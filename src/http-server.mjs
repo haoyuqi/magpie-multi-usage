@@ -250,6 +250,7 @@ export async function startHttpServer({
       resolveEffectiveLogConfig({
         dataDir: effectiveDataDir,
         magpieConfigDir,
+        getKnownHostDirs: syncEngine.getPluginHostDirs,
         defaults,
         env,
       }),
@@ -309,6 +310,8 @@ export async function startHttpServer({
       }
     }
 
+    await syncEngine.verifyPluginStorage?.();
+
     if (method === "GET" && pathname === "/api/summary") {
       const range = searchParams.get("range") || "7d";
       if (!ALLOWED_RANGES.has(range)) {
@@ -358,6 +361,7 @@ export async function startHttpServer({
           afterSave: (nextConfig) => enforceLogRetention({
             dataDir: effectiveDataDir,
             magpieConfigDir,
+            getKnownHostDirs: syncEngine.getPluginHostDirs,
             defaults,
             env,
             maxSizeMb: nextConfig.logMaxSizeMb,
@@ -413,6 +417,7 @@ export async function startHttpServer({
       const resPayload = await readLogEntries({
         dataDir: effectiveDataDir,
         magpieConfigDir,
+        getKnownHostDirs: syncEngine.getPluginHostDirs,
         env,
         limit,
         level,
@@ -427,6 +432,7 @@ export async function startHttpServer({
         const cleared = await clearLogFiles({
           dataDir: effectiveDataDir,
           magpieConfigDir,
+          getKnownHostDirs: syncEngine.getPluginHostDirs,
           env,
         });
         sendJson(res, 200, cleared, corsHeaders);

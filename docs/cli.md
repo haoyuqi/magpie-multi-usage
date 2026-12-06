@@ -236,6 +236,7 @@ Notes:
 - `--limit <1-500>` defaults to `200`; `--level` accepts `error`, `warn`, `info`, or `debug` (passing `off` exits `2`).
 - `--clear` cannot be combined with `--follow`, `--raw`, `--limit`, or `--level` (exits `2`).
 - Read-only `logs` invocations never create missing log directories or emit `cli.command` entries.
+- For a [custom log path](configuration.md#environment-variables), an existing active file or numbered archive requires a matching owner marker. If ownership cannot be verified, `logs` reports `LOG_TARGET_OWNER_CONFLICT` and leaves the files intact.
 
 ## 4. Common headless workflows
 
@@ -271,7 +272,7 @@ magpie-multi-usage logs --clear
 
 ## 5. Security & isolation boundaries
 
-- **Zero writes to Magpie config**: refuses `--data-dir` or `MAGPIE_MULTI_USAGE_DATA_DIR` inside either the active `--magpie-config-dir` (`MAGPIE_CONFIG_DIR`) or default `~/.config/magpie` (`DATA_DIR_INSIDE_MAGPIE`), failing before opening plugin files.
+- **Zero writes to Magpie config**: Before opening plugin files, the CLI rejects a data directory inside an active or default Magpie configuration root, and rejects a Magpie root inside reserved plugin storage such as `local-months/` or `remote-cache/`. Both failures report `DATA_DIR_INSIDE_MAGPIE`.
 - **No symlinked paths or FIFOs**: ancestor directories and verified reads reject symlinks, hardlinked files (`nlink !== 1`), non-regular files (such as FIFOs via non-blocking opens), and group/world-writable paths on POSIX.
 - **No PATs in argv or stdout errors**: secrets are accepted only from non-TTY stdin (`<= 4096` bytes), `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, or `0600` `credentials.json`, and are redacted across output and errors.
 - **Atomic cross-process config updates**: `config set`, `config set-token`, and `config clear-token` share `<dataDir>/.config.lock` with `POST /api/config` and roll back credential changes if writing `config.json` fails.

@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   ensureDir,
-  readJsonStrict,
+  openVerifiedRegularFile,
+  readJsonVerified,
   verifyTrustedAncestors,
   withFileLock,
   writeJsonAtomic,
@@ -181,6 +182,22 @@ export function getConfigPaths(dataDir) {
   };
 }
 
+/** Use the real OS data base, then verify the plugin directory itself. */
+export async function resolvePluginDataDir({
+  optionDataDir = "",
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+} = {}) {
+  const resolved = resolveDataDir({ optionDataDir, env, homeDir, platform });
+  const envDir = env[DATA_DIR_ENV];
+  if ((typeof envDir === "string" && envDir.trim()) ||
+      (typeof optionDataDir === "string" && optionDataDir.trim())) {
+    return resolved;
+  }
+  return path.join(await canonicalizeDeepestPath(path.dirname(resolved)), PLUGIN_ID);
+}
+
 export async function canonicalizeDeepestPath(targetPath) {
   const resolved = path.resolve(targetPath);
   const pending = [];
@@ -214,25 +231,35 @@ export function isContainedInDir(candidate, parentDir, platform) {
  * Resolve both effective and default Magpie configuration directories so
  * isolation checks cannot be bypassed by overriding MAGPIE_CONFIG_DIR.
  */
-export async function collectMagpieConfigRoots({ magpieConfigDir, env = process.env, homeDir = os.homedir() } = {}) {
-  const effectiveMagpie = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
+export async function collectMagpieConfigRoots({
+  magpieConfigDir,
+  knownHostDirs = [],
+  env = process.env,
+  homeDir = os.homedir(),
+} = {}) {
+  const effectiveMagpie = resolveMagpieConfigDir({ env, homeDir });
   const defaultMagpieFromEnv = resolveMagpieConfigDir({
     env: { ...env, [MAGPIE_CONFIG_DIR_ENV]: "" },
     homeDir,
   });
   const defaultHomeMagpie = path.resolve(homeDir, ".config", "magpie");
-  return Promise.all([effectiveMagpie, defaultMagpieFromEnv, defaultHomeMagpie].map((dir) => canonicalizeDeepestPath(dir)));
+  const roots = new Set([effectiveMagpie, defaultMagpieFromEnv, defaultHomeMagpie, ...knownHostDirs]);
+  if (magpieConfigDir) {
+    roots.add(path.resolve(magpieConfigDir));
+  }
+  return Promise.all(Array.from(roots, canonicalizeDeepestPath));
 }
 
 /**
- * Verify that `dataDir` has trusted non-symlinked ancestors and sits strictly
- * outside both the effective and default Magpie configuration directories.
+ * Verify trusted ancestors and keep every plugin storage path separate from
+ * the effective, default, and known host Magpie configuration directories.
  * Read-only when `ensureDir` is false.
  */
 export async function assertIsolatedDataDir(
   dataDir,
   {
     magpieConfigDir,
+    knownHostDirs,
     env = process.env,
     homeDir = os.homedir(),
     platform = process.platform,
@@ -251,9 +278,11 @@ export async function assertIsolatedDataDir(
     });
   }
 
-  const magpieDirs = await collectMagpieConfigRoots({ magpieConfigDir, env, homeDir });
+  const magpieDirs = await collectMagpieConfigRoots({ magpieConfigDir, knownHostDirs, env, homeDir });
+  const { root, ...storagePaths } = getConfigPaths(trusted.canonicalPath);
   for (const magpieDir of magpieDirs) {
-    if (isContainedInDir(trusted.canonicalPath, magpieDir, platform)) {
+    if (isContainedInDir(root, magpieDir, platform) ||
+        Object.values(storagePaths).some((entry) => isContainedInDir(magpieDir, entry, platform))) {
       throw new ConfigError(
         "DATA_DIR_INSIDE_MAGPIE",
         "Plugin data directory must remain outside Magpie's configuration directory.",
@@ -472,7 +501,7 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
 }
 
 async function readConfigOverrides(configFile) {
-  const result = await readJsonStrict(configFile);
+  const result = await readJsonVerified(configFile);
   if (result.status === "missing") {
     return {};
   }
@@ -554,7 +583,7 @@ export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
   const { credentialsFile } = getConfigPaths(dataDir);
   if (process.platform !== "win32") {
     try {
-      const stat = await fs.stat(credentialsFile);
+      const stat = await fs.lstat(credentialsFile);
       if ((stat.mode & 0o077) !== 0) {
         throw new ConfigError(
           "CREDENTIALS_INSECURE_PERMISSIONS",
@@ -571,7 +600,7 @@ export async function loadGitHubToken(dataDir, { env = process.env } = {}) {
     }
   }
 
-  const result = await readJsonStrict(credentialsFile);
+  const result = await readJsonVerified(credentialsFile);
   if (result.status === "missing") {
     return { token: "", source: "none" };
   }
@@ -671,13 +700,16 @@ export async function updateConfigAndToken(
       sanitizeConfig(patch, current);
     }
 
-    const { credentialsFile } = getConfigPaths(dataDir);
+    const { root, credentialsFile } = getConfigPaths(dataDir);
     let priorCredText = null;
-    try {
-      priorCredText = await fs.readFile(credentialsFile, "utf8");
-    } catch (err) {
-      if (err?.code !== "ENOENT") {
-        throw err;
+    if ((clearToken || hasNewToken) && patch !== null && patch !== undefined) {
+      await verifyTrustedAncestors(root);
+      try {
+        priorCredText = await openVerifiedRegularFile(credentialsFile, { requirePrivateMode: true });
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          throw err;
+        }
       }
     }
 

@@ -4,11 +4,64 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import * as hooks from "../hooks.mjs";
+import { startPluginServer } from "../index.mjs";
 import { saveConfig } from "../src/config.mjs";
 import { createLogger } from "../src/logger.mjs";
 import { getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
 describe("hooks", () => {
+  it("protects the Bun host working directory during hook-only background pushes", async () => {
+    const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "magpie-multi-usage-hooks-"));
+    const previousCwd = process.cwd();
+    try {
+      const host = path.join(dir, "host");
+      const requestCwd = path.join(dir, "request");
+      await fs.mkdir(host, { mode: 0o700 });
+      process.chdir(host);
+      for (const [dataDir, expected] of [
+        [path.join(host, "plugin"), "unexpected_error"],
+        [path.join(requestCwd, "plugin"), "push_disabled"],
+      ]) {
+        const engine = getSharedSyncEngine({ dataDir, defaults: { pushEnabled: false } });
+        const push = Promise.withResolvers();
+        const schedule = engine.scheduleDebouncedPush;
+        engine.scheduleDebouncedPush = () => push.resolve(schedule());
+
+        await hooks.onResponse({}, { cwd: requestCwd, options: { dataDir } });
+        assert.equal((await push.promise).reason, expected);
+      }
+      assert.deepEqual(await fs.readdir(host), []);
+      await assert.rejects(fs.lstat(requestCwd), { code: "ENOENT" });
+    } finally {
+      process.chdir(previousCwd);
+      resetSharedSyncEngines();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies a host directory observed after creating the shared engine to later background pushes", async () => {
+    const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "magpie-multi-usage-hooks-"));
+    try {
+      resetSharedSyncEngines();
+      const dataDir = path.join(dir, "host", "plugin");
+      const engine = getSharedSyncEngine({ dataDir, defaults: { pushEnabled: false } });
+      const push = Promise.withResolvers();
+      const schedule = engine.scheduleDebouncedPush;
+      engine.scheduleDebouncedPush = () => push.resolve(schedule());
+
+      assert.equal(await hooks.onResponse({}, { options: { dataDir } }), undefined);
+      assert.equal((await push.promise).reason, "push_disabled");
+      await assert.rejects(startPluginServer({ directory: path.join(dir, "host") }, { dataDir, port: 0 }), {
+        code: "DATA_DIR_INSIDE_MAGPIE",
+      });
+      assert.equal((await schedule()).reason, "unexpected_error");
+      assert.deepEqual(await fs.readdir(dir), []);
+    } finally {
+      resetSharedSyncEngines();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("satisfies Magpie Bun host loader contract with strict no-op onRequest and async onResponse", () => {
     assert.equal(typeof hooks.onRequest, "function");
     assert.equal(typeof hooks.onResponse, "function");
