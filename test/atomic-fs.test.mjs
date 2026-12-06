@@ -872,24 +872,25 @@ describe("atomic-fs", () => {
       const fileTarget = path.join(rootDir, "not-a-dir");
       await fs.writeFile(fileTarget, "x", { mode: 0o600 });
       await assert.rejects(() => removeDirSafe(rootDir, fileTarget), { code: "INSECURE_PATH" });
-      await assert.rejects(() => removeDirSafe(fileTarget, path.join(fileTarget, "child")), (err) => err.code !== "ENOENT");
-
+      // POSIX reports ENOTDIR below a file. Windows can report ENOENT instead.
       if (process.platform !== "win32") {
-        const outsideDir = path.join(dir, "outside-secret");
-        await fs.mkdir(outsideDir, { recursive: true, mode: 0o700 });
-        await fs.writeFile(path.join(outsideDir, "keep.txt"), "keep", { mode: 0o600 });
-
-        const symTarget = path.join(rootDir, "sym-dev");
-        await fs.symlink(outsideDir, symTarget);
-        await assert.rejects(() => removeDirSafe(rootDir, symTarget), { code: "INSECURE_PATH" });
-        await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
-
-        const nestedWithSym = path.join(rootDir, "nested-sym");
-        await fs.mkdir(nestedWithSym, { recursive: true, mode: 0o700 });
-        await fs.symlink(outsideDir, path.join(nestedWithSym, "inner-sym"));
-        await assert.rejects(() => removeDirSafe(rootDir, nestedWithSym), { code: "INSECURE_PATH" });
-        await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
+        await assert.rejects(() => removeDirSafe(fileTarget, path.join(fileTarget, "child")), { code: "ENOTDIR" });
       }
+
+      const outsideDir = path.join(dir, "outside-secret");
+      await fs.mkdir(outsideDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(outsideDir, "keep.txt"), "keep", { mode: 0o600 });
+
+      const symTarget = path.join(rootDir, "sym-dev");
+      await fs.symlink(outsideDir, symTarget, "junction");
+      await assert.rejects(() => removeDirSafe(rootDir, symTarget), { code: "INSECURE_PATH" });
+      await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
+
+      const nestedWithSym = path.join(rootDir, "nested-sym");
+      await fs.mkdir(nestedWithSym, { recursive: true, mode: 0o700 });
+      await fs.symlink(outsideDir, path.join(nestedWithSym, "inner-sym"), "junction");
+      await assert.rejects(() => removeDirSafe(rootDir, nestedWithSym), { code: "INSECURE_PATH" });
+      await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
 
       // openVerifiedFileHandle (r+, a, win32 mode) and createExclusiveWithPayload (O_EXCL + close on write err)
       const logTarget = path.join(dir, "verified-handle.txt");
