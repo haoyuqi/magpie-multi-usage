@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, it } from "node:test";
@@ -16,13 +15,14 @@ import {
 } from "../src/config.mjs";
 import { CliError, parseCliArgs, runCli, sanitizeCliOutput } from "../src/cli.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN_PATH = path.join(REPO_ROOT, "bin", "cli.mjs");
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-cli-"));
+  const dir = await makeTempDir("magpie-multi-usage-cli-");
   try {
     return await fn(dir);
   } finally {
@@ -1273,8 +1273,12 @@ describe("CLI subcommands: config, devices, and doctor", () => {
         homeDir: envSetup.homeDir,
         fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, pluginVersion: "0.4.0" }) }),
       });
-      assert.equal(healthyStrict.exitCode, 0);
-      assert.equal(JSON.parse(healthyStrict.stdout).summary.warn, 0);
+      const windows = process.platform === "win32";
+      assert.equal(healthyStrict.exitCode, windows ? 3 : 0);
+      const healthyReport = JSON.parse(healthyStrict.stdout);
+      assert.equal(healthyReport.summary.fail, 0);
+      assert.deepEqual(healthyReport.checks.filter((c) => c.status === "warn").map((c) => c.code),
+        windows ? ["WINDOWS_POSIX_GUARANTEES_UNAVAILABLE"] : []);
       await fs.unlink(path.join(envSetup.dataDir, ".config.lock"));
 
       // Warn-only branches: uninitialized identity, IDENTITY_MISMATCH, missing token, live lock EPERM
@@ -1432,16 +1436,24 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       const paths = getConfigPaths(envSetup.dataDir);
       await fs.writeFile(paths.configFile, "{corrupt", { mode: 0o600 });
       await fs.writeFile(paths.stateFile, "{corrupt", { mode: 0o600 });
-      await fs.chmod(paths.credentialsFile, 0o644);
-      await fs.rm(path.join(envSetup.magpieDir, "usage-computer.json"));
-      await fs.symlink(path.join(envSetup.magpieDir, "missing.json"), path.join(envSetup.magpieDir, "usage-computer.json"));
+      const identityFile = path.join(envSetup.magpieDir, "usage-computer.json");
+      const configLock = path.join(envSetup.dataDir, ".config.lock");
+      if (windows) {
+        await fs.writeFile(paths.credentialsFile, "{corrupt");
+        await fs.writeFile(identityFile, "{corrupt");
+        await fs.writeFile(configLock, "{corrupt");
+      } else {
+        await fs.chmod(paths.credentialsFile, 0o644);
+        await fs.rm(identityFile);
+        await fs.symlink(path.join(envSetup.magpieDir, "missing.json"), identityFile);
+        await fs.symlink(path.join(envSetup.dataDir, "missing-lock"), configLock);
+      }
       await fs.mkdir(paths.localMonthsDir, { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(paths.localMonthsDir, "2026-12.json"), "{corrupt", { mode: 0o600 });
       await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock"), JSON.stringify({ pid: 999999, nonce: "n1", acquiredAt: Date.now() }), { mode: 0o600 });
       await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock.stale"), JSON.stringify({ pid: process.pid, nonce: "s1", acquiredAt: Date.now() - 120_000 }), { mode: 0o600 });
       await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock.reclaim.abc"), "x", { mode: 0o600 });
       await fs.writeFile(path.join(envSetup.dataDir, ".config.lock.tmp.1.abc"), "x", { mode: 0o600 });
-      await fs.symlink(path.join(envSetup.dataDir, "missing-lock"), path.join(envSetup.dataDir, ".config.lock"));
 
       const broken = await runCaptured([...base, "--json", "doctor"], {
         homeDir: envSetup.homeDir,

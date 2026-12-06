@@ -33,6 +33,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEVICE_ID_PATTERN } from "../../src/magpie-client.mjs";
+import { makeTempDir } from "../helpers/temp-dir.mjs";
 import { E2E_RELAY_REPO, E2E_RELAY_TOKEN, startFakeRelay } from "./fake-relay.mjs";
 import { E2E_TOKENS_PER_CALL, startFakeUpstream } from "./fake-upstream.mjs";
 import { configNamesGateway } from "./gateway-match.mjs";
@@ -530,7 +531,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const isWindows = os.platform() === "win32";
   await checkLoopbackPorts();
-  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-e2e-"));
+  const tmpRoot = await makeTempDir("magpie-multi-usage-e2e-");
   const homeDir = path.join(tmpRoot, "device-a");
   const children = [];
   const servers = [];

@@ -4,16 +4,16 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
 import { loadConfig, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import { startHttpServer, DEFAULT_PORT, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-http-"));
+  const dir = await makeTempDir("magpie-multi-usage-http-");
   try {
     return await fn(dir);
   } finally {

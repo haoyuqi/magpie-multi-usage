@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { startHttpServer, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-e2e-"));
+  const dir = await makeTempDir("magpie-multi-usage-e2e-");
   try {
     return await fn(dir);
   } finally {

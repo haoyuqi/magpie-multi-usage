@@ -22,11 +22,12 @@ import {
   writeJsonAtomic,
   writeTextAtomic,
 } from "../src/atomic-fs.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 const execFileAsync = promisify(execFile);
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-fs-"));
+  const dir = await makeTempDir("magpie-multi-usage-fs-");
   try {
     return await fn(dir);
   } finally {
