@@ -75,7 +75,7 @@ describe("hooks", () => {
   });
 
   it("never throws or blocks when invoked standalone without an HTTP server", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
+    const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "magpie-multi-usage-hooks-"));
     try {
       resetSharedSyncEngines();
       const result = await hooks.onResponse(
@@ -107,7 +107,7 @@ describe("hooks", () => {
 
   it("tolerates a missing context and a missing options object", async () => {
     resetSharedSyncEngines();
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
+    const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "magpie-multi-usage-hooks-"));
     try {
       const previousDataDir = process.env.MAGPIE_MULTI_USAGE_DATA_DIR;
       process.env.MAGPIE_MULTI_USAGE_DATA_DIR = dir;
@@ -129,7 +129,7 @@ describe("hooks", () => {
   });
 
   it("performs zero logger config reads or log file I/O even when an active engine logger is attached", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
+    const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "magpie-multi-usage-hooks-"));
     try {
       resetSharedSyncEngines();
       await saveConfig(dir, { logLevel: "debug", pushEnabled: false });
