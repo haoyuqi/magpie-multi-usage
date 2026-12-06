@@ -1,5 +1,6 @@
 import { DEFAULT_CONFIG, resolveDataDir } from "./src/config.mjs";
 import { DEFAULT_PORT, startHttpServer } from "./src/http-server.mjs";
+import { createLogger } from "./src/logger.mjs";
 import { getSharedSyncEngine } from "./src/sync-engine.mjs";
 
 let startedPromise = null;
@@ -37,17 +38,27 @@ export function startPluginServer(input = {}, options = {}) {
         ...nonServiceOptions,
         ...(port >= 1024 && port <= 65535 ? { port } : {}),
       };
-      const engine = getSharedSyncEngine({
+      const logger = createLogger({
         dataDir,
         magpieConfigDir,
         defaults: mergedDefaults,
       });
+      const engine = getSharedSyncEngine({
+        dataDir,
+        magpieConfigDir,
+        defaults: mergedDefaults,
+        logger,
+      });
+      if (typeof engine.setLogger === "function") {
+        engine.setLogger(logger);
+      }
       const handle = await startHttpServer({
         port,
         dataDir,
         magpieConfigDir,
         defaults: mergedDefaults,
         engine,
+        logger,
       });
       activeHandle = handle;
 

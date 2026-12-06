@@ -9,7 +9,9 @@ import {
   acquireLockFile,
   assertContainedPath,
   canonicalJson,
+  createExclusiveWithPayload,
   isLockContention,
+  openVerifiedFileHandle,
   openVerifiedRegularFile,
   readJsonStrict,
   readJsonVerified,
@@ -887,6 +889,28 @@ describe("atomic-fs", () => {
         await assert.rejects(() => removeDirSafe(rootDir, nestedWithSym), { code: "INSECURE_PATH" });
         await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
       }
+
+      // openVerifiedFileHandle (r+, a, win32 mode) and createExclusiveWithPayload (O_EXCL + close on write err)
+      const logTarget = path.join(dir, "verified-handle.txt");
+      await createExclusiveWithPayload(logTarget, "line1\n", 0o600);
+      await assert.rejects(() => createExclusiveWithPayload(logTarget, "dup", 0o600), { code: "EEXIST" });
+      const { handle: appendFh } = await openVerifiedFileHandle(logTarget, { mode: "a", requirePrivateMode: true });
+      await appendFh.writeFile("line2\n", "utf8");
+      await appendFh.close();
+      const { handle: rwFh } = await openVerifiedFileHandle(logTarget, { mode: "r+", requirePrivateMode: true });
+      assert.equal(await rwFh.readFile("utf8"), "line1\nline2\n");
+      await rwFh.truncate(0);
+      await rwFh.close();
+      const { handle: winFh } = await openVerifiedFileHandle(logTarget, {
+        platform: "win32",
+        mode: "r",
+        lstatImpl: async () => ({ isSymbolicLink: () => false, dev: 1, ino: 2 }),
+        openImpl: async () => ({
+          stat: async () => ({ isFile: () => true, nlink: 1, dev: 1, ino: 2 }),
+          close: async () => {},
+        }),
+      });
+      await winFh.close();
     });
   });
 });

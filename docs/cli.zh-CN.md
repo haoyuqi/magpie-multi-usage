@@ -59,7 +59,7 @@ magpie-multi-usage --version
 
 ### `status`（只读）
 
-检查当前插件配置摘要、解析后的设备身份、身份分叉状态（`identityMismatch`）、同步时间戳以及本机回环服务 `/api/health`（1000 ms 超时，禁止重定向）：
+检查当前插件配置摘要、有效日志配置摘要（`logging` 字段）、解析后的设备身份、身份分叉状态（`identityMismatch`）、同步时间戳以及本机回环服务 `/api/health`（1000 ms 超时，禁止重定向）：
 
 ```bash
 magpie-multi-usage status
@@ -152,14 +152,14 @@ printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage config clear-token
 ```
 
-`config get <key>` 支持的公开键：`port`、`deviceName`、`lang`、`repo`、`branch`、`prefix`、`pushEnabled`、`pushIntervalSec`、`autoSyncIntervalMin`、`filterForwarded`、`deviceId`、`tokenConfigured`、`tokenSource`、`tokenHint`。
+`config get <key>` 支持的公开键：`port`、`deviceName`、`lang`、`repo`、`branch`、`prefix`、`pushEnabled`、`pushIntervalSec`、`autoSyncIntervalMin`、`filterForwarded`、`logLevel`、`effectiveLogLevel`、`logLevelSource`、`logMaxSizeMb`、`logMaxFiles`、`logFilePath`、`deviceId`、`tokenConfigured`、`tokenSource`、`tokenHint`。
 
 `config set <key> <value>` 支持的配置键与类型：
-- **字符串**：`deviceName`、`lang`（`auto|en|zh`）、`repo`、`branch`、`prefix`
+- **字符串**：`deviceName`、`lang`（`auto|en|zh`）、`repo`、`branch`、`prefix`、`logLevel`（`off|error|warn|info|debug`）
 - **布尔值**（仅接受 `true|1|false|0`）：`pushEnabled`、`filterForwarded`
-- **整数**：`port`（`1024–65535`）、`pushIntervalSec`（`30–86400`）、`autoSyncIntervalMin`（`0|3|15|30|60`）
+- **整数**：`port`（`1024–65535`）、`pushIntervalSec`（`30–86400`）、`autoSyncIntervalMin`（`0|3|15|30|60`）、`logMaxSizeMb`（`1|2|5|10`）、`logMaxFiles`（`1|3|5|10`）
 
-向 `config get`/`config set` 传入 `githubToken` 或未知键、在 `config set-token` 命令行参数中直接传递令牌、交互式 TTY 输入令牌或 stdin 超过 4096 字节，均会以退出码 `2` 拒绝。
+向 `config get`/`config set` 传入 `githubToken` 或未知键、在 `config set-token` 命令行参数中直接传递令牌、交互式 TTY 输入令牌或 stdin 超过 4096 字节，均会以退出码 `2` 拒绝。写入类的 `config` 命令在保存后会执行 `enforceLogRetention()`，并在开启日志时记录一条 `cli.command` 调试日志（只读命令不会写日志）。
 
 ### `devices`
 
@@ -200,6 +200,29 @@ magpie-multi-usage doctor --strict --json
 - `remote_cache` — 检查已缓存远端设备快照状态与完整性。
 - `service_health` — 探测 `http://127.0.0.1:<port>/api/health`。
 - `locks` — 检查 `<dataDir>` 下是否存在属主已退出的死锁、过期/损坏锁、不可读锁或残留 `.tmp.*` / `.reclaim.*` 锁文件产物。
+- `logging` — 校验生效日志配置、`MAGPIE_MULTI_USAGE_LOG_FILE` / `MAGPIE_MULTI_USAGE_LOG_LEVEL` 环境变量、`.owner` 归属绑定及日志目录中卡死的 `<logFile>.lock*` 锁文件。
+
+### `logs`
+
+读取、实时跟踪或清空脱敏后的结构化 JSONL 插件日志（默认关闭，需先通过 `logLevel` 或 `MAGPIE_MULTI_USAGE_LOG_LEVEL` 启用）：
+
+```bash
+# 查看最近最多 200 条日志（文本格式化输出；加 --raw 输出原始重构后的 JSONL）
+magpie-multi-usage logs
+magpie-multi-usage logs --limit 50 --level info --json
+magpie-multi-usage logs --raw
+
+# 持续跟踪新增日志直到中断
+magpie-multi-usage logs --follow
+
+# 清空当前日志与轮转归档文件（即使 config.json 损坏也安全可用）
+magpie-multi-usage logs --clear
+```
+
+说明：
+- `--limit <1-500>` 默认为 `200`；`--level` 支持 `error`、`warn`、`info`、`debug`（传入 `off` 返回退出码 `2`）。
+- `--clear` 不能与 `--follow`、`--raw`、`--limit` 或 `--level` 同时使用（退出码 `2`）。
+- 只读的 `logs` 查询不会新建缺失的日志目录，也不会写入 `cli.command` 日志条目。
 
 ## 4. 常见无头场景工作流
 

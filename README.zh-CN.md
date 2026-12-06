@@ -48,8 +48,11 @@ magpie-multi-usage config set repo owner/magpie-usage-stats
 printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage test --require-write
 magpie-multi-usage sync --if-stale
+magpie-multi-usage logs
 magpie-multi-usage doctor --strict
 ```
+
+`<dataDir>/logs/plugin.jsonl` 下的结构化诊断日志默认关闭（`logLevel: "off"`），如需排查问题可在 **设置 → 常规 → 日志记录** 中开启，或运行 `magpie-multi-usage config set logLevel info`。
 
 兼容 Node 22+（`magpie-multi-usage` / `node bin/cli.mjs`）与 Bun（`bun bin/cli.mjs`）。完整命令参数、`--json` 输出约定、退出码与安全边界请参阅 **[无头命令行（CLI）指南](docs/cli.zh-CN.md)**。
 

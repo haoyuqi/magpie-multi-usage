@@ -15,11 +15,16 @@ import {
   GITHUB_TOKEN_ENV,
   loadConfig,
   loadGitHubToken,
+  LOG_FILE_ENV,
+  LOG_LEVEL_ENV,
   MAGPIE_CONFIG_DIR_ENV,
   maskToken,
   normalizeBranch,
   normalizeDeviceName,
   normalizeLang,
+  normalizeLogLevel,
+  normalizeLogMaxFiles,
+  normalizeLogMaxSizeMb,
   normalizePort,
   normalizePrefix,
   normalizePushIntervalSec,
@@ -646,6 +651,58 @@ describe("assertIsolatedDataDir and updateConfigAndToken", () => {
         () => updateConfigAndToken(dataDir, { patch: { repo: "owner/other" } }),
         (err) => err.code === "EISDIR" || err.code === "EPERM",
       );
+    });
+  });
+
+  it("defaults logging off with 2 MiB x 3 retention, validates log fields, and runs afterSave under .config.lock", async () => {
+    await withTempDir(async (dir) => {
+      assert.equal(DEFAULT_CONFIG.logLevel, "off");
+      assert.equal(DEFAULT_CONFIG.logMaxSizeMb, 2);
+      assert.equal(DEFAULT_CONFIG.logMaxFiles, 3);
+      assert.equal(LOG_LEVEL_ENV, "MAGPIE_MULTI_USAGE_LOG_LEVEL");
+      assert.equal(LOG_FILE_ENV, "MAGPIE_MULTI_USAGE_LOG_FILE");
+
+      const dataDir = path.join(dir, "log-cfg-data");
+      const paths = getConfigPaths(dataDir);
+      assert.equal(paths.logsDir, path.join(path.resolve(dataDir), "logs"));
+      assert.equal(paths.defaultLogFile, path.join(path.resolve(dataDir), "logs", "plugin.jsonl"));
+
+      const defaults = await loadConfig(dataDir);
+      assert.equal(defaults.logLevel, "off");
+      assert.equal(defaults.logMaxSizeMb, 2);
+      assert.equal(defaults.logMaxFiles, 3);
+
+      for (const [lvl, expected] of [["OFF", "off"], ["error", "error"], ["WARN", "warn"], ["info", "info"], [" debug ", "debug"]]) {
+        assert.equal(normalizeLogLevel(lvl), expected);
+      }
+      for (const badLvl of ["", "trace", 123, null, false]) {
+        assert.throws(() => normalizeLogLevel(badLvl), { code: "INVALID_LOG_LEVEL" });
+      }
+      for (const [mb, expected] of [[1, 1], ["2", 2], [5, 5], ["10", 10]]) {
+        assert.equal(normalizeLogMaxSizeMb(mb), expected);
+      }
+      for (const badMb of [0, 3, 2.5, false, null, "", "large"]) {
+        assert.throws(() => normalizeLogMaxSizeMb(badMb), { code: "INVALID_LOG_MAX_SIZE_MB" });
+      }
+      for (const [cnt, expected] of [[1, 1], ["3", 3], [5, 5], ["10", 10]]) {
+        assert.equal(normalizeLogMaxFiles(cnt), expected);
+      }
+      for (const badCnt of [0, 2, 4, 20, false, null, ""]) {
+        assert.throws(() => normalizeLogMaxFiles(badCnt), { code: "INVALID_LOG_MAX_FILES" });
+      }
+
+      let afterSaveObserved = null;
+      const updated = await updateConfigAndToken(dataDir, {
+        patch: { logLevel: "info", logMaxSizeMb: "5", logMaxFiles: "10" },
+        afterSave: async (saved) => {
+          afterSaveObserved = saved;
+          return { retentionApplied: true };
+        },
+      });
+      assert.equal(afterSaveObserved.logLevel, "info");
+      assert.equal(updated.config.logMaxSizeMb, 5);
+      assert.equal(updated.config.logMaxFiles, 10);
+      assert.deepEqual(updated.afterSaveResult, { retentionApplied: true });
     });
   });
 });

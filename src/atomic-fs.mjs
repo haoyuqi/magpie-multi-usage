@@ -115,28 +115,34 @@ export async function verifyTrustedAncestors(
 /**
  * Open a regular singly-linked file without following symlinks or blocking on
  * special files (FIFOs), verify ownership and permissions on the opened handle,
- * and return its UTF-8 contents read directly from that handle.
+ * and return `{ handle, stat }`. Never passes O_TRUNC.
  */
-export async function openVerifiedRegularFile(
+export async function openVerifiedFileHandle(
   filePath,
   {
     platform = process.platform,
     getuid = process.getuid,
     allowRootOwner = false,
     requirePrivateMode = false,
+    mode = "r",
     openImpl = fs.open,
     lstatImpl = fs.lstat,
     constants = fs.constants,
   } = {},
 ) {
-  let flags = "r";
+  let flags = mode;
   let selfUid = null;
   if (platform !== "win32") {
     if (typeof getuid !== "function" || !constants?.O_NOFOLLOW || !constants?.O_NONBLOCK) {
       throw createInsecurePathError(filePath);
     }
     selfUid = getuid();
-    flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    const baseFlag = mode === "r+"
+      ? constants.O_RDWR
+      : mode === "a"
+        ? (constants.O_WRONLY | constants.O_APPEND)
+        : constants.O_RDONLY;
+    flags = baseFlag | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   }
 
   let handle;
@@ -164,6 +170,19 @@ export async function openVerifiedRegularFile(
     if (lst.isSymbolicLink() || lst.dev !== st.dev || lst.ino !== st.ino) {
       throw createInsecurePathError(filePath);
     }
+    return { handle, stat: st };
+  } catch (err) {
+    await safeCloseHandle(handle);
+    throw err;
+  }
+}
+
+/**
+ * Open a verified regular file read-only and return its UTF-8 contents.
+ */
+export async function openVerifiedRegularFile(filePath, options = {}) {
+  const { handle } = await openVerifiedFileHandle(filePath, { ...options, mode: "r" });
+  try {
     return await handle.readFile("utf8");
   } finally {
     await safeCloseHandle(handle);
@@ -552,10 +571,17 @@ async function acquireCustomMockLock(
  * reclaims confirmed-dead stale locks via a nonce-scoped claim without ever
  * breaking ambiguous or live locks by age alone.
  */
-async function createExclusiveWithPayload(targetPath, payload) {
+/**
+ * Atomically create a private file using O_CREAT | O_EXCL (plus O_NOFOLLOW |
+ * O_NONBLOCK on POSIX) without ever following symlinks or blocking on FIFOs.
+ */
+export async function createExclusiveWithPayload(targetPath, payload, mode = 0o600, { platform = process.platform } = {}) {
+  const flags = platform !== "win32" && fs.constants?.O_NOFOLLOW && fs.constants?.O_NONBLOCK
+    ? (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    : "wx";
   let handle;
   try {
-    handle = await fs.open(targetPath, "wx", 0o600);
+    handle = await fs.open(targetPath, flags, mode);
     await handle.writeFile(payload, "utf8");
     const st = await handle.stat();
     await handle.close();

@@ -59,7 +59,7 @@ magpie-multi-usage --version
 
 ### `status` (read-only)
 
-Inspect plugin configuration metadata, resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects):
+Inspect plugin configuration metadata, effective logging configuration (`logging` object), resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects):
 
 ```bash
 magpie-multi-usage status
@@ -152,14 +152,14 @@ printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage config clear-token
 ```
 
-Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
+Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `logLevel`, `effectiveLogLevel`, `logLevelSource`, `logMaxSizeMb`, `logMaxFiles`, `logFilePath`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
 
 Writable keys for `config set <key> <value>`:
-- **Strings**: `deviceName`, `lang` (`auto|en|zh`), `repo`, `branch`, `prefix`
+- **Strings**: `deviceName`, `lang` (`auto|en|zh`), `repo`, `branch`, `prefix`, `logLevel` (`off|error|warn|info|debug`)
 - **Booleans** (`true|1|false|0`): `pushEnabled`, `filterForwarded`
-- **Integers**: `port` (`1024–65535`), `pushIntervalSec` (`30–86400`), `autoSyncIntervalMin` (`0|3|15|30|60`)
+- **Integers**: `port` (`1024–65535`), `pushIntervalSec` (`30–86400`), `autoSyncIntervalMin` (`0|3|15|30|60`), `logMaxSizeMb` (`1|2|5|10`), `logMaxFiles` (`1|3|5|10`)
 
-Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`.
+Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`. Mutating `config` writes also enforce saved log retention (`enforceLogRetention`) and emit a `cli.command` debug log entry when logging is enabled (read-only commands write zero log lines).
 
 ### `devices`
 
@@ -200,6 +200,29 @@ Checks performed:
 - `remote_cache` — verifies cached remote device snapshots.
 - `service_health` — probes `http://127.0.0.1:<port>/api/health`.
 - `locks` — inspects `<dataDir>` for dead-owner locks, stale locks, unreadable locks, or orphaned `.tmp.*` / `.reclaim.*` artifacts.
+- `logging` — validates effective log config, `MAGPIE_MULTI_USAGE_LOG_FILE` / `MAGPIE_MULTI_USAGE_LOG_LEVEL` overrides, owner binding, and stuck `<logFile>.lock*` artifacts in the log directory.
+
+### `logs`
+
+Read, tail, or clear structured redacted JSONL plugin logs (disabled by default until `logLevel` or `MAGPIE_MULTI_USAGE_LOG_LEVEL` is set):
+
+```bash
+# Show up to 200 recent log lines (formatted text, or raw JSONL with --raw)
+magpie-multi-usage logs
+magpie-multi-usage logs --limit 50 --level info --json
+magpie-multi-usage logs --raw
+
+# Follow new log lines cleanly until interrupted
+magpie-multi-usage logs --follow
+
+# Clear active and rotated archive files (safe even if config.json is unreadable)
+magpie-multi-usage logs --clear
+```
+
+Notes:
+- `--limit <1-500>` defaults to `200`; `--level` accepts `error`, `warn`, `info`, or `debug` (passing `off` exits `2`).
+- `--clear` cannot be combined with `--follow`, `--raw`, `--limit`, or `--level` (exits `2`).
+- Read-only `logs` invocations never create missing log directories or emit `cli.command` entries.
 
 ## 4. Common headless workflows
 

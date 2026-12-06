@@ -154,5 +154,21 @@ describe("index.mjs plugin entrypoint", () => {
       await stopPluginServerForTests();
     }
   });
+
+  it("wires structured file logger on startPluginServer when logLevel is enabled", async () => {
+    await withTempDir(async (dir) => {
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      const handle = await startPluginServer({ directory: magpieDir }, { port: 0, dataDir: dir, logLevel: "info" });
+      try {
+        assert.ok(handle.port > 0);
+      } finally {
+        await stopPluginServerForTests();
+      }
+      const raw = await fs.readFile(path.join(dir, "logs", "plugin.jsonl"), "utf8");
+      assert.ok(raw.includes("server.ready"));
+      assert.ok(raw.includes("server.closed"));
+    });
+  });
 });
 

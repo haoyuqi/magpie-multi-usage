@@ -52,6 +52,10 @@ Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch betw
 | **Device display name** | `deviceName` | `""` | Optional friendly label (up to 80 characters). When blank, falls back to Magpie's `usage-computer.json` name, then OS hostname, then device ID. |
 | **Exclude forwarded requests** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
 | **Automatic sync interval** | `autoSyncIntervalMin` | `3` | Choose **Manual**, **3**, **15**, **30**, or **60 minutes**. See [Scheduled sync](#scheduled-sync). |
+| **Logging** *(collapsible section)* | `logLevel` | `"off"` | Diagnostic structured JSONL log verbosity: **Off**, **Error**, **Warning**, **Info**, or **Debug**. Disabled by default (no log files or directories created until enabled). |
+| **Max size per file** | `logMaxSizeMb` | `2` | Maximum active/archive log file size in MiB before rotation (`1`, `2`, `5`, or `10`). Disabled when effective logging is off. |
+| **Retained files** | `logMaxFiles` | `3` | Total log files retained including the active `plugin.jsonl` plus rotated `.1..N` archives (`1`, `3`, `5`, or `10`). Disabled when effective logging is off. |
+| **Log file path** | *(read-only)* | `<dataDir>/logs/plugin.jsonl` | Active validated JSONL log target (or **Disabled** if an override path is unsafe or conflicting), accompanied by **View recent logs** and **Clear logs** actions. |
 
 ### Sync Repository
 
@@ -96,6 +100,9 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 | `autoSyncIntervalMin` | `3` | [Scheduled sync](#scheduled-sync) in minutes. Use `0` for Manual, or `3`, `15`, `30`, or `60`. |
 | `pushIntervalSec` | `300` | Minimum debounce interval in seconds (`30`–`86400`) between automatic hook-triggered pushes. |
 | `filterForwarded` | `true` | Exclude cross-Magpie forwarded calls (`via !== ""`) to prevent double-counting. |
+| `logLevel` | `"off"` | Structured diagnostic log level (`off`, `error`, `warn`, `info`, or `debug`). Creates zero log files when `off`. |
+| `logMaxSizeMb` | `2` | Per-file log size cap in MiB before rotation (`1`, `2`, `5`, or `10`). |
+| `logMaxFiles` | `3` | Total log files retained including active `plugin.jsonl` (`1`, `3`, `5`, or `10`). |
 | `lang` *(config.json)* | `"auto"` | UI language (`auto`, `en`, or `zh`), persisted in `<dataDir>/config.json`. |
 
 ### Environment variables
@@ -104,6 +111,8 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | Fine-grained GitHub PAT. Takes precedence over `<dataDir>/credentials.json`. |
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | Override plugin data directory. Precedence: `MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` or `~/.local/share/magpie-multi-usage` (POSIX) / `%LOCALAPPDATA%\magpie-multi-usage` (Windows). |
+| `MAGPIE_MULTI_USAGE_LOG_LEVEL` | Optional runtime log level override (`off`, `error`, `warn`, `info`, `debug`), taking precedence over `config.json` `logLevel`. |
+| `MAGPIE_MULTI_USAGE_LOG_FILE` | Optional absolute path override for the structured JSONL log file. Must stay outside Magpie config dirs, avoid reserved suffixes/storage paths, and match `.owner` ownership for the active `<dataDir>`. |
 | `MAGPIE_ADDR` | Optional loopback Magpie gateway address (falls back to read-only `<magpieConfigDir>/settings.json`, then `http://127.0.0.1:3425`). |
 | `MAGPIE_CONFIG_DIR` | Optional read-only Magpie configuration directory path (falls back to `$XDG_CONFIG_HOME/magpie`, then `~/.config/magpie`). |
 

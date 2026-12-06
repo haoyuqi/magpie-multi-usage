@@ -1465,6 +1465,156 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.equal(byName.local_ledger.status, "fail");
       assert.equal(byName.remote_cache.code, "SKIPPED");
       assert.equal(byName.locks.status, "fail");
+      assert.equal(byName.logging.code, "SKIPPED");
+    });
+  });
+
+  it("manages log config keys, status/doctor logging checks, and the logs subcommand (text, raw, json, follow, clear)", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withMagpieId: "1111111111111111" });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+
+      const st0 = await runCaptured([...base, "--json", "status"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(st0.exitCode, 0);
+      assert.equal(JSON.parse(st0.stdout).logging.logLevel, "off");
+      await assert.rejects(() => fs.stat(getConfigPaths(envSetup.dataDir).logsDir), { code: "ENOENT" });
+
+      const setLvl = await runCaptured([...base, "--json", "config", "set", "logLevel", "debug"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(setLvl.exitCode, 0);
+      assert.equal(JSON.parse(setLvl.stdout).retentionApplied, true);
+
+      const getLogLevel = await runCaptured([...base, "--json", "config", "get", "effectiveLogLevel"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(JSON.parse(getLogLevel.stdout).value, "debug");
+
+      const logsJson = await runCaptured([...base, "--json", "logs", "--limit", "50", "--level", "debug"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(logsJson.exitCode, 0);
+      const parsedLogs = JSON.parse(logsJson.stdout);
+      assert.equal(parsedLogs.entries.some((e) => e.event === "cli.command" && e.meta.command === "config"), true);
+
+      for (const badLogArgs of [
+        ["logs", "extra-pos"],
+        ["logs", "--clear", "--follow"],
+        ["logs", "--limit", "0"],
+        ["logs", "--level", "off"],
+      ]) {
+        const bad = await runCaptured([...base, ...badLogArgs], { homeDir: envSetup.homeDir });
+        assert.equal(bad.exitCode, 2, badLogArgs.join(" "));
+      }
+
+      const logsRaw = await runCaptured([...base, "logs", "--raw", "--limit", "5"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(logsRaw.exitCode, 0);
+      assert.ok(JSON.parse(logsRaw.stdout.trim().split("\n")[0]).event);
+
+      const controller = new AbortController();
+      let pollCount = 0;
+      const followRes = await runCaptured([...base, "logs", "--follow", "--json"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 10,
+        maxFollowTicks: 2,
+        sleep: async () => {
+          pollCount += 1;
+          if (pollCount === 1) {
+            await runCaptured([...base, "config", "set", "logMaxFiles", "5"], { homeDir: envSetup.homeDir });
+          } else {
+            controller.abort();
+          }
+        },
+        signal: controller.signal,
+      });
+      assert.equal(followRes.exitCode, 0);
+      assert.ok(followRes.stdout.includes("cli.command"));
+
+      const docHealthy = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(JSON.parse(docHealthy.stdout).checks.find((c) => c.name === "logging").status, "ok");
+
+      const docWarnEnv = await runCaptured([...base, "--json", "doctor", "--strict"], {
+        homeDir: envSetup.homeDir,
+        env: { MAGPIE_MULTI_USAGE_LOG_FILE: "rel.jsonl" },
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(docWarnEnv.exitCode, 3);
+      assert.equal(JSON.parse(docWarnEnv.stdout).checks.find((c) => c.name === "logging").code, "INVALID_LOG_FILE_ENV");
+
+      // Owner conflict / insecure target fails doctor logging check; stuck log lock fails as STUCK_LOCK
+      const docOwnerConflict = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        env: { MAGPIE_MULTI_USAGE_LOG_FILE: path.join(envSetup.magpieDir, "bad.jsonl") },
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(docOwnerConflict.exitCode, 3);
+      assert.equal(JSON.parse(docOwnerConflict.stdout).checks.find((c) => c.name === "logging").code, "INSECURE_LOG_TARGET");
+
+      await fs.writeFile(`${getConfigPaths(envSetup.dataDir).defaultLogFile}.lock.tmp.1.z`, "x", { mode: 0o600 });
+      const docStuckLock = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(docStuckLock.exitCode, 3);
+      assert.equal(JSON.parse(docStuckLock.stdout).checks.find((c) => c.name === "logging").code, "STUCK_LOCK");
+      await fs.unlink(`${getConfigPaths(envSetup.dataDir).defaultLogFile}.lock.tmp.1.z`);
+
+      // follow without explicit AbortSignal + default sleep exercises signal cleanup & default sleepImpl
+      const followNoSignal = await runCaptured([...base, "logs", "--follow"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 1,
+      });
+      assert.equal(followNoSignal.exitCode, 0);
+
+      // Overlap mismatch in --follow when logs are cleared & rewritten between ticks
+      let mismatchTick = 0;
+      const followMismatch = await runCaptured([...base, "logs", "--follow", "--json"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 2,
+        sleep: async () => {
+          mismatchTick += 1;
+          if (mismatchTick === 1) {
+            await runCaptured([...base, "logs", "--clear"], { homeDir: envSetup.homeDir });
+            await runCaptured([...base, "config", "set", "logMaxFiles", "5"], { homeDir: envSetup.homeDir });
+          }
+        },
+      });
+      assert.equal(followMismatch.exitCode, 0);
+      assert.ok(followMismatch.stdout.includes("cli.command"));
+
+      // Clear via CLI logs --clear and verify empty text / raw / disabled output
+      const clearRes = await runCaptured([...base, "--json", "logs", "--clear"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(clearRes.exitCode, 0);
+      assert.ok(JSON.parse(clearRes.stdout).removed >= 1);
+
+      const emptyHuman = await runCaptured([...base, "logs"], { homeDir: envSetup.homeDir });
+      assert.equal(emptyHuman.exitCode, 0);
+      assert.ok(emptyHuman.stdout.includes("No log entries found."));
+
+      const emptyRaw = await runCaptured([...base, "logs", "--raw"], { homeDir: envSetup.homeDir });
+      assert.equal(emptyRaw.exitCode, 0);
+      assert.equal(emptyRaw.stdout, "");
+
+      const disabledHuman = await runCaptured([...base, "logs"], {
+        homeDir: envSetup.homeDir,
+        env: { MAGPIE_MULTI_USAGE_LOG_FILE: "rel.jsonl" },
+      });
+      assert.equal(disabledHuman.exitCode, 0);
+      assert.ok(disabledHuman.stdout.includes("Logging disabled (INVALID_LOG_FILE_ENV)."));
     });
   });
 });

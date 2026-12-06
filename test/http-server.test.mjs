@@ -1608,4 +1608,122 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       }
     });
   });
+
+  it("exposes GET/POST /api/logs, persists log config + retention, and emits redacted server/http logs", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+      const { createLogger } = await import("../src/logger.mjs");
+      const logger = createLogger({ dataDir, magpieConfigDir: magpieDir, env: {} });
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        logger,
+      });
+      try {
+        // Default logLevel === "off": GET /api/logs is read-only and creates zero logs/ dirs
+        const initLogs = await rawHttpRequest({
+          port: handle.port,
+          method: "GET",
+          requestPath: "/api/logs",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(initLogs.status, 200);
+        assert.deepEqual(JSON.parse(initLogs.text).entries, []);
+
+        // Enable debug logging via POST /api/config + test invalid query params + 401/403 guard logs
+        const saveRes = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token, "Content-Type": "application/json" },
+          body: JSON.stringify({ logLevel: "debug", logMaxSizeMb: 2, logMaxFiles: 3 }),
+        });
+        assert.equal(saveRes.status, 200);
+        const saveBody = JSON.parse(saveRes.text);
+        assert.equal(saveBody.logLevel, "debug");
+        assert.equal(saveBody.retentionApplied, true);
+
+        const badTokenRes = await rawHttpRequest({
+          port: handle.port,
+          method: "GET",
+          requestPath: "/api/logs?limit=10",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: "wrong-token" },
+        });
+        assert.equal(badTokenRes.status, 401);
+
+        const badHostRes = await rawHttpRequest({
+          port: handle.port,
+          method: "GET",
+          requestPath: "/api/logs",
+          headers: { Host: "evil.example:80", [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(badHostRes.status, 403);
+
+        for (const badQs of ["/api/logs?limit=abc", "/api/logs?level=off"]) {
+          const r = await rawHttpRequest({
+            port: handle.port,
+            method: "GET",
+            requestPath: badQs,
+            headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token },
+          });
+          assert.equal(r.status, 400, badQs);
+        }
+
+        await logger.flush();
+        const logsRes = await rawHttpRequest({
+          port: handle.port,
+          method: "GET",
+          requestPath: "/api/logs?limit=50&level=debug",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token },
+        });
+        assert.equal(logsRes.status, 200);
+        const parsedLogs = JSON.parse(logsRes.text);
+        assert.equal(parsedLogs.entries.some((e) => e.event === "http.config_saved"), true);
+        assert.equal(parsedLogs.entries.some((e) => e.event === "http.session_expired"), true);
+        assert.equal(parsedLogs.entries.some((e) => e.event === "http.guard_rejected" && e.meta.reason === "FORBIDDEN_HOST"), true);
+
+        const clearRes = await rawHttpRequest({
+          port: handle.port,
+          method: "POST",
+          requestPath: "/api/logs/clear",
+          headers: { Host: `127.0.0.1:${handle.port}`, [TOKEN_HEADER]: handle.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(clearRes.status, 200);
+        assert.equal(JSON.parse(clearRes.text).removed >= 1, true);
+      } finally {
+        await handle.close();
+      }
+
+      const invalidTargetHandle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: { MAGPIE_MULTI_USAGE_LOG_FILE: "rel.jsonl" },
+      });
+      try {
+        const badClear = await rawHttpRequest({
+          port: invalidTargetHandle.port,
+          method: "POST",
+          requestPath: "/api/logs/clear",
+          headers: {
+            Host: `127.0.0.1:${invalidTargetHandle.port}`,
+            [TOKEN_HEADER]: invalidTargetHandle.token,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        });
+        assert.equal(badClear.status, 400);
+        assert.equal(JSON.parse(badClear.text).code, "INVALID_LOG_FILE_ENV");
+      } finally {
+        await invalidTargetHandle.close();
+      }
+    });
+  });
 });

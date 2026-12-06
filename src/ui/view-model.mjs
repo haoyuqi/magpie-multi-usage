@@ -132,6 +132,28 @@ export const MESSAGES = Object.freeze({
     sessionReloading: "Plugin service restarted. Reloading dashboard...",
     sessionExpired: "Session expired after plugin restart. Reload the page to reconnect.",
     sessionExpiredWrite: "Session expired after plugin restart. Reload the page before saving again.",
+    settingsLogging: "Logging",
+    fieldLogLevel: "Log level",
+    logLevelOff: "Off",
+    logLevelError: "Error",
+    logLevelWarn: "Warning",
+    logLevelInfo: "Info",
+    logLevelDebug: "Debug",
+    fieldLogLevelEnvNote: "Overridden by MAGPIE_MULTI_USAGE_LOG_LEVEL.",
+    fieldLogLevelEnvInvalid: "Ignored invalid MAGPIE_MULTI_USAGE_LOG_LEVEL; using saved setting.",
+    logTargetDisabledNote: "File logging disabled due to unsafe or conflicting log path.",
+    fieldLogMaxSize: "Max size per file",
+    fieldLogMaxFiles: "Retained files",
+    fieldLogFile: "Log file path",
+    logFileUnavailable: "Disabled",
+    viewLogs: "View recent logs",
+    loadingLogs: "Loading logs...",
+    clearLogs: "Clear logs",
+    clearingLogs: "Clearing...",
+    logsCleared: "Logs cleared.",
+    noLogsYet: "No log entries yet.",
+    logLoadFailed: "Failed to load logs",
+    logClearFailed: "Failed to clear logs",
   }),
   zh: Object.freeze({
     title: "多端用量",
@@ -261,6 +283,28 @@ export const MESSAGES = Object.freeze({
     sessionReloading: "插件服务已重启，正在重新加载面板...",
     sessionExpired: "插件会话已过期，请刷新页面重新连接。",
     sessionExpiredWrite: "插件服务已重启导致会话过期，请刷新页面后重新保存。",
+    settingsLogging: "日志记录",
+    fieldLogLevel: "日志级别",
+    logLevelOff: "关闭",
+    logLevelError: "错误（Error）",
+    logLevelWarn: "警告（Warn）",
+    logLevelInfo: "信息（Info）",
+    logLevelDebug: "调试（Debug）",
+    fieldLogLevelEnvNote: "当前由环境变量 MAGPIE_MULTI_USAGE_LOG_LEVEL 覆盖。",
+    fieldLogLevelEnvInvalid: "已忽略无效的环境变量 MAGPIE_MULTI_USAGE_LOG_LEVEL，已回退到已保存配置。",
+    logTargetDisabledNote: "由于日志路径不安全或归属冲突，文件日志已自动禁用。",
+    fieldLogMaxSize: "单文件上限",
+    fieldLogMaxFiles: "保留文件数",
+    fieldLogFile: "日志文件路径",
+    logFileUnavailable: "已禁用",
+    viewLogs: "查看最近日志",
+    loadingLogs: "读取日志中...",
+    clearLogs: "清空日志",
+    clearingLogs: "清空中...",
+    logsCleared: "日志已清空。",
+    noLogsYet: "暂无日志记录。",
+    logLoadFailed: "读取日志失败",
+    logClearFailed: "清空日志失败",
   }),
 });
 
@@ -946,4 +990,39 @@ export function formatTestConnectionFeedback(res, lang = "en") {
     parts.push(t(lang, "readOnlyNote"));
   }
   return `${t(lang, "testSuccess")}: ${res?.repo || ""} [${parts.join(", ")}]`;
+}
+
+/**
+ * Determine the effective log level driving UI rotation disable state.
+ */
+export function resolveUiEffectiveLogLevel({ draftLevel, config } = {}) {
+  if (config?.logDisabledReason) {
+    return "off";
+  }
+  if (config?.logLevelSource === "env") {
+    return config.effectiveLogLevel || "off";
+  }
+  return draftLevel || "off";
+}
+
+/**
+ * Format the bilingual log retention ceiling hint below size/file selectors.
+ */
+export function formatLogRetentionHint(maxSizeMb, maxFiles, lang = "en") {
+  const size = Number(maxSizeMb) || 2;
+  const files = Number(maxFiles) || 3;
+  const total = size * files;
+  if (resolveLang(lang) === "zh") {
+    return `最多保留 ${files} 个文件（单文件上限 ${size} MiB，总上限约 ${total} MiB）。`;
+  }
+  return `Keeps up to ${files} file${files === 1 ? "" : "s"} (${size} MiB each, up to ${total} MiB total).`;
+}
+
+/**
+ * Format a single parsed structured log entry for inline preview rendering.
+ */
+export function formatLogPreviewLine(entry) {
+  const metaPairs = Object.entries(entry?.meta || {}).map(([k, v]) => `${k}=${v}`);
+  const metaSuffix = metaPairs.length > 0 ? ` (${metaPairs.join(" ")})` : "";
+  return `${entry?.ts || ""} [${String(entry?.level || "").toUpperCase()}] ${entry?.event || ""} — ${entry?.msg || ""}${metaSuffix}`;
 }

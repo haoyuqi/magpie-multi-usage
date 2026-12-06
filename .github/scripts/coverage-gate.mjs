@@ -40,6 +40,7 @@ const REQUIRED = [
   "src/config.mjs",
   "src/github-store.mjs",
   "src/http-server.mjs",
+  "src/logger.mjs",
   "src/magpie-client.mjs",
   "src/sync-engine.mjs",
   "src/ui/view-model.mjs",

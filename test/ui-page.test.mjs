@@ -771,6 +771,9 @@ describe("real dashboard page controller (offline)", () => {
         filterForwarded: false,
         autoSyncIntervalMin: 0,
         pushIntervalSec: 450,
+        logLevel: "off",
+        logMaxSizeMb: 2,
+        logMaxFiles: 3,
         clearToken: true,
       });
       assert.equal(interval.value, "0", "Manual should survive the save response");
@@ -1543,6 +1546,135 @@ describe("real dashboard page controller (offline)", () => {
         await settleUntil(() => true);
         assert.equal(refreshCalls.length, 1, "Manual mode must skip boot pullIfStale");
         assert.deepEqual(refreshCalls[0], { range: "7d", device: "all", push: false, pull: false });
+      });
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it("renders Settings Logging controls, live disabled rotation, view/clear logs, and session 401 safety", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document);
+    const navTracker = trackLocationNavigation(window);
+    const storedConfig = {
+      repo: "",
+      branch: "",
+      prefix: "devices",
+      deviceId: "1111111111111111",
+      deviceName: "Local",
+      lang: "en",
+      pushEnabled: true,
+      filterForwarded: true,
+      autoSyncIntervalMin: 3,
+      pushIntervalSec: 300,
+      tokenConfigured: false,
+      tokenSource: "none",
+      tokenHint: "",
+      logLevel: "off",
+      effectiveLogLevel: "off",
+      logLevelSource: "config",
+      logLevelEnvWarning: null,
+      logDisabledReason: null,
+      logMaxSizeMb: 2,
+      logMaxFiles: 3,
+      logFilePath: "/tmp/magpie-data/logs/plugin.jsonl",
+    };
+    let expireLogs = false;
+    let bootDone = false;
+
+    const fetchImpl = async (input, init = {}) => {
+      const url = String(input);
+      if (url.startsWith("./api/config")) {
+        return response(storedConfig);
+      }
+      if (url.startsWith("./api/summary")) {
+        return response(makeSummary("7d"));
+      }
+      if (url.startsWith("./api/refresh")) {
+        bootDone = true;
+        return response({ summary: makeSummary("7d"), local: { ok: true }, push: { ok: true, skipped: true }, pull: { ok: true, skipped: true } });
+      }
+      if (url.startsWith("./api/logs/clear")) {
+        if (expireLogs) {
+          return errorResponse(401, { error: "Session expired after restart.", code: "SESSION_EXPIRED" });
+        }
+        return response({ ok: true, removed: 1 });
+      }
+      if (url.startsWith("./api/logs")) {
+        if (expireLogs) {
+          return errorResponse(401, { error: "Session expired after restart.", code: "SESSION_EXPIRED" });
+        }
+        return response({
+          ok: true,
+          entries: [
+            { ts: "2026-12-06T00:00:00.000Z", level: "info", component: "server", event: "server.ready", msg: "Local plugin HTTP server listening.", meta: { port: 18792 } },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    try {
+      await withFreshAppImport(async (moduleUrl) => {
+        await import(moduleUrl);
+        await settleUntil(() => bootDone && document.getElementById("refresh-btn").disabled === false, {
+          message: "boot did not complete for logging UI test",
+        });
+
+        fireEvent(document.getElementById("settings-btn"), "click");
+        const logLevelEl = document.getElementById("cfg-log-level");
+        const logMaxSizeEl = document.getElementById("cfg-log-max-size");
+        const logMaxFilesEl = document.getElementById("cfg-log-max-files");
+        const logFileEl = document.getElementById("cfg-log-file");
+        const viewLogsBtn = document.getElementById("view-logs-btn");
+        const clearLogsBtn = document.getElementById("clear-logs-btn");
+        const previewEl = document.getElementById("log-preview");
+        const feedbackEl = document.getElementById("drawer-feedback");
+
+        await settleUntil(() => !document.getElementById("settings-form").hasAttribute("inert"), {
+          message: "settings drawer did not load config",
+        });
+
+        // Default off disables rotation selects without erasing their values; changing to debug enables them live.
+        assert.equal(logLevelEl.value, "off");
+        assert.equal(logMaxSizeEl.disabled, true);
+        assert.equal(logMaxFilesEl.disabled, true);
+        assert.equal(logFileEl.value, "/tmp/magpie-data/logs/plugin.jsonl");
+        assert.equal(previewEl.classList.contains("hidden"), true);
+
+        logLevelEl.value = "debug";
+        fireEvent(logLevelEl, "change");
+        assert.equal(logMaxSizeEl.disabled, false);
+        assert.equal(logMaxFilesEl.disabled, false);
+
+        // View & clear logs render safe textContent and keep Settings open.
+        fireEvent(viewLogsBtn, "click");
+        await settleUntil(() => !viewLogsBtn.disabled && !previewEl.classList.contains("hidden"), {
+          message: "log preview did not render",
+        });
+        assert.ok(previewEl.textContent.includes("server.ready"));
+        assert.ok(previewEl.textContent.includes("port=18792"));
+
+        fireEvent(clearLogsBtn, "click");
+        await settleUntil(() => !clearLogsBtn.disabled && feedbackEl.textContent.includes("Logs cleared."), {
+          message: "clear logs feedback did not render",
+        });
+        assert.equal(previewEl.textContent, "No log entries yet.");
+
+        // 401 SESSION_EXPIRED on View/Clear logs preserves drawer & never reloads.
+        expireLogs = true;
+        fireEvent(viewLogsBtn, "click");
+        await settleUntil(() => !viewLogsBtn.disabled && feedbackEl.textContent.includes("Failed to load logs"), {
+          message: "view logs 401 feedback did not render",
+        });
+        fireEvent(clearLogsBtn, "click");
+        await settleUntil(() => !clearLogsBtn.disabled && feedbackEl.textContent.includes("Failed to clear logs"), {
+          message: "clear logs 401 feedback did not render",
+        });
+        assert.deepEqual(navTracker.replaceTargets, []);
+        assert.equal(navTracker.getReloadCalls(), 0);
       });
     } finally {
       restoreGlobals();

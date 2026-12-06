@@ -14,6 +14,8 @@ import {
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
+  formatLogPreviewLine,
+  formatLogRetentionHint,
   formatPercent,
   formatSyncFooterMeta,
   formatTestConnectionFeedback,
@@ -22,6 +24,7 @@ import {
   formatUsd,
   isUnverifiedEmptyTrendPoint,
   resolveLang,
+  resolveUiEffectiveLogLevel,
   statusLabel,
   summarySelectionKey,
   t,
@@ -260,11 +263,26 @@ function renderStaticText() {
       : t(state.lang, "autoSyncMinutes").replace("{minutes}", option.value);
   }
   document.getElementById("lbl-push-interval").textContent = t(state.lang, "fieldPushInterval");
+  document.getElementById("lbl-settings-logging").textContent = t(state.lang, "settingsLogging");
+  document.getElementById("lbl-log-level").textContent = t(state.lang, "fieldLogLevel");
+  document.getElementById("opt-log-off").textContent = t(state.lang, "logLevelOff");
+  document.getElementById("opt-log-error").textContent = t(state.lang, "logLevelError");
+  document.getElementById("opt-log-warn").textContent = t(state.lang, "logLevelWarn");
+  document.getElementById("opt-log-info").textContent = t(state.lang, "logLevelInfo");
+  document.getElementById("opt-log-debug").textContent = t(state.lang, "logLevelDebug");
+  document.getElementById("lbl-log-max-size").textContent = t(state.lang, "fieldLogMaxSize");
+  document.getElementById("lbl-log-max-files").textContent = t(state.lang, "fieldLogMaxFiles");
+  document.getElementById("lbl-log-file").textContent = t(state.lang, "fieldLogFile");
+  const viewLogsBtn = document.getElementById("view-logs-btn");
+  const clearLogsBtn = document.getElementById("clear-logs-btn");
+  viewLogsBtn.textContent = t(state.lang, viewLogsBtn.disabled ? "loadingLogs" : "viewLogs");
+  clearLogsBtn.textContent = t(state.lang, clearLogsBtn.disabled ? "clearingLogs" : "clearLogs");
   const testBtn = document.getElementById("test-conn-btn");
   const saveBtn = document.getElementById("save-cfg-btn");
   testBtn.textContent = t(state.lang, testBtn.disabled ? "testing" : "testConnection");
   saveBtn.textContent = t(state.lang, saveBtn.disabled ? "saving" : "saveAndSync");
 
+  renderLoggingState();
   renderTokenStatus();
   renderRefreshButton();
   renderRangeGroup();
@@ -872,6 +890,38 @@ function setFeedback(text, kind = "ok") {
   box.textContent = text;
 }
 
+function renderLoggingState() {
+  const levelSelect = document.getElementById("cfg-log-level");
+  const sizeSelect = document.getElementById("cfg-log-max-size");
+  const filesSelect = document.getElementById("cfg-log-max-files");
+  const helpNode = document.getElementById("lbl-log-level-help");
+  const retentionHelpNode = document.getElementById("lbl-log-retention-help");
+  const fileInput = document.getElementById("cfg-log-file");
+
+  const effectiveLevel = resolveUiEffectiveLogLevel({
+    draftLevel: levelSelect.value || "off",
+    config: state.config,
+  });
+  const disabled = effectiveLevel === "off";
+  sizeSelect.disabled = disabled;
+  filesSelect.disabled = disabled;
+
+  if (state.config?.logDisabledReason) {
+    helpNode.textContent = t(state.lang, "logTargetDisabledNote");
+  } else if (state.config?.logLevelSource === "env") {
+    helpNode.textContent = t(state.lang, "fieldLogLevelEnvNote");
+  } else if (state.config?.logLevelEnvWarning) {
+    helpNode.textContent = t(state.lang, "fieldLogLevelEnvInvalid");
+  } else {
+    helpNode.textContent = "";
+  }
+
+  retentionHelpNode.textContent = formatLogRetentionHint(sizeSelect.value, filesSelect.value, state.lang);
+  fileInput.value = state.config?.logDisabledReason
+    ? t(state.lang, "logFileUnavailable")
+    : (state.config?.logFilePath || "");
+}
+
 function populateSettingsForm(cfg) {
   state.config = cfg;
   state.clearTokenRequested = false;
@@ -888,7 +938,11 @@ function populateSettingsForm(cfg) {
   document.getElementById("cfg-filter-forwarded").checked = cfg.filterForwarded !== false;
   document.getElementById("cfg-auto-sync-interval").value = String(cfg.autoSyncIntervalMin ?? DEFAULT_AUTO_SYNC_INTERVAL);
   document.getElementById("cfg-push-interval").value = String(cfg.pushIntervalSec || 300);
+  document.getElementById("cfg-log-level").value = cfg.logLevel || "off";
+  document.getElementById("cfg-log-max-size").value = String(cfg.logMaxSizeMb || 2);
+  document.getElementById("cfg-log-max-files").value = String(cfg.logMaxFiles || 3);
 
+  renderLoggingState();
   renderTokenStatus();
   if (state.summary) {
     renderSyncFooter(state.summary);
@@ -975,6 +1029,10 @@ async function openSettingsDrawer() {
       form.removeAttribute("inert");
       if (!form.classList.contains("settings-load-error")) {
         document.getElementById("settings-advanced").removeAttribute("open");
+        document.getElementById("settings-logging").removeAttribute("open");
+        const preview = document.getElementById("log-preview");
+        preview.classList.add("hidden");
+        preview.textContent = "";
         selectSettingsTab(document.getElementById("settings-tab-general"));
       }
     }
@@ -1151,6 +1209,9 @@ function readFormPayload() {
     filterForwarded: document.getElementById("cfg-filter-forwarded").checked,
     autoSyncIntervalMin: Number(document.getElementById("cfg-auto-sync-interval").value || DEFAULT_AUTO_SYNC_INTERVAL),
     pushIntervalSec: Number(document.getElementById("cfg-push-interval").value) || 300,
+    logLevel: document.getElementById("cfg-log-level").value || "off",
+    logMaxSizeMb: Number(document.getElementById("cfg-log-max-size").value) || 2,
+    logMaxFiles: Number(document.getElementById("cfg-log-max-files").value) || 3,
   };
   const tokenInput = document.getElementById("cfg-token").value.trim();
   if (tokenInput) {
@@ -1159,6 +1220,54 @@ function readFormPayload() {
     payload.clearToken = true;
   }
   return payload;
+}
+
+async function handleViewLogs() {
+  const btn = document.getElementById("view-logs-btn");
+  const preview = document.getElementById("log-preview");
+  if (btn.disabled) {
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = t(state.lang, "loadingLogs");
+  try {
+    const res = await apiFetch("./api/logs?limit=200", { allowSessionReload: false });
+    const entries = Array.isArray(res?.entries) ? res.entries : [];
+    preview.classList.remove("hidden");
+    preview.textContent = entries.length > 0
+      ? entries.map((entry) => formatLogPreviewLine(entry)).join("\n")
+      : t(state.lang, "noLogsYet");
+  } catch (err) {
+    setFeedback(`${t(state.lang, "logLoadFailed")}: ${err.message}`, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t(state.lang, "viewLogs");
+  }
+}
+
+async function handleClearLogs() {
+  const btn = document.getElementById("clear-logs-btn");
+  const preview = document.getElementById("log-preview");
+  if (btn.disabled) {
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = t(state.lang, "clearingLogs");
+  try {
+    await apiFetch("./api/logs/clear", {
+      method: "POST",
+      allowSessionReload: false,
+      body: {},
+    });
+    preview.classList.remove("hidden");
+    preview.textContent = t(state.lang, "noLogsYet");
+    setFeedback(t(state.lang, "logsCleared"), "ok");
+  } catch (err) {
+    setFeedback(`${t(state.lang, "logClearFailed")}: ${err.message}`, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t(state.lang, "clearLogs");
+  }
 }
 
 async function handleTestConnection() {
@@ -1318,6 +1427,11 @@ function wireEvents() {
     document.getElementById("cfg-token").value = "";
     renderTokenStatus();
   });
+  document.getElementById("cfg-log-level").addEventListener("change", renderLoggingState);
+  document.getElementById("cfg-log-max-size").addEventListener("change", renderLoggingState);
+  document.getElementById("cfg-log-max-files").addEventListener("change", renderLoggingState);
+  document.getElementById("view-logs-btn").addEventListener("click", handleViewLogs);
+  document.getElementById("clear-logs-btn").addEventListener("click", handleClearLogs);
   document.getElementById("test-conn-btn").addEventListener("click", handleTestConnection);
   document.getElementById("save-cfg-btn").addEventListener("click", handleSaveSettings);
   document.getElementById("settings-form").addEventListener("submit", handleSaveSettings);

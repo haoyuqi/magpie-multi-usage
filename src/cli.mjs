@@ -29,6 +29,16 @@ import {
 } from "./config.mjs";
 import { createGitHubRelayStore } from "./github-store.mjs";
 import {
+  clearLogFiles,
+  createLogger,
+  DEFAULT_LOG_READ_LIMIT,
+  enforceLogRetention,
+  LOG_LEVEL_WEIGHT,
+  MAX_LOG_READ_LIMIT,
+  readLogEntries,
+  resolveEffectiveLogConfig,
+} from "./logger.mjs";
+import {
   DEVICE_ID_PATTERN,
   listLocalMonths,
   loadLocalMonthRows,
@@ -40,6 +50,7 @@ import {
   getAutoPullDecision,
   resolveEffectiveDeviceIdentity,
 } from "./sync-engine.mjs";
+import { formatLogPreviewLine } from "./ui/view-model.mjs";
 
 const MAX_STDIN_TOKEN_BYTES = 4096;
 const HEALTH_PROBE_TIMEOUT_MS = 1000;
@@ -56,14 +67,20 @@ const READ_PUBLIC_KEYS = new Set([
   "pushIntervalSec",
   "autoSyncIntervalMin",
   "filterForwarded",
+  "logLevel",
+  "effectiveLogLevel",
+  "logLevelSource",
+  "logMaxSizeMb",
+  "logMaxFiles",
+  "logFilePath",
   "deviceId",
   "tokenConfigured",
   "tokenSource",
   "tokenHint",
 ]);
 const BOOLEAN_SET_KEYS = new Set(["pushEnabled", "filterForwarded"]);
-const INT_SET_KEYS = new Set(["port", "pushIntervalSec", "autoSyncIntervalMin"]);
-const STRING_SET_KEYS = new Set(["deviceName", "lang", "repo", "branch", "prefix"]);
+const INT_SET_KEYS = new Set(["port", "pushIntervalSec", "autoSyncIntervalMin", "logMaxSizeMb", "logMaxFiles"]);
+const STRING_SET_KEYS = new Set(["deviceName", "lang", "repo", "branch", "prefix", "logLevel"]);
 const SUMMARY_RANGES = new Set(["today", "7d", "30d", "all"]);
 const SUMMARY_BREAKDOWNS = new Set(["agents", "models", "providers"]);
 
@@ -91,6 +108,11 @@ const ALL_OPTIONS = {
   fetch: { type: "boolean", default: false },
   "fail-on-findings": { type: "boolean", default: false },
   strict: { type: "boolean", default: false },
+  limit: { type: "string" },
+  level: { type: "string" },
+  follow: { type: "boolean", default: false },
+  raw: { type: "boolean", default: false },
+  clear: { type: "boolean", default: false },
 };
 
 const COMMAND_ALLOWED_FLAGS = {
@@ -101,6 +123,7 @@ const COMMAND_ALLOWED_FLAGS = {
   config: new Set(["stdin"]),
   devices: new Set(["fetch", "fail-on-findings"]),
   doctor: new Set(["strict"]),
+  logs: new Set(["limit", "level", "follow", "raw", "clear"]),
 };
 
 const GLOBAL_FLAGS = new Set(["json", "data-dir", "magpie-config-dir", "no-color", "help", "version"]);
@@ -217,6 +240,7 @@ function buildHelpText(command = "") {
       "  magpie-multi-usage devices audit [--fetch] [--fail-on-findings]",
     ].join("\n"),
     doctor: "Usage: magpie-multi-usage doctor [--strict]\n\nRun read-only offline and service diagnostics.",
+    logs: "Usage: magpie-multi-usage logs [--limit <1-500>] [--level <error|warn|info|debug>] [--follow] [--raw] [--clear]\n\nRead, tail, or clear structured plugin logs.",
   };
 
   if (command && byCommand[command]) {
@@ -237,6 +261,7 @@ function buildHelpText(command = "") {
     "  config               Manage config.json settings and 0600 credentials.json token",
     "  devices              List configured/cached devices and audit duplicate identities",
     "  doctor               Run non-mutating environment and storage health checks",
+    "  logs                 Read, follow, or clear structured plugin logs",
     "",
     "Global options:",
     "  --json                     Emit machine-readable JSON on stdout",
@@ -414,7 +439,12 @@ async function checkLocalLedgerPrefixMatch({ dataDir, month, day, oldDay, newDay
 async function inspectLockArtifacts(
   dataDir,
   nowFn,
-  { platform = process.platform, killImpl = process.kill, readdirImpl = fs.readdir } = {},
+  {
+    platform = process.platform,
+    killImpl = process.kill,
+    readdirImpl = fs.readdir,
+    lockPrefixes = [".sync.lock", ".config.lock"],
+  } = {},
 ) {
   let entries = [];
   try {
@@ -428,7 +458,7 @@ async function inspectLockArtifacts(
 
   const issues = [];
   for (const name of entries.sort()) {
-    if (!name.startsWith(".sync.lock") && !name.startsWith(".config.lock")) {
+    if (!lockPrefixes.some((prefix) => name.startsWith(prefix))) {
       continue;
     }
     const fullPath = path.join(dataDir, name);
@@ -479,7 +509,29 @@ export async function runCli(argv, deps = {}) {
   const readdirImpl = deps.readdirImpl || fs.readdir;
   const probeTimeoutMs = deps.probeTimeoutMs ?? HEALTH_PROBE_TIMEOUT_MS;
   const version = deps.version || readPackageVersion();
+  const followPollMs = deps.followPollMs ?? 500;
+  const maxFollowTicks = deps.maxFollowTicks ?? Infinity;
+  const followSignal = deps.signal || null;
+  const sleepImpl = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const secrets = [];
+  const cmdStartMs = now();
+
+  const emitMutatingCommandLog = async (targetDataDir, targetMagpieDir, cmdName, exitCode) => {
+    const cliLogger = createLogger({
+      dataDir: targetDataDir,
+      magpieConfigDir: targetMagpieDir,
+      env,
+      homeDir,
+      platform,
+      now,
+    });
+    cliLogger.debug("cli.command", {
+      command: cmdName,
+      exitCode,
+      durationMs: Math.max(0, now() - cmdStartMs),
+    });
+    await cliLogger.flush();
+  };
 
   const emitResult = (flags, ok, jsonPayload, humanText) => {
     if (flags.json) {
@@ -543,10 +595,29 @@ export async function runCli(argv, deps = {}) {
         throw new CliError(2, "INVALID_ARGUMENTS", "status does not accept positional arguments.");
       }
       const inspected = await engine.inspectState({ persistFallback: false });
-      const pubConfig = await getPublicConfigView(resolvedDataDir, {
-        deviceId: inspected.identity.deviceId || "",
-        env,
-      });
+      const [pubConfig, logCfg] = await Promise.all([
+        getPublicConfigView(resolvedDataDir, {
+          deviceId: inspected.identity.deviceId || "",
+          env,
+        }),
+        resolveEffectiveLogConfig({
+          dataDir: resolvedDataDir,
+          magpieConfigDir: resolvedMagpieConfigDir,
+          env,
+          homeDir,
+          platform,
+        }),
+      ]);
+      const logging = {
+        logLevel: logCfg.logLevel,
+        effectiveLogLevel: logCfg.effectiveLogLevel,
+        logLevelSource: logCfg.logLevelSource,
+        logLevelEnvWarning: logCfg.logLevelEnvWarning,
+        logDisabledReason: logCfg.logDisabledReason,
+        logMaxSizeMb: logCfg.logMaxSizeMb,
+        logMaxFiles: logCfg.logMaxFiles,
+        logFilePath: logCfg.logFilePath,
+      };
       const pushedRecord = inspected.activeTargetKey
         ? inspected.state.pushedTargets?.[inspected.activeTargetKey] || null
         : null;
@@ -567,7 +638,8 @@ export async function runCli(argv, deps = {}) {
         ok: true,
         dataDir: resolvedDataDir,
         magpieConfigDir: resolvedMagpieConfigDir,
-        config: pubConfig,
+        config: { ...pubConfig, ...logging },
+        logging,
         identity: inspected.identity,
         identityMismatch,
         fallbackDeviceId: fallbackId,
@@ -578,12 +650,16 @@ export async function runCli(argv, deps = {}) {
       const identityLabel = inspected.identity.pinned
         ? `pinned, ${inspected.identity.resolvedSource}=${inspected.identity.resolvedDeviceId}`
         : inspected.identity.source;
+      const loggingLabel = logging.logDisabledReason
+        ? `disabled (${logging.logDisabledReason})`
+        : `${logging.effectiveLogLevel} (${logging.logLevelSource}, ${logging.logMaxFiles}x${logging.logMaxSizeMb} MiB)`;
       const humanLines = [
         paint("Magpie Multi-Usage Status", "1", useColor),
         `  Data dir:       ${resolvedDataDir}`,
         `  Identity:       ${inspected.identity.deviceId || "(uninitialized)"} (${identityLabel})`,
         `  Repository:     ${pubConfig.repo || "(not configured)"}`,
         `  GitHub token:   ${pubConfig.tokenConfigured ? `${pubConfig.tokenHint} (${pubConfig.tokenSource})` : "not configured"}`,
+        `  Logging:        ${loggingLabel}`,
         `  Service:        ${service.running ? `running on port ${service.port}` : `not running (${service.error})`}`,
         `  Identity split: ${identityMismatch ? "YES (fallback vs magpie mismatch)" : "no"}`,
       ];
@@ -609,6 +685,11 @@ export async function runCli(argv, deps = {}) {
         throw new CliError(2, "CONFLICTING_FLAGS", "--pull-only cannot be combined with --force.");
       }
 
+      const finishSync = async (exitCode) => {
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "sync", exitCode);
+        return exitCode;
+      };
+
       if (flags["local-only"]) {
         const local = await engine.ingestLocal();
         const ok = Boolean(local.ok);
@@ -618,7 +699,7 @@ export async function runCli(argv, deps = {}) {
           { ok, mode: "local-only", local },
           ok ? `Local ingest complete (+${local.rowsIngested ?? 0} rows).` : `Local ingest failed: ${formatFailure(local, "LOCAL_INGEST_FAILED").message}`,
         );
-        return ok ? 0 : 1;
+        return finishSync(ok ? 0 : 1);
       }
 
       if (flags["push-only"]) {
@@ -631,7 +712,7 @@ export async function runCli(argv, deps = {}) {
             { ok: false, mode: "push-only", code: f.code, local },
             `Push aborted because local ingest failed: ${f.message}`,
           );
-          return 1;
+          return finishSync(1);
         }
         const push = await engine.pushLocal({ force: Boolean(flags.force), skipIngest: true });
         const ok = Boolean(push.ok);
@@ -641,7 +722,7 @@ export async function runCli(argv, deps = {}) {
           { ok, mode: "push-only", local, push },
           ok ? `Push complete (${push.pushed ? `revision ${push.revision}` : push.reason ?? "up_to_date"}).` : `Push failed: ${formatFailure(push, "PUSH_FAILED").message}`,
         );
-        return ok ? 0 : 1;
+        return finishSync(ok ? 0 : 1);
       }
 
       if (flags["pull-only"]) {
@@ -656,17 +737,17 @@ export async function runCli(argv, deps = {}) {
           if (!decision.due) {
             const payload = { ok: true, mode: "pull-only", pull: { ok: true, skipped: true, reason: decision.reason } };
             emitResult(flags, true, payload, `Pull skipped (${decision.reason}).`);
-            return 0;
+            return finishSync(0);
           }
           const pull = await engine.pullRemote({ automatic: true });
           const pullOk = Boolean(pull.ok);
           emitResult(flags, pullOk, { ok: pullOk, mode: "pull-only", pull }, pullOk ? "Pull complete." : `Pull failed: ${formatFailure(pull, "PULL_FAILED").message}`);
-          return pullOk ? 0 : 1;
+          return finishSync(pullOk ? 0 : 1);
         }
         const pull = await engine.pullRemote();
         const pullOk = Boolean(pull.ok);
         emitResult(flags, pullOk, { ok: pullOk, mode: "pull-only", pull }, pullOk ? "Pull complete." : `Pull failed: ${formatFailure(pull, "PULL_FAILED").message}`);
-        return pullOk ? 0 : 1;
+        return finishSync(pullOk ? 0 : 1);
       }
 
       const result = await engine.refresh({
@@ -682,7 +763,7 @@ export async function runCli(argv, deps = {}) {
         { ok, mode: flags["if-stale"] ? "sync-if-stale" : "sync", ...result },
         ok ? "Sync completed successfully." : "Sync completed with errors.",
       );
-      return ok ? 0 : 1;
+      return finishSync(ok ? 0 : 1);
     }
 
     if (command === "test") {
@@ -755,6 +836,7 @@ export async function runCli(argv, deps = {}) {
             summary: lastGood,
           };
           emitResult(flags, false, errPayload, `Error [${errPayload.code}]: ${errPayload.error}`);
+          await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "summary", 1);
           return 1;
         }
       }
@@ -762,6 +844,9 @@ export async function runCli(argv, deps = {}) {
       const summary = await engine.getSummary({ range, deviceFilter, persistFallback: false });
       const payload = { ok: true, range, breakdown, summary };
       emitResult(flags, true, payload, formatHumanSummary(payload, useColor));
+      if (flags["local-sync"]) {
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "summary", 0);
+      }
       return 0;
     }
 
@@ -781,10 +866,30 @@ export async function runCli(argv, deps = {}) {
           homeDir,
           persistFallback: false,
         });
-        const view = await getPublicConfigView(resolvedDataDir, {
-          deviceId: identity.deviceId || "",
-          env,
-        });
+        const [baseView, logCfg] = await Promise.all([
+          getPublicConfigView(resolvedDataDir, {
+            deviceId: identity.deviceId || "",
+            env,
+          }),
+          resolveEffectiveLogConfig({
+            dataDir: resolvedDataDir,
+            magpieConfigDir: resolvedMagpieConfigDir,
+            env,
+            homeDir,
+            platform,
+          }),
+        ]);
+        const view = {
+          ...baseView,
+          logLevel: logCfg.logLevel,
+          effectiveLogLevel: logCfg.effectiveLogLevel,
+          logLevelSource: logCfg.logLevelSource,
+          logLevelEnvWarning: logCfg.logLevelEnvWarning,
+          logDisabledReason: logCfg.logDisabledReason,
+          logMaxSizeMb: logCfg.logMaxSizeMb,
+          logMaxFiles: logCfg.logMaxFiles,
+          logFilePath: logCfg.logFilePath,
+        };
         const key = positionals[1];
         if (key) {
           if (!READ_PUBLIC_KEYS.has(key)) {
@@ -826,8 +931,25 @@ export async function runCli(argv, deps = {}) {
           throw new CliError(2, "INVALID_CONFIG_KEY", "Unsupported or secret config key for config set.");
         }
 
-        const { config } = await updateConfigAndToken(resolvedDataDir, { patch: { [key]: coerced } });
-        emitResult(flags, true, { ok: true, key, config }, `Saved ${key}=${String(config[key])}.`);
+        const { config, afterSaveResult } = await updateConfigAndToken(resolvedDataDir, {
+          patch: { [key]: coerced },
+          afterSave: (saved) => enforceLogRetention({
+            dataDir: resolvedDataDir,
+            magpieConfigDir: resolvedMagpieConfigDir,
+            env,
+            homeDir,
+            platform,
+            maxSizeMb: saved.logMaxSizeMb,
+            maxFiles: saved.logMaxFiles,
+          }),
+        });
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
+        emitResult(
+          flags,
+          true,
+          { ok: true, key, config, ...afterSaveResult },
+          `Saved ${key}=${String(config[key])}.`,
+        );
         return 0;
       }
 
@@ -838,6 +960,7 @@ export async function runCli(argv, deps = {}) {
         const token = await readTokenFromStdin({ stdin, isStdinTTY });
         secrets.push(token);
         await updateConfigAndToken(resolvedDataDir, { githubToken: token });
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
         const hint = maskToken(token);
         emitResult(flags, true, { ok: true, tokenConfigured: true, tokenHint: hint }, `GitHub token saved (${hint}).`);
         return 0;
@@ -851,6 +974,7 @@ export async function runCli(argv, deps = {}) {
           throw new CliError(2, "INVALID_ARGUMENTS", "Usage: config clear-token");
         }
         const { tokenRemoved } = await updateConfigAndToken(resolvedDataDir, { clearToken: true });
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
         emitResult(
           flags,
           true,
@@ -1049,6 +1173,135 @@ export async function runCli(argv, deps = {}) {
       throw new CliError(2, "INVALID_ARGUMENTS", "Usage: devices <list|audit>");
     }
 
+    if (command === "logs") {
+      if (positionals.length > 0) {
+        throw new CliError(2, "INVALID_ARGUMENTS", "logs does not accept positional arguments.");
+      }
+      if (flags.clear) {
+        if (flags.follow || flags.raw || flags.limit !== undefined || flags.level !== undefined) {
+          throw new CliError(2, "CONFLICTING_FLAGS", "--clear cannot be combined with --follow, --raw, --limit, or --level.");
+        }
+        const cleared = await clearLogFiles({
+          dataDir: resolvedDataDir,
+          magpieConfigDir: resolvedMagpieConfigDir,
+          env,
+          homeDir,
+          platform,
+        });
+        emitResult(flags, true, cleared, `Cleared ${cleared.removed} log file(s).`);
+        return 0;
+      }
+
+      let limit = DEFAULT_LOG_READ_LIMIT;
+      if (flags.limit !== undefined) {
+        if (!/^\d+$/.test(flags.limit) || Number(flags.limit) < 1 || Number(flags.limit) > MAX_LOG_READ_LIMIT) {
+          throw new CliError(2, "INVALID_LOG_QUERY", `Option --limit must be an integer between 1 and ${MAX_LOG_READ_LIMIT}.`);
+        }
+        limit = Number(flags.limit);
+      }
+      let level = null;
+      if (flags.level !== undefined) {
+        const normalizedLevel = flags.level.trim().toLowerCase();
+        if (!Object.hasOwn(LOG_LEVEL_WEIGHT, normalizedLevel) || normalizedLevel === "off") {
+          throw new CliError(2, "INVALID_LOG_QUERY", "Option --level must be error, warn, info, or debug.");
+        }
+        level = normalizedLevel;
+      }
+
+      const writeLogBatch = (entries) => {
+        for (const entry of entries) {
+          const formatted = flags.raw || flags.json
+            ? sanitizeCliOutput(JSON.stringify(entry), secrets)
+            : sanitizeCliOutput(formatLogPreviewLine(entry), secrets);
+          stdout.write(`${formatted}\n`);
+        }
+      };
+
+      const initial = await readLogEntries({
+        dataDir: resolvedDataDir,
+        magpieConfigDir: resolvedMagpieConfigDir,
+        env,
+        homeDir,
+        platform,
+        limit,
+        level,
+      });
+      if (!flags.follow) {
+        if (flags.json) {
+          emitResult(flags, true, initial, "");
+        } else if (initial.entries.length > 0) {
+          writeLogBatch(initial.entries);
+        } else if (!flags.raw) {
+          stdout.write(`${initial.logDisabledReason ? `Logging disabled (${initial.logDisabledReason}).` : "No log entries found."}\n`);
+        }
+        return 0;
+      }
+
+      writeLogBatch(initial.entries);
+      let seenKeys = initial.entries.map((entry) => JSON.stringify(entry));
+      let stopRequested = Boolean(followSignal?.aborted);
+      const onStop = () => {
+        stopRequested = true;
+      };
+      const cleanupSignals = [];
+      if (followSignal) {
+        followSignal.addEventListener("abort", onStop, { once: true });
+        cleanupSignals.push(() => followSignal.removeEventListener("abort", onStop));
+      } else {
+        process.once("SIGINT", onStop);
+        process.once("SIGTERM", onStop);
+        cleanupSignals.push(() => {
+          process.off("SIGINT", onStop);
+          process.off("SIGTERM", onStop);
+        });
+      }
+
+      try {
+        let tick = 0;
+        while (!stopRequested && tick < maxFollowTicks) {
+          tick += 1;
+          await sleepImpl(followPollMs);
+          if (stopRequested) {
+            break;
+          }
+          const pollRes = await readLogEntries({
+            dataDir: resolvedDataDir,
+            magpieConfigDir: resolvedMagpieConfigDir,
+            env,
+            homeDir,
+            platform,
+            limit: MAX_LOG_READ_LIMIT,
+            level,
+          });
+          const nextKeys = pollRes.entries.map((entry) => JSON.stringify(entry));
+          let overlap = Math.min(seenKeys.length, nextKeys.length);
+          while (overlap > 0) {
+            let match = true;
+            for (let j = 0; j < overlap; j += 1) {
+              if (seenKeys[seenKeys.length - overlap + j] !== nextKeys[j]) {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              break;
+            }
+            overlap -= 1;
+          }
+          const delta = pollRes.entries.slice(overlap);
+          if (delta.length > 0) {
+            writeLogBatch(delta);
+          }
+          seenKeys = nextKeys;
+        }
+      } finally {
+        for (const cleanup of cleanupSignals) {
+          cleanup();
+        }
+      }
+      return 0;
+    }
+
     if (positionals.length > 0) {
       throw new CliError(2, "INVALID_ARGUMENTS", "doctor does not accept positional arguments.");
     }
@@ -1196,6 +1449,56 @@ export async function runCli(argv, deps = {}) {
           ? `Detected ${lockIssues.length} stuck lock or orphaned artifact(s): ${lockIssues.map((i) => i.file).join(", ")}.`
           : "No stuck lock or reclaim artifacts detected.",
       });
+
+      if (cfg) {
+        const logCfg = await resolveEffectiveLogConfig({
+          dataDir: resolvedDataDir,
+          magpieConfigDir: resolvedMagpieConfigDir,
+          env,
+          homeDir,
+          platform,
+        });
+        const logLockIssues = logCfg.target.ok && logCfg.target.exists
+          ? await inspectLockArtifacts(logCfg.target.logDir, now, {
+            platform,
+            killImpl,
+            readdirImpl,
+            lockPrefixes: [`${path.basename(logCfg.target.logFilePath)}.lock`],
+          })
+          : [];
+        if (logCfg.logDisabledReason === "INSECURE_LOG_TARGET" || logCfg.logDisabledReason === "LOG_TARGET_OWNER_CONFLICT") {
+          checks.push({
+            name: "logging",
+            status: "fail",
+            code: logCfg.logDisabledReason,
+            message: `Logging disabled: ${logCfg.logDisabledReason}.`,
+          });
+        } else if (logLockIssues.length > 0) {
+          checks.push({
+            name: "logging",
+            status: "fail",
+            code: "STUCK_LOCK",
+            message: `Detected ${logLockIssues.length} stuck log lock artifact(s): ${logLockIssues.map((i) => i.file).join(", ")}.`,
+          });
+        } else if (logCfg.logDisabledReason || logCfg.logLevelEnvWarning) {
+          const warnCode = logCfg.logDisabledReason || logCfg.logLevelEnvWarning;
+          checks.push({
+            name: "logging",
+            status: "warn",
+            code: warnCode,
+            message: `Logging environment override invalid (${warnCode}).`,
+          });
+        } else {
+          checks.push({
+            name: "logging",
+            status: "ok",
+            code: "OK",
+            message: `Logging level ${logCfg.effectiveLogLevel} (${logCfg.logLevelSource}, ${logCfg.logMaxFiles}x${logCfg.logMaxSizeMb} MiB).`,
+          });
+        }
+      } else {
+        checks.push({ name: "logging", status: "warn", code: "SKIPPED", message: "Skipped due to invalid config." });
+      }
     }
 
     const summary = {

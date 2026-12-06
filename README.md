@@ -48,8 +48,11 @@ magpie-multi-usage config set repo owner/magpie-usage-stats
 printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage test --require-write
 magpie-multi-usage sync --if-stale
+magpie-multi-usage logs
 magpie-multi-usage doctor --strict
 ```
+
+Optional structured diagnostic logging under `<dataDir>/logs/plugin.jsonl` is **off** by default (`logLevel: "off"`) and can be enabled via **Settings → General → Logging** or `magpie-multi-usage config set logLevel info`.
 
 Works with Node 22+ (`magpie-multi-usage` / `node bin/cli.mjs`) and Bun (`bun bin/cli.mjs`). See the **[Headless CLI Reference](docs/cli.md)** for all commands, `--json` contracts, exit codes, and security guarantees.
 

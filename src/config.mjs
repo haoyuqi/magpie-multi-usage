@@ -15,7 +15,13 @@ export const GITHUB_TOKEN_ENV = "MAGPIE_MULTI_USAGE_GITHUB_TOKEN";
 export const DATA_DIR_ENV = "MAGPIE_MULTI_USAGE_DATA_DIR";
 export const MAGPIE_CONFIG_DIR_ENV = "MAGPIE_CONFIG_DIR";
 export const GITHUB_API_BASE_ENV = "MAGPIE_MULTI_USAGE_GITHUB_API_BASE";
+export const LOG_LEVEL_ENV = "MAGPIE_MULTI_USAGE_LOG_LEVEL";
+export const LOG_FILE_ENV = "MAGPIE_MULTI_USAGE_LOG_FILE";
 export const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
+
+export const ALLOWED_LOG_LEVELS = Object.freeze(["off", "error", "warn", "info", "debug"]);
+export const ALLOWED_LOG_MAX_SIZE_MB = Object.freeze([1, 2, 5, 10]);
+export const ALLOWED_LOG_MAX_FILES = Object.freeze([1, 3, 5, 10]);
 
 export const DEFAULT_CONFIG = Object.freeze({
   port: 18792,
@@ -28,6 +34,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   pushIntervalSec: 300,
   autoSyncIntervalMin: 3,
   filterForwarded: true,
+  logLevel: "off",
+  logMaxSizeMb: 2,
+  logMaxFiles: 3,
 });
 
 const ALLOWED_LANGS = new Set(["auto", "en", "zh"]);
@@ -167,10 +176,12 @@ export function getConfigPaths(dataDir) {
     localMonthsDir: path.join(root, "local-months"),
     localRowIndexFile: path.join(root, "local-row-index.json"),
     remoteCacheDir: path.join(root, "remote-cache"),
+    logsDir: path.join(root, "logs"),
+    defaultLogFile: path.join(root, "logs", "plugin.jsonl"),
   };
 }
 
-async function canonicalizeDeepestPath(targetPath) {
+export async function canonicalizeDeepestPath(targetPath) {
   const resolved = path.resolve(targetPath);
   const pending = [];
   let current = resolved;
@@ -192,11 +203,25 @@ async function canonicalizeDeepestPath(targetPath) {
   }
 }
 
-function isContainedInDir(candidate, parentDir, platform) {
+export function isContainedInDir(candidate, parentDir, platform) {
   const a = platform === "win32" ? candidate.toLowerCase() : candidate;
   const b = platform === "win32" ? parentDir.toLowerCase() : parentDir;
   const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`;
   return a === b || a.startsWith(prefix);
+}
+
+/**
+ * Resolve both effective and default Magpie configuration directories so
+ * isolation checks cannot be bypassed by overriding MAGPIE_CONFIG_DIR.
+ */
+export async function collectMagpieConfigRoots({ magpieConfigDir, env = process.env, homeDir = os.homedir() } = {}) {
+  const effectiveMagpie = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
+  const defaultMagpieFromEnv = resolveMagpieConfigDir({
+    env: { ...env, [MAGPIE_CONFIG_DIR_ENV]: "" },
+    homeDir,
+  });
+  const defaultHomeMagpie = path.resolve(homeDir, ".config", "magpie");
+  return Promise.all([effectiveMagpie, defaultMagpieFromEnv, defaultHomeMagpie].map((dir) => canonicalizeDeepestPath(dir)));
 }
 
 /**
@@ -226,16 +251,7 @@ export async function assertIsolatedDataDir(
     });
   }
 
-  const effectiveMagpie = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
-  const defaultMagpieFromEnv = resolveMagpieConfigDir({
-    env: { ...env, [MAGPIE_CONFIG_DIR_ENV]: "" },
-    homeDir,
-  });
-  const defaultHomeMagpie = path.resolve(homeDir, ".config", "magpie");
-
-  const magpieDirs = await Promise.all(
-    [effectiveMagpie, defaultMagpieFromEnv, defaultHomeMagpie].map((dir) => canonicalizeDeepestPath(dir)),
-  );
+  const magpieDirs = await collectMagpieConfigRoots({ magpieConfigDir, env, homeDir });
   for (const magpieDir of magpieDirs) {
     if (isContainedInDir(trusted.canonicalPath, magpieDir, platform)) {
       throw new ConfigError(
@@ -381,6 +397,33 @@ function normalizeBoolean(value, fieldName, fallback) {
   return value;
 }
 
+export function normalizeLogLevel(value) {
+  if (typeof value !== "string") {
+    throw new ConfigError("INVALID_LOG_LEVEL", "Log level must be off, error, warn, info, or debug.");
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!ALLOWED_LOG_LEVELS.includes(normalized)) {
+    throw new ConfigError("INVALID_LOG_LEVEL", "Log level must be off, error, warn, info, or debug.");
+  }
+  return normalized;
+}
+
+export function normalizeLogMaxSizeMb(value) {
+  const matched = ALLOWED_LOG_MAX_SIZE_MB.find((size) => value === size || value === String(size));
+  if (matched === undefined) {
+    throw new ConfigError("INVALID_LOG_MAX_SIZE_MB", "Log max size (MiB) must be 1, 2, 5, or 10.");
+  }
+  return matched;
+}
+
+export function normalizeLogMaxFiles(value) {
+  const matched = ALLOWED_LOG_MAX_FILES.find((count) => value === count || value === String(count));
+  if (matched === undefined) {
+    throw new ConfigError("INVALID_LOG_MAX_FILES", "Log max files must be 1, 3, 5, or 10.");
+  }
+  return matched;
+}
+
 /**
  * Validate a GitHub PAT before persistence so malformed values fail upfront.
  */
@@ -418,6 +461,13 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       ? normalizeAutoSyncIntervalMin(raw.autoSyncIntervalMin)
       : base.autoSyncIntervalMin,
     filterForwarded: normalizeBoolean(raw.filterForwarded, "filterForwarded", base.filterForwarded),
+    logLevel: raw.logLevel !== undefined ? normalizeLogLevel(raw.logLevel) : (base.logLevel ?? DEFAULT_CONFIG.logLevel),
+    logMaxSizeMb: raw.logMaxSizeMb !== undefined
+      ? normalizeLogMaxSizeMb(raw.logMaxSizeMb)
+      : (base.logMaxSizeMb ?? DEFAULT_CONFIG.logMaxSizeMb),
+    logMaxFiles: raw.logMaxFiles !== undefined
+      ? normalizeLogMaxFiles(raw.logMaxFiles)
+      : (base.logMaxFiles ?? DEFAULT_CONFIG.logMaxFiles),
   };
 }
 
@@ -588,6 +638,7 @@ export async function updateConfigAndToken(
     clearToken = false,
     defaults = {},
     saveConfigImpl = saveConfig,
+    afterSave,
     lockOptions = {},
   } = {},
 ) {
@@ -623,11 +674,11 @@ export async function updateConfigAndToken(
       credentialsMutated = true;
     }
 
+    let config;
     try {
-      const config = patch !== null && patch !== undefined
+      config = patch !== null && patch !== undefined
         ? await saveConfigImpl(dataDir, patch, { defaults })
         : current;
-      return { config, tokenRemoved };
     } catch (err) {
       if (credentialsMutated) {
         let rolledBack = false;
@@ -651,6 +702,9 @@ export async function updateConfigAndToken(
       }
       throw err;
     }
+
+    const afterSaveResult = typeof afterSave === "function" ? await afterSave(config) : undefined;
+    return { config, tokenRemoved, afterSaveResult };
   }, lockOptions);
 }
 
