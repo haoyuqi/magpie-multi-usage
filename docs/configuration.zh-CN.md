@@ -115,13 +115,15 @@ CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。�
 
 ### 数据目录（`<dataDir>`）
 
-所有插件数据都存放在独立于 `~/.config/magpie` 之外的 `<dataDir>` 中。插件服务端、请求钩子与 CLI 按以下完全一致的优先级解析该路径：
+插件数据存放于独立的 `<dataDir>`。插件服务端、请求钩子与 CLI 使用以下路径优先级：
 
 1. 环境变量：`MAGPIE_MULTI_USAGE_DATA_DIR`
 2. 插件选项：`options.dataDir`
 3. 操作系统默认目录：
    - **Linux / macOS**：`$XDG_DATA_HOME/magpie-multi-usage`（未设置时默认为 `~/.local/share/magpie-multi-usage`）
    - **Windows**：`%LOCALAPPDATA%\magpie-multi-usage`（未设置时回退为 `%USERPROFILE%\AppData\Local\magpie-multi-usage`）
+
+插件服务和网关钩子在使用本地存储前，会检查 `<dataDir>` 与宿主提供的 Magpie 目录（如有）、生效的 `MAGPIE_CONFIG_DIR`、`$XDG_CONFIG_HOME/magpie` 和 `~/.config/magpie` 是否隔离。数据目录及其用量台账和缓存路径须与这些位置分开。使用默认位置时，服务和钩子会解析操作系统数据目录的真实路径。显式指定的 `<dataDir>` 必须是受信任的路径，且不含符号链接。
 
 `<dataDir>` 内的核心文件：
 - `config.json`（`0600`）：非敏感配置设置
@@ -138,7 +140,7 @@ CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。�
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖 `<dataDir>`（须位于 `~/.config/magpie` 之外）。详见[数据目录](#数据目录datadir)。 |
 | `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | 可选的 GitHub Enterprise Server REST API 基地址（须为不含用户信息、查询串或锚点的绝对 `http://` / `https://` URL；默认为 `https://api.github.com`）。 |
 | `MAGPIE_MULTI_USAGE_LOG_LEVEL` | 可选的运行时日志级别覆盖（`off`、`error`、`warn`、`info`、`debug`），优先级高于 `config.json` 中的 `logLevel`。 |
-| `MAGPIE_MULTI_USAGE_LOG_FILE` | 可选的绝对日志文件路径覆盖。必须位于 Magpie 配置目录之外，不能与插件数据文件或 `.1`/`.owner`/`.lock`/`.reclaim`/`.tmp` 后缀冲突，且通过 `.owner` 文件绑定到单一 `<dataDir>`。 |
+| `MAGPIE_MULTI_USAGE_LOG_FILE` | 可选的绝对日志文件路径。请使用新路径，或使用已有 `<logFile>.owner` 且归属当前 `<dataDir>` 的路径。如果已存在活动日志或带数字编号的归档，但缺少匹配的归属标记，插件将拒绝使用该路径。该路径须位于 Magpie 配置目录之外，并避开插件存储路径及保留后缀。 |
 | `MAGPIE_ADDR` | 可选的回环 Magpie 网关地址（缺省时依次读取只读的 `<magpieConfigDir>/settings.json`，再回退 `http://127.0.0.1:3425`）。 |
 | `MAGPIE_CONFIG_DIR` | 可选的只读 Magpie 配置目录路径（缺省时依次回退到 `$XDG_CONFIG_HOME/magpie`、`~/.config/magpie`）。 |
 
@@ -178,5 +180,5 @@ CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。�
 - **设备名显示为主机名或设备 ID**：在 **设置 → 常规 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
 - **诊断日志异常（`INVALID_LOG_FILE_ENV`、`INSECURE_LOG_TARGET`、`LOG_TARGET_OWNER_CONFLICT`）**：
   - 日志默认值为 `"off"`，开启前不会创建任何文件；可在 **设置 → 常规 → 日志记录** 开启，或执行 `magpie-multi-usage config set logLevel debug` 开启、用 `magpie-multi-usage logs` 查看，并用 `magpie-multi-usage logs --clear` 或 **清空日志** 清理。
-  - 若环境变量 `MAGPIE_MULTI_USAGE_LOG_FILE` 被拒绝，请确认其为绝对路径、位于 `~/.config/magpie` 之外、POSIX 权限私密（目录 `0700` / 文件 `0600`）、未占用插件存储文件名或 `.1`/`.owner`/`.lock`/`.reclaim`/`.tmp` 保留后缀，且未通过 `.owner` 绑定到其他 `<dataDir>`。
+  - 若环境变量 `MAGPIE_MULTI_USAGE_LOG_FILE` 被拒绝，请检查[路径与归属规则](#环境变量)，并确认 POSIX 权限为目录 `0700`、文件 `0600`。
 - **重置插件本地数据**：删除 `<dataDir>`（POSIX 默认 `~/.local/share/magpie-multi-usage`，Windows 默认 `%LOCALAPPDATA%\magpie-multi-usage`）。Magpie 自身在 `~/.config/magpie` 中的数据不受影响，下次打开会自动重新拉取。

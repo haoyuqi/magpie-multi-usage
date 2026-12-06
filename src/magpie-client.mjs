@@ -6,8 +6,8 @@ import { isValidCalendarMonth, normalizeFeedRow } from "./aggregator.mjs";
 import {
   assertContainedPath,
   ensureDir,
-  readJsonStrict,
   readJsonVerified,
+  verifyTrustedAncestors,
   withFileLock,
   writeJsonAtomic,
 } from "./atomic-fs.mjs";
@@ -86,7 +86,7 @@ export async function resolveGatewayBaseUrl({
 }
 
 async function readPluginStateStrict(stateFile) {
-  const result = await readJsonStrict(stateFile);
+  const result = await readJsonVerified(stateFile);
   if (result.status === "missing") {
     return {};
   }
@@ -415,7 +415,7 @@ function resolveContainedMonthFile(localMonthsDir, month) {
 
 async function readLocalMonthRows(localMonthsDir, month) {
   const monthFile = resolveContainedMonthFile(localMonthsDir, month);
-  const result = await readJsonStrict(monthFile);
+  const result = await readJsonVerified(monthFile);
   if (result.status === "missing") {
     return Object.create(null);
   }
@@ -464,7 +464,7 @@ async function rebuildRowIndexFromMonths(localMonthsDir, months) {
 }
 
 async function readRowIndex(indexFile, { localMonthsDir, existingMonths, cursorStarted }) {
-  const result = await readJsonStrict(indexFile);
+  const result = await readJsonVerified(indexFile);
   if (result.status === "missing") {
     // If local months exist while index was lost, rebuild the index from ledger
     // files rather than silently disabling tombstone deletions.
@@ -514,6 +514,7 @@ export async function loadLocalMonthRows(dataDir, month) {
  */
 export async function listLocalMonths(dataDir) {
   const { localMonthsDir } = getConfigPaths(dataDir);
+  await verifyTrustedAncestors(localMonthsDir);
   let entries;
   try {
     entries = await fs.readdir(localMonthsDir);
@@ -543,12 +544,14 @@ export async function syncLocalLedger({
   maxPages = 200,
   timeoutMs = 15000,
   timeZone,
+  verifyStorage,
 } = {}) {
   if (!dataDir) {
     throw new MagpieClientError("MISSING_DATA_DIR", "dataDir is required.");
   }
 
   const paths = getConfigPaths(dataDir);
+  await verifyTrustedAncestors(paths.localMonthsDir);
 
   return withFileLock(paths.syncLockFile, async () => {
     const state = await readPluginStateStrict(paths.stateFile);
@@ -641,6 +644,8 @@ export async function syncLocalLedger({
       }
     }
 
+    await verifyStorage?.();
+    await verifyTrustedAncestors(paths.localMonthsDir);
     await ensureDir(paths.localMonthsDir, 0o700);
 
     const sortedDirtyMonths = Array.from(dirtyMonths).sort();

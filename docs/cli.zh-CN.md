@@ -236,6 +236,7 @@ magpie-multi-usage logs --clear
 - `--limit <1-500>` 默认为 `200`；`--level` 支持 `error`、`warn`、`info`、`debug`（传入 `off` 返回退出码 `2`）。
 - `--clear` 不能与 `--follow`、`--raw`、`--limit` 或 `--level` 同时使用（退出码 `2`）。
 - 只读的 `logs` 查询不会新建缺失的日志目录，也不会写入 `cli.command` 日志条目。
+- [自定义日志路径](configuration.zh-CN.md#环境变量)中已有活动日志或带数字编号的归档时，须有匹配的归属标记。若无法验证归属，`logs` 会报告 `LOG_TARGET_OWNER_CONFLICT` 并保留原文件。
 
 ## 4. 常见无头场景工作流
 
@@ -271,7 +272,7 @@ magpie-multi-usage logs --clear
 
 ## 5. 安全与隔离约束
 
-- **严禁写入 Magpie 目录**：若 `--data-dir` 或 `MAGPIE_MULTI_USAGE_DATA_DIR` 解析后位于生效中的 `--magpie-config-dir`（`MAGPIE_CONFIG_DIR`）或默认的 `~/.config/magpie` 内，会在打开任何插件文件之前以 `DATA_DIR_INSIDE_MAGPIE` 拒绝执行。
+- **严禁写入 Magpie 目录**：CLI 会在打开插件文件前拒绝两种目录重叠，即插件数据目录位于生效或默认的 Magpie 配置根目录内，或 Magpie 根目录位于 `local-months/`、`remote-cache/` 等插件保留存储路径内。两种情况均报告 `DATA_DIR_INSIDE_MAGPIE`。
 - **拒绝符号链接、硬链接与 FIFO 阻塞**：祖先路径校验与只读文件打开在 POSIX 下均拒绝符号链接、多硬链接（`nlink !== 1`）、命名管道（非阻塞打开 `ENXIO`）及组/全局可写权限。
 - **命令行零明文令牌**：令牌仅接受非 TTY 标准输入管道（不超过 `4096` 字节）、`MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 或 `0600` 的 `credentials.json`，所有错误及输出均自动脱敏。
 - **配置修改原子互斥**：`config set`、`config set-token` 与 `config clear-token` 与服务端 `POST /api/config` 共享 `<dataDir>/.config.lock` 锁，并在 `config.json` 写入失败时自动回滚凭据变更。

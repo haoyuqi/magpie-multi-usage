@@ -563,8 +563,7 @@ function hasPrivateDirPermissions(st, selfUid) {
 
 async function createPrivateDirHierarchy(targetDir, platform) {
   await fs.mkdir(targetDir, { recursive: true, mode: 0o700 });
-  const verified = await verifyTrustedAncestors(targetDir, { platform, requirePrivateLeaf: true });
-  return verified.canonicalPath;
+  return verifyTrustedAncestors(targetDir, { platform, requirePrivateLeaf: true });
 }
 
 async function verifyExistingFileOrMissing(filePath) {
@@ -624,6 +623,40 @@ async function readAndVerifyOwnerFile(ownerFile, expectedDataDir, platform) {
   return { exists: true, ok: true };
 }
 
+async function listCandidateArchiveSuffixes(logDir, logFilePath) {
+  const prefix = `${path.basename(logFilePath).toLowerCase()}.`;
+  const suffixes = new Set();
+  for (const name of await fs.readdir(logDir)) {
+    const foldedName = name.toLowerCase();
+    if (foldedName.startsWith(prefix)) {
+      const suffix = foldedName.slice(prefix.length);
+      if (/^[1-9]\d*$/.test(suffix)) {
+        suffixes.add(suffix);
+      }
+    }
+  }
+  return suffixes;
+}
+
+async function assertUnclaimedLogIsEmpty(logDir, logFilePath) {
+  const suffixes = await listCandidateArchiveSuffixes(logDir, logFilePath);
+  // Look up the spelling we would use. The volume decides whether case variants alias it.
+  const logPaths = [logFilePath, ...Array.from(suffixes, (suffix) => `${logFilePath}.${suffix}`)];
+  for (const candidate of logPaths) {
+    try {
+      await fs.lstat(candidate);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+    const error = new Error("Custom log files need a matching owner marker.");
+    error.code = "LOG_TARGET_OWNER_CONFLICT";
+    throw error;
+  }
+}
+
 /**
  * Validate and resolve the plugin log target without creating directories or
  * mutating disk state unless `ensureDir: true` is explicitly passed.
@@ -631,6 +664,7 @@ async function readAndVerifyOwnerFile(ownerFile, expectedDataDir, platform) {
 export async function resolveValidatedLogTarget({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
@@ -663,10 +697,8 @@ export async function resolveValidatedLogTarget({
 
   const resolvedDataInput = path.resolve(dataDir);
   let trustedDataDir;
-  let magpieRoots;
   try {
     trustedDataDir = await verifyTrustedAncestors(resolvedDataInput, { platform });
-    magpieRoots = await collectMagpieConfigRoots({ magpieConfigDir, env, homeDir });
   } catch {
     return {
       ok: false,
@@ -678,18 +710,6 @@ export async function resolveValidatedLogTarget({
   }
 
   const canonicalDataDir = trustedDataDir.canonicalPath;
-  for (const magpieDir of magpieRoots) {
-    if (isContainedInDir(canonicalDataDir, magpieDir, platform)) {
-      return {
-        ok: false,
-        code: "INSECURE_LOG_TARGET",
-        isOverride: hasOverride,
-        logFilePath: null,
-        exists: false,
-      };
-    }
-  }
-
   const rawTarget = hasOverride
     ? path.resolve(rawOverride.trim())
     : getConfigPaths(canonicalDataDir).defaultLogFile;
@@ -699,10 +719,7 @@ export async function resolveValidatedLogTarget({
   let trustedDir;
   try {
     trustedDir = await verifyTrustedAncestors(targetDir, { platform });
-    if (shouldCreateDir && !trustedDir.exists) {
-      await createPrivateDirHierarchy(targetDir, platform);
-      trustedDir = await verifyTrustedAncestors(targetDir, { platform, requirePrivateLeaf: true });
-    } else if (trustedDir.exists && platform !== "win32") {
+    if (trustedDir.exists && platform !== "win32") {
       const dirStat = await fs.lstat(trustedDir.canonicalPath);
       if (!hasPrivateDirPermissions(dirStat, process.getuid())) {
         return {
@@ -738,22 +755,48 @@ export async function resolveValidatedLogTarget({
   for (let i = 1; i <= 9; i += 1) {
     reservedPaths.push(`${canonicalLogFile}.${i}`);
   }
-  for (const candidate of reservedPaths) {
-    for (const magpieDir of magpieRoots) {
-      if (isContainedInDir(candidate, magpieDir, platform)) {
-        return {
-          ok: false,
-          code: "INSECURE_LOG_TARGET",
-          isOverride: hasOverride,
-          logFilePath: null,
-          exists: false,
-        };
-      }
+  async function verifyIsolation() {
+    const magpieRoots = await collectMagpieConfigRoots({
+      magpieConfigDir,
+      knownHostDirs: getKnownHostDirs?.(),
+      env,
+      homeDir,
+    });
+    const paths = [canonicalDataDir, ...reservedPaths];
+    if (magpieRoots.some((root) => paths.some((candidate) => isContainedInDir(candidate, root, platform)))) {
+      const error = new Error("Log target overlaps a Magpie configuration directory.");
+      error.code = "INSECURE_LOG_TARGET";
+      throw error;
     }
+  }
+  try {
+    await verifyIsolation();
+  } catch {
+    return {
+      ok: false,
+      code: "INSECURE_LOG_TARGET",
+      isOverride: hasOverride,
+      logFilePath: null,
+      exists: false,
+    };
   }
   const collisionTargets = new Set(RESERVED_PLUGIN_ENTRIES.map((name) => path.join(canonicalDataDir, name)));
   for (const candidate of reservedPaths) {
     if (collisionTargets.has(candidate) || RESERVED_PLUGIN_ENTRIES.some((entry) => isContainedInDir(candidate, path.join(canonicalDataDir, entry), platform))) {
+      return {
+        ok: false,
+        code: "INSECURE_LOG_TARGET",
+        isOverride: hasOverride,
+        logFilePath: null,
+        exists: false,
+      };
+    }
+  }
+
+  if (shouldCreateDir && !trustedDir.exists) {
+    try {
+      trustedDir = await createPrivateDirHierarchy(canonicalLogDir, platform);
+    } catch {
       return {
         ok: false,
         code: "INSECURE_LOG_TARGET",
@@ -780,12 +823,24 @@ export async function resolveValidatedLogTarget({
   }
 
   const ownerFile = `${canonicalLogFile}.owner`;
+  let claimed = false;
   if (trustedDir.exists) {
     const ownerCheck = await readAndVerifyOwnerFile(ownerFile, canonicalDataDir, platform);
-    if (ownerCheck.exists && !ownerCheck.ok) {
+    let ownerFailure = null;
+    if (ownerCheck.exists) {
+      claimed = ownerCheck.ok;
+      ownerFailure = ownerCheck.code;
+    } else if (hasOverride) {
+      try {
+        await assertUnclaimedLogIsEmpty(canonicalLogDir, canonicalLogFile);
+      } catch (error) {
+        ownerFailure = error.code === "LOG_TARGET_OWNER_CONFLICT" ? error.code : "INSECURE_LOG_TARGET";
+      }
+    }
+    if (ownerFailure) {
       return {
         ok: false,
-        code: ownerCheck.code,
+        code: ownerFailure,
         isOverride: hasOverride,
         logFilePath: null,
         exists: true,
@@ -800,9 +855,11 @@ export async function resolveValidatedLogTarget({
     canonicalDataDir,
     logDir: canonicalLogDir,
     exists: trustedDir.exists,
+    claimed,
     logFilePath: canonicalLogFile,
     ownerFile,
     lockFile: `${canonicalLogFile}.lock`,
+    verifyIsolation,
   };
 }
 
@@ -812,6 +869,7 @@ export async function resolveValidatedLogTarget({
 export async function resolveEffectiveLogConfig({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   defaults = {},
   env = process.env,
   homeDir = os.homedir(),
@@ -821,6 +879,7 @@ export async function resolveEffectiveLogConfig({
   const target = await resolveValidatedLogTarget({
     dataDir,
     magpieConfigDir,
+    getKnownHostDirs,
     env,
     homeDir,
     platform,
@@ -861,6 +920,7 @@ export async function resolveEffectiveLogConfig({
 }
 
 async function ensureAndVerifyLogOwner(target, platform) {
+  await target.verifyIsolation();
   const existing = await readAndVerifyOwnerFile(target.ownerFile, target.canonicalDataDir, platform);
   if (existing.exists) {
     if (!existing.ok) {
@@ -869,6 +929,10 @@ async function ensureAndVerifyLogOwner(target, platform) {
       throw err;
     }
     return;
+  }
+
+  if (target.isOverride) {
+    await assertUnclaimedLogIsEmpty(target.logDir, target.logFilePath);
   }
 
   const payload = `${JSON.stringify({ ownerDataDir: target.canonicalDataDir })}\n`;
@@ -909,19 +973,10 @@ async function safeUnlinkVerifiedArchive(archivePath, logDir, platform) {
 }
 
 async function listVerifiedArchiveIndices(target, platform) {
-  const entries = await fs.readdir(target.logDir);
-  const base = path.basename(target.logFilePath);
   const indices = [];
-  for (const name of entries) {
-    if (!name.startsWith(`${base}.`)) {
-      continue;
-    }
-    const suffix = name.slice(base.length + 1);
-    if (!/^[1-9]\d*$/.test(suffix)) {
-      continue;
-    }
+  for (const suffix of await listCandidateArchiveSuffixes(target.logDir, target.logFilePath)) {
     const idx = Number(suffix);
-    const fullPath = path.join(target.logDir, name);
+    const fullPath = `${target.logFilePath}.${suffix}`;
     try {
       const opened = await openVerifiedFileHandle(fullPath, { platform, requirePrivateMode: true, mode: "r" });
       const size = opened.stat.size;
@@ -974,6 +1029,7 @@ async function enforceRetentionLocked(target, { maxSizeMb, maxFiles, platform })
 }
 
 async function withVerifiedLogLock(target, fn) {
+  await target.verifyIsolation();
   await verifyExistingFileOrMissing(target.lockFile);
   return withFileLock(target.lockFile, fn, {
     timeoutMs: LOG_LOCK_TIMEOUT_MS,
@@ -988,6 +1044,7 @@ async function withVerifiedLogLock(target, fn) {
 export async function enforceLogRetention({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   defaults = {},
   env = process.env,
   homeDir = os.homedir(),
@@ -998,6 +1055,7 @@ export async function enforceLogRetention({
   const target = await resolveValidatedLogTarget({
     dataDir,
     magpieConfigDir,
+    getKnownHostDirs,
     env,
     homeDir,
     platform,
@@ -1155,6 +1213,7 @@ async function readTailSlice(filePath, maxBytes, platform) {
 export async function readLogEntries({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
@@ -1172,6 +1231,7 @@ export async function readLogEntries({
   const target = await resolveValidatedLogTarget({
     dataDir,
     magpieConfigDir,
+    getKnownHostDirs,
     env,
     homeDir,
     platform,
@@ -1189,7 +1249,7 @@ export async function readLogEntries({
     };
   }
 
-  if (!target.exists) {
+  if (!target.exists || (target.isOverride && !target.claimed)) {
     return {
       ok: true,
       entries: [],
@@ -1279,6 +1339,7 @@ export async function readLogEntries({
 export async function clearLogFiles({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
@@ -1286,6 +1347,7 @@ export async function clearLogFiles({
   const target = await resolveValidatedLogTarget({
     dataDir,
     magpieConfigDir,
+    getKnownHostDirs,
     env,
     homeDir,
     platform,
@@ -1324,6 +1386,7 @@ export async function clearLogFiles({
 export function createLogger({
   dataDir,
   magpieConfigDir,
+  getKnownHostDirs,
   defaults = {},
   env = process.env,
   homeDir = os.homedir(),
@@ -1331,6 +1394,7 @@ export function createLogger({
   extraSecrets = [],
   now = () => Date.now(),
   rotate = true,
+  verifyStorage,
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
@@ -1352,6 +1416,11 @@ export function createLogger({
   let writtenCount = 0;
 
   async function refreshPreFilterConfig(force = false) {
+    try {
+      await verifyStorage?.();
+    } catch {
+      return { ...cachedEffective, effectiveLogLevel: "off", logDisabledReason: "INSECURE_LOG_TARGET", logFilePath: null };
+    }
     const nowMs = now();
     if (!force && lastConfigStatMs > 0 && nowMs - lastConfigStatMs < CONFIG_POLL_THROTTLE_MS) {
       return cachedEffective;
@@ -1360,7 +1429,7 @@ export function createLogger({
 
     let mtime = null;
     try {
-      const st = await fs.stat(paths.configFile);
+      const st = await fs.lstat(paths.configFile);
       mtime = st.mtimeMs;
     } catch (err) {
       if (err?.code !== "ENOENT") {
@@ -1376,6 +1445,7 @@ export function createLogger({
       const next = await resolveEffectiveLogConfig({
         dataDir: resolvedDataDir,
         magpieConfigDir,
+        getKnownHostDirs,
         defaults,
         env,
         homeDir,
@@ -1401,6 +1471,7 @@ export function createLogger({
     const target = await resolveValidatedLogTarget({
       dataDir: resolvedDataDir,
       magpieConfigDir,
+      getKnownHostDirs,
       env,
       homeDir,
       platform,
@@ -1418,6 +1489,7 @@ export function createLogger({
         authConfig = await resolveEffectiveLogConfig({
           dataDir: resolvedDataDir,
           magpieConfigDir,
+          getKnownHostDirs,
           defaults,
           env,
           homeDir,

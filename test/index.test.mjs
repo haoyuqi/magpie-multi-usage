@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
+import { DATA_DIR_ENV, MAGPIE_CONFIG_DIR_ENV } from "../src/config.mjs";
 import { DEFAULT_PORT } from "../src/http-server.mjs";
 
 const originalListen = http.Server.prototype.listen;
@@ -157,7 +158,7 @@ describe("index.mjs plugin entrypoint", () => {
       assert.equal(plugin.id, "magpie-multi-usage");
       assert.equal(typeof plugin.server, "function");
 
-      const handle = await startPluginServer({ directory: dir }, { port: 0, dataDir: dir });
+      const handle = await startPluginServer({ directory: path.join(dir, "magpie") }, { port: 0, dataDir: dir });
       try {
         assert.equal(handle.server.address().address, "127.0.0.1");
         assert.ok(handle.token.length > 0);
@@ -178,6 +179,42 @@ describe("index.mjs plugin entrypoint", () => {
       // stopPluginServerForTests must be a safe no-op with no active handle.
       await stopPluginServerForTests();
     }
+  });
+
+  it("rejects unsafe data roots before starting the service and permits a safe retry", async (t) => {
+    await withTempDir(async (tempDir) => {
+      const dir = await fs.realpath(tempDir);
+      const host = path.join(dir, "host");
+      const configured = path.join(dir, "configured");
+      const dataDir = path.join(dir, "plugin");
+      const previousDataDir = process.env[DATA_DIR_ENV];
+      const previousMagpieDir = process.env[MAGPIE_CONFIG_DIR_ENV];
+      t.after(() => {
+        if (previousDataDir === undefined) delete process.env[DATA_DIR_ENV];
+        else process.env[DATA_DIR_ENV] = previousDataDir;
+        if (previousMagpieDir === undefined) delete process.env[MAGPIE_CONFIG_DIR_ENV];
+        else process.env[MAGPIE_CONFIG_DIR_ENV] = previousMagpieDir;
+      });
+      process.env[MAGPIE_CONFIG_DIR_ENV] = configured;
+      delete process.env[DATA_DIR_ENV];
+
+      await assert.rejects(startPluginServer({ directory: host }, { dataDir: host, port: 0 }), {
+        code: "DATA_DIR_INSIDE_MAGPIE",
+      });
+      process.env[DATA_DIR_ENV] = path.join(configured, "selected-by-environment");
+      await assert.rejects(startPluginServer({ directory: host }, { dataDir, port: 0 }), {
+        code: "DATA_DIR_INSIDE_MAGPIE",
+      });
+      assert.deepEqual(await fs.readdir(dir), []);
+
+      delete process.env[DATA_DIR_ENV];
+      const live = await startPluginServer({ directory: host }, { dataDir, port: 0 });
+      try {
+        assert.ok(live.listening);
+      } finally {
+        await stopPluginServerForTests();
+      }
+    });
   });
 
   it("wires structured file logger on startPluginServer when logLevel is enabled", async () => {

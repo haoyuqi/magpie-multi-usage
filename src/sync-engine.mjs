@@ -13,19 +13,22 @@ import {
 import {
   assertContainedPath,
   ensureDir,
-  readJsonStrict,
+  readJsonVerified,
   removeDirSafe,
   sha256Hex,
+  verifyTrustedAncestors,
   withFileLock,
   writeJsonAtomic,
 } from "./atomic-fs.mjs";
 import {
+  assertIsolatedDataDir,
   DEFAULT_GITHUB_API_BASE_URL,
   getConfigPaths,
   loadConfig,
   loadGitHubToken,
   resolveDataDir,
   resolveGitHubApiBaseUrl,
+  resolvePluginDataDir,
 } from "./config.mjs";
 import { createGitHubRelayStore } from "./github-store.mjs";
 import { NOOP_LOGGER } from "./logger.mjs";
@@ -151,6 +154,7 @@ export async function resolveEffectiveDeviceIdentity({
 }
 
 async function readCachedDeviceDirs(targetCacheDir) {
+  await verifyTrustedAncestors(targetCacheDir);
   try {
     return await fs.readdir(targetCacheDir);
   } catch (error) {
@@ -180,7 +184,7 @@ export function getAutoPullDecision({ config = {}, state = {}, nowMs = Date.now(
 }
 
 async function readStateStrict(stateFile) {
-  const result = await readJsonStrict(stateFile);
+  const result = await readJsonVerified(stateFile);
   if (result.status === "missing") {
     return {};
   }
@@ -220,7 +224,8 @@ async function runWithConcurrency(items, concurrency, worker) {
  * manifest and EVERY referenced month exist and match their sha256 hashes.
  */
 async function readCommittedDeviceGeneration(deviceCacheDir) {
-  const pointerRead = await readJsonStrict(path.join(deviceCacheDir, "current.json"));
+  await verifyTrustedAncestors(deviceCacheDir);
+  const pointerRead = await readJsonVerified(path.join(deviceCacheDir, "current.json"));
   if (pointerRead.status === "missing") {
     return { status: "missing" };
   }
@@ -230,7 +235,8 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
 
   const generationId = pointerRead.value.generation;
   const genDir = assertContainedPath(deviceCacheDir, path.join(deviceCacheDir, "generations", generationId));
-  const manifestRead = await readJsonStrict(path.join(genDir, "manifest.json"));
+  await verifyTrustedAncestors(genDir);
+  const manifestRead = await readJsonVerified(path.join(genDir, "manifest.json"));
   if (manifestRead.status !== "ok") {
     return { status: "corrupt", error: "Cached manifest is missing or unreadable." };
   }
@@ -249,7 +255,7 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
     }
     const expectedHash = manifest.months[monthKey]?.sha256;
     const monthPath = assertContainedPath(genDir, path.join(genDir, `${monthKey}.json`));
-    const monthRead = await readJsonStrict(monthPath);
+    const monthRead = await readJsonVerified(monthPath);
     if (monthRead.status !== "ok") {
       return { status: "corrupt", error: `Cached month ${monthKey} is missing or unreadable.` };
     }
@@ -292,6 +298,7 @@ export function createSyncEngine({
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
   let activeLogger = logger || NOOP_LOGGER;
+  let knownHostDirs = null;
 
   let ingestInFlight = null;
   let pushInFlight = null;
@@ -306,8 +313,16 @@ export function createSyncEngine({
     lastError: null,
   };
 
+  async function verifyPluginStorage() {
+    if (knownHostDirs) {
+      await assertIsolatedDataDir(resolvedDataDir, { env, homeDir, knownHostDirs });
+    }
+  }
+
   async function updateState(mutator) {
+    await verifyPluginStorage();
     return withFileLock(paths.syncLockFile, async () => {
+      await verifyPluginStorage();
       await ensureDir(paths.root, 0o700);
       const current = await readStateStrict(paths.stateFile);
       const next = mutator(current);
@@ -358,6 +373,7 @@ export function createSyncEngine({
   async function runIngestLocal({ silentLog = false } = {}) {
     const startMs = Date.now();
     const log = silentLog ? NOOP_LOGGER : activeLogger;
+    await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     const identity = await resolveDeviceIdentity({
       dataDir: resolvedDataDir,
@@ -375,6 +391,7 @@ export function createSyncEngine({
         baseUrl,
         fetchImpl,
         timeZone,
+        verifyStorage: verifyPluginStorage,
       });
       localSyncStatus = {
         status: "ok",
@@ -441,6 +458,7 @@ export function createSyncEngine({
   async function runPushLocal({ force = false, skipIngest = false, automatic = false, silentLog = false } = {}) {
     const startMs = Date.now();
     const log = silentLog ? NOOP_LOGGER : activeLogger;
+    await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", writtenMonths: [] };
@@ -491,6 +509,7 @@ export function createSyncEngine({
 
     let identity;
     if (skipIngest) {
+      await verifyPluginStorage();
       identity = await resolveDeviceIdentity({
         dataDir: resolvedDataDir,
         magpieConfigDir,
@@ -671,12 +690,13 @@ export function createSyncEngine({
     }
 
     const deviceCacheDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
-    const committed = await readCommittedDeviceGeneration(deviceCacheDir);
-    const hasValidCommittedCache = committed.status === "ok";
     const attemptIso = new Date(now()).toISOString();
 
+    let hasValidCommittedCache = false;
     let stagingDir = null;
     try {
+      const committed = await readCommittedDeviceGeneration(deviceCacheDir);
+      hasValidCommittedCache = committed.status === "ok";
       // Only send ETag when our committed local generation is completely intact.
       const manifestRes = await store.fetchDeviceManifest(deviceId, {
         etag: hasValidCommittedCache ? previousMeta?.etag || null : null,
@@ -716,8 +736,12 @@ export function createSyncEngine({
       const manifest = manifestRes.manifest;
       const genId = `g_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
       const generationsDir = assertContainedPath(deviceCacheDir, path.join(deviceCacheDir, "generations"));
-      stagingDir = assertContainedPath(generationsDir, path.join(generationsDir, genId));
-      await ensureDir(stagingDir, 0o700);
+      const nextGeneration = assertContainedPath(generationsDir, path.join(generationsDir, genId));
+      await verifyPluginStorage();
+      await verifyTrustedAncestors(generationsDir);
+      await ensureDir(generationsDir, 0o700);
+      await fs.mkdir(nextGeneration, { mode: 0o700 });
+      stagingDir = nextGeneration;
 
       const downloadedMonths = [];
       const nextMonthHashes = {};
@@ -746,13 +770,19 @@ export function createSyncEngine({
         }
 
         const monthFile = assertContainedPath(stagingDir, path.join(stagingDir, `${monthKey}.json`));
+        await verifyPluginStorage();
+        await verifyTrustedAncestors(path.dirname(monthFile));
         await writeJsonAtomic(monthFile, snapshot, { mode: 0o600 });
         nextMonthHashes[monthKey] = expectedHash;
       }
 
+      await verifyPluginStorage();
+      await verifyTrustedAncestors(stagingDir);
       await writeJsonAtomic(path.join(stagingDir, "manifest.json"), manifest, { mode: 0o600 });
 
       // Atomically flip current.json only after every required month is staged and verified.
+      await verifyPluginStorage();
+      await verifyTrustedAncestors(deviceCacheDir);
       await writeJsonAtomic(
         path.join(deviceCacheDir, "current.json"),
         { generation: genId, updatedAt: attemptIso },
@@ -761,13 +791,13 @@ export function createSyncEngine({
 
       // Best-effort pruning of previous generations after the new pointer is committed.
       try {
+        await verifyPluginStorage();
+        await verifyTrustedAncestors(generationsDir);
         const entries = await fs.readdir(generationsDir);
         for (const oldGen of entries) {
           if (oldGen !== genId) {
-            await fs.rm(assertContainedPath(generationsDir, path.join(generationsDir, oldGen)), {
-              recursive: true,
-              force: true,
-            });
+            await verifyPluginStorage();
+            await removeDirSafe(generationsDir, path.join(generationsDir, oldGen));
           }
         }
       } catch {
@@ -791,7 +821,12 @@ export function createSyncEngine({
       };
     } catch (error) {
       if (stagingDir) {
-        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+        try {
+          await verifyPluginStorage();
+          await removeDirSafe(deviceCacheDir, stagingDir);
+        } catch {
+          // Leave an uncommitted generation in place if its path is unsafe.
+        }
       }
       const safeMessage = sanitizeErrorForUi(error, token);
       return {
@@ -801,7 +836,7 @@ export function createSyncEngine({
         code: error?.code || "REMOTE_PULL_FAILED",
         meta: {
           ...previousMeta,
-          status: hasValidCommittedCache ? "stale" : "error",
+          status: hasValidCommittedCache || (error?.code === "INSECURE_PATH" && previousMeta.lastSyncedAt) ? "stale" : "error",
           lastAttemptAt: attemptIso,
           lastError: safeMessage,
         },
@@ -811,6 +846,7 @@ export function createSyncEngine({
 
   async function runPullRemote({ automatic = false } = {}) {
     const startMs = Date.now();
+    await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
@@ -852,6 +888,7 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "not_configured", devices: {} };
     }
 
+    await verifyPluginStorage();
     const identity = await resolveDeviceIdentity({
       dataDir: resolvedDataDir,
       magpieConfigDir,
@@ -931,6 +968,7 @@ export function createSyncEngine({
     const listedAllSet = new Set(listed.deviceIds);
     const deviceIds = listed.deviceIds.filter((id) => id !== effectiveIdentity.deviceId);
     const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
+    await verifyTrustedAncestors(targetCacheDir);
     const previousRemote = state.remoteTargets?.[targetKey]?.devices || {};
 
     const settled = await runWithConcurrency(deviceIds, REMOTE_PULL_CONCURRENCY, (deviceId) =>
@@ -1010,6 +1048,7 @@ export function createSyncEngine({
 
     for (const removedId of prunedDevices) {
       try {
+        await verifyPluginStorage();
         await removeDirSafe(targetCacheDir, path.join(targetCacheDir, removedId));
       } catch {
         // Post-commit physical GC is best-effort; logical removal in state.json is already authoritative.
@@ -1057,7 +1096,10 @@ export function createSyncEngine({
     for (const deviceId of Array.from(candidateIds).sort()) {
       const meta = remoteMetaMap[deviceId] || {};
       const deviceDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
-      const committed = await readCommittedDeviceGeneration(deviceDir);
+      const committed = await readCommittedDeviceGeneration(deviceDir).catch((error) => ({
+        status: "corrupt",
+        error: sanitizeErrorForUi(error),
+      }));
 
       if (committed.status !== "ok") {
         const hadPreviousData = Boolean(
@@ -1098,6 +1140,7 @@ export function createSyncEngine({
   }
 
   async function syncIfDue() {
+    await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     const tickMs = now();
     lastScheduledSyncMs ??= tickMs;
@@ -1168,6 +1211,20 @@ export function createSyncEngine({
   const engine = {
     dataDir: resolvedDataDir,
 
+    registerPluginHostDir(directory) {
+      knownHostDirs ??= new Set();
+      if (directory) {
+        knownHostDirs.add(directory);
+        magpieConfigDir ??= directory;
+      }
+    },
+
+    verifyPluginStorage,
+
+    getPluginHostDirs() {
+      return knownHostDirs ?? [];
+    },
+
     setLogger(nextLogger) {
       activeLogger = nextLogger || NOOP_LOGGER;
     },
@@ -1221,6 +1278,7 @@ export function createSyncEngine({
     },
 
     async testConnection({ repo, branch, prefix, token, recordState = true } = {}) {
+      await verifyPluginStorage();
       const config = await loadConfig(resolvedDataDir, { defaults });
       const storedToken = await loadGitHubToken(resolvedDataDir, { env });
       const effectiveToken = typeof token === "string" && token.trim() ? token.trim() : storedToken.token;
@@ -1261,6 +1319,7 @@ export function createSyncEngine({
     },
 
     async inspectState({ range = "7d", deviceFilter = "all", todayDay, persistFallback = false } = {}) {
+      await verifyPluginStorage();
       const config = await loadConfig(resolvedDataDir, { defaults });
       const identity = await resolveDeviceIdentity({
         dataDir: resolvedDataDir,
@@ -1391,6 +1450,15 @@ export function getSharedSyncEngine(options = {}) {
     sharedEngines.set(dataDir, createSyncEngine({ ...options, dataDir }));
   }
   return sharedEngines.get(dataDir);
+}
+
+/** Prepare shared host context without reading or writing any plugin files. */
+export async function getPluginSyncEngine({ directory, optionDataDir, defaults } = {}) {
+  const hostDir = typeof directory === "string" && directory.trim() ? path.resolve(directory.trim()) : undefined;
+  const dataDir = await resolvePluginDataDir({ optionDataDir });
+  const engine = getSharedSyncEngine({ dataDir, magpieConfigDir: hostDir, defaults });
+  engine.registerPluginHostDir(hostDir);
+  return engine;
 }
 
 /**
