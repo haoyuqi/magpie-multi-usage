@@ -2550,6 +2550,82 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       }
     });
   });
+
+  it("emits structured logger events for ingest, push, pull, identity switch, and scheduled ticks while skipping silentLog", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await saveConfig(dataDir, { repo: "owner/log-repo", branch: "main", pushEnabled: true, autoSyncIntervalMin: 3 });
+      await saveGitHubToken(dataDir, "github_pat_sync_log_token_123");
+
+      const events = [];
+      const mockLogger = {
+        log: (level, event, meta) => events.push({ level, event, meta }),
+        debug: (event, meta) => events.push({ level: "debug", event, meta }),
+        info: (event, meta) => events.push({ level: "info", event, meta }),
+        warn: (event, meta) => events.push({ level: "warn", event, meta }),
+        error: (event, meta) => events.push({ level: "error", event, meta }),
+      };
+
+      const gateway = http.createServer((_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ rows: [], deleted: [], next_cursor: "c1", has_more: false }));
+      });
+      await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+      const gwUrl = `http://127.0.0.1:${gateway.address().port}`;
+      let nowMs = Date.parse("2026-12-06T00:00:00Z");
+
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl: "https://github.example.invalid",
+          gatewayBaseUrl: gwUrl,
+          now: () => nowMs,
+          logger: null,
+          storeFactory: createStubStoreFactory({
+            listAuthoritativeDeviceIds: async () => ({
+              authoritative: true,
+              emptyRepo: false,
+              deviceIds: ["eeeeeeeeeeeeeeee"],
+              target: { repo: "owner/log-repo", repoId: 1, private: true, branch: "main", prefix: "devices" },
+            }),
+            fetchDeviceManifest: async () => {
+              throw new Error("device unreachable");
+            },
+          }),
+        });
+        engine.setLogger(mockLogger);
+
+        const silentPush = await engine.scheduleDebouncedPush();
+        assert.equal(silentPush.ok, true);
+        assert.equal(events.length, 0);
+
+        await fs.writeFile(
+          path.join(magpieDir, "usage-computer.json"),
+          JSON.stringify({ id: "ffffffffffffffff", name: "Switched" }),
+          { mode: 0o600 },
+        );
+        nowMs += 400_000;
+        await engine.pushLocal({ force: true });
+        await engine.pullRemote();
+        await engine.runScheduledSync();
+        nowMs += 200_000;
+        await engine.runScheduledSync();
+
+        assert.equal(events.some((e) => e.event === "ingest.completed"), true);
+        assert.equal(events.some((e) => e.event === "identity.switched"), true);
+        assert.equal(events.some((e) => e.event === "push.completed" && e.level === "info"), true);
+        assert.equal(events.some((e) => e.event === "pull.device_failed"), true);
+        assert.equal(events.some((e) => e.event === "pull.completed"), true);
+        assert.equal(events.some((e) => e.event === "scheduled.tick"), true);
+      } finally {
+        await new Promise((resolve) => gateway.close(resolve));
+      }
+    });
+  });
 });
 
 async function seedRelayConfig(dataDir, token = "github_pat_stub_token_1234") {

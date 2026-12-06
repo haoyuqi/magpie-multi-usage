@@ -13,6 +13,8 @@ import {
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
+  formatLogPreviewLine,
+  formatLogRetentionHint,
   formatPercent,
   formatSyncFooterMeta,
   formatTestConnectionFeedback,
@@ -22,6 +24,7 @@ import {
   formatUsd,
   isUnverifiedEmptyTrendPoint,
   resolveLang,
+  resolveUiEffectiveLogLevel,
   statusLabel,
   t,
   trendFocusTarget,
@@ -731,6 +734,36 @@ describe("ui view-model and safety invariants", () => {
         { kind: "pull", status: "error", text: "远端拉取失败: Network timeout" },
         { kind: "push", status: "error", text: "本地推送失败: Ref conflict" },
       ],
+    );
+  });
+
+  it("computes effective log levels, retention hints, and preview lines cleanly in EN and ZH", () => {
+    assert.equal(resolveUiEffectiveLogLevel(), "off");
+    assert.equal(resolveUiEffectiveLogLevel({ draftLevel: "debug", config: {} }), "debug");
+    assert.equal(resolveUiEffectiveLogLevel({ draftLevel: "info", config: { logDisabledReason: "INSECURE_LOG_TARGET" } }), "off");
+    assert.equal(resolveUiEffectiveLogLevel({ draftLevel: "off", config: { logLevelSource: "env", effectiveLogLevel: "warn" } }), "warn");
+    assert.equal(resolveUiEffectiveLogLevel({ draftLevel: "off", config: { logLevelSource: "env", effectiveLogLevel: "" } }), "off");
+
+    assert.equal(formatLogRetentionHint(), "Keeps up to 3 files (2 MiB each, up to 6 MiB total).");
+    assert.equal(formatLogRetentionHint(2, 1, "en"), "Keeps up to 1 file (2 MiB each, up to 2 MiB total).");
+    assert.equal(formatLogRetentionHint(2, 3, "en"), "Keeps up to 3 files (2 MiB each, up to 6 MiB total).");
+    // Intentional zh assertion for localized Settings logging retention hint.
+    assert.equal(formatLogRetentionHint(5, 10, "zh"), "最多保留 10 个文件（单文件上限 5 MiB，总上限约 50 MiB）。");
+
+    assert.equal(formatLogPreviewLine(), " []  — ");
+    assert.equal(
+      formatLogPreviewLine({
+        ts: "2026-12-06T00:00:00Z",
+        level: "info",
+        event: "server.ready",
+        msg: "Listening",
+        meta: { port: 18792 },
+      }),
+      "2026-12-06T00:00:00Z [INFO] server.ready — Listening (port=18792)",
+    );
+    assert.equal(
+      formatLogPreviewLine({ ts: "t", level: "warn", event: "e", msg: "m", meta: {} }),
+      "t [WARN] e — m",
     );
   });
 });

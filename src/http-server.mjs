@@ -11,6 +11,18 @@ import {
   resolveMagpieConfigDir,
   updateConfigAndToken,
 } from "./config.mjs";
+import {
+  clearLogFiles,
+  DEFAULT_LOG_READ_LIMIT,
+  enforceLogRetention,
+  LOG_LEVEL_WEIGHT,
+  mapMethodForLog,
+  mapRouteForLog,
+  MAX_LOG_READ_LIMIT,
+  NOOP_LOGGER,
+  readLogEntries,
+  resolveEffectiveLogConfig,
+} from "./logger.mjs";
 import { createSyncEngine, resolveEffectiveDeviceIdentity } from "./sync-engine.mjs";
 
 export const TOKEN_HEADER = "x-multi-usage-token";
@@ -160,6 +172,7 @@ export async function startHttpServer({
   engine = null,
   uiDir = UI_DIR,
   updateConfigAndTokenImpl = updateConfigAndToken,
+  logger = NOOP_LOGGER,
   bgInitialDelayMs = 200,
   bgMaxDelayMs = 2000,
   maxBgRetries = 60,
@@ -227,17 +240,36 @@ export async function startHttpServer({
   }
 
   async function buildPublicConfigView() {
-    const identity = await resolveEffectiveDeviceIdentity({
-      dataDir: effectiveDataDir,
-      magpieConfigDir,
-      defaults,
-      env,
-    });
-    return getPublicConfigView(effectiveDataDir, {
+    const [identity, logCfg] = await Promise.all([
+      resolveEffectiveDeviceIdentity({
+        dataDir: effectiveDataDir,
+        magpieConfigDir,
+        defaults,
+        env,
+      }),
+      resolveEffectiveLogConfig({
+        dataDir: effectiveDataDir,
+        magpieConfigDir,
+        defaults,
+        env,
+      }),
+    ]);
+    const pubView = await getPublicConfigView(effectiveDataDir, {
       deviceId: identity.deviceId,
       defaults,
       env,
     });
+    return {
+      ...pubView,
+      logLevel: logCfg.logLevel,
+      effectiveLogLevel: logCfg.effectiveLogLevel,
+      logLevelSource: logCfg.logLevelSource,
+      logLevelEnvWarning: logCfg.logLevelEnvWarning,
+      logDisabledReason: logCfg.logDisabledReason,
+      logMaxSizeMb: logCfg.logMaxSizeMb,
+      logMaxFiles: logCfg.logMaxFiles,
+      logFilePath: logCfg.logFilePath,
+    };
   }
 
   async function handleApi(req, res, method, pathname, searchParams) {
@@ -259,6 +291,10 @@ export async function startHttpServer({
 
     const presentedToken = req.headers?.[TOKEN_HEADER];
     if (!timingSafeEqualString(presentedToken, sessionToken)) {
+      logger.warn("http.session_expired", {
+        route: mapRouteForLog(pathname),
+        method: mapMethodForLog(method),
+      });
       sendJson(res, 401, { error: "Unauthorized", code: "SESSION_EXPIRED" }, corsHeaders);
       return;
     }
@@ -310,17 +346,95 @@ export async function startHttpServer({
 
     if (method === "POST" && pathname === "/api/config") {
       try {
-        await updateConfigAndTokenImpl(effectiveDataDir, {
+        const clearToken = body.clearToken === true;
+        const tokenAction = clearToken
+          ? "cleared"
+          : (typeof body.githubToken === "string" && body.githubToken.trim() ? "saved" : "kept");
+        const saved = await updateConfigAndTokenImpl(effectiveDataDir, {
           patch: body,
           githubToken: typeof body.githubToken === "string" ? body.githubToken : undefined,
-          clearToken: body.clearToken === true,
+          clearToken,
           defaults,
+          afterSave: (nextConfig) => enforceLogRetention({
+            dataDir: effectiveDataDir,
+            magpieConfigDir,
+            defaults,
+            env,
+            maxSizeMb: nextConfig.logMaxSizeMb,
+            maxFiles: nextConfig.logMaxFiles,
+          }),
         });
 
-        sendJson(res, 200, await buildPublicConfigView(), corsHeaders);
+        await logger.reloadConfig();
+        const view = await buildPublicConfigView();
+        logger.info("http.config_saved", {
+          tokenAction,
+          logLevel: view.logLevel,
+        });
+        const retention = saved?.afterSaveResult || {
+          retentionTargetPath: view.logFilePath,
+          retentionApplied: true,
+          retentionDeferredReason: null,
+        };
+        sendJson(res, 200, { ...view, ...retention }, corsHeaders);
       } catch (err) {
+        if (err?.code === "CONFIG_PARTIAL_WRITE") {
+          logger.error("http.config_partial_write", {
+            code: err.code,
+            rolledBack: Boolean(err.rolledBack),
+          });
+        }
         const status = err instanceof ConfigError && err.code !== "CONFIG_PARTIAL_WRITE" ? 400 : 500;
         sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" }, corsHeaders);
+      }
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/logs") {
+      const rawLimit = searchParams.get("limit");
+      let limit = DEFAULT_LOG_READ_LIMIT;
+      if (rawLimit !== null && rawLimit !== "") {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(res, 400, { error: "Invalid limit query parameter.", code: "INVALID_LOG_QUERY" }, corsHeaders);
+          return;
+        }
+        limit = Math.min(MAX_LOG_READ_LIMIT, Math.max(1, Number(rawLimit)));
+      }
+      const rawLevel = searchParams.get("level");
+      let level = null;
+      if (rawLevel !== null && rawLevel !== "") {
+        const normalized = rawLevel.trim().toLowerCase();
+        if (!Object.hasOwn(LOG_LEVEL_WEIGHT, normalized) || normalized === "off") {
+          sendJson(res, 400, { error: "Level filter must be error, warn, info, or debug.", code: "INVALID_LOG_QUERY" }, corsHeaders);
+          return;
+        }
+        level = normalized;
+      }
+      const resPayload = await readLogEntries({
+        dataDir: effectiveDataDir,
+        magpieConfigDir,
+        env,
+        limit,
+        level,
+        extraSecrets: [sessionToken],
+      });
+      sendJson(res, 200, resPayload, corsHeaders);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/logs/clear") {
+      try {
+        const cleared = await clearLogFiles({
+          dataDir: effectiveDataDir,
+          magpieConfigDir,
+          env,
+        });
+        sendJson(res, 200, cleared, corsHeaders);
+      } catch (err) {
+        const status = err?.code === "INVALID_LOG_FILE_ENV" || err?.code === "INSECURE_LOG_TARGET" || err?.code === "LOG_TARGET_OWNER_CONFLICT"
+          ? 400
+          : 500;
+        sendJson(res, status, { error: err.message, code: err.code || "LOG_CLEAR_FAILED" }, corsHeaders);
       }
       return;
     }
@@ -343,18 +457,26 @@ export async function startHttpServer({
 
   const server = http.createServer(async (req, res) => {
     try {
+      const parsedUrl = new URL(String(req.url || "/"), `http://127.0.0.1:${actualPort || 80}`);
+      const pathname = parsedUrl.pathname || "/";
+      const route = mapRouteForLog(pathname);
       if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+        logger.warn("http.guard_rejected", { reason: "NON_LOOPBACK", route });
         sendResponse(res, 403, "text/plain; charset=utf-8", "Forbidden");
         return;
       }
-      if (!isHostAllowed(req) || !isOriginAllowed(req)) {
+      if (!isHostAllowed(req)) {
+        logger.warn("http.guard_rejected", { reason: "FORBIDDEN_HOST", route });
+        sendResponse(res, 403, "text/plain; charset=utf-8", "Forbidden host or origin");
+        return;
+      }
+      if (!isOriginAllowed(req)) {
+        logger.warn("http.guard_rejected", { reason: "FORBIDDEN_ORIGIN", route });
         sendResponse(res, 403, "text/plain; charset=utf-8", "Forbidden host or origin");
         return;
       }
 
       const method = String(req.method || "GET").toUpperCase();
-      const parsedUrl = new URL(String(req.url || "/"), `http://127.0.0.1:${actualPort || 80}`);
-      const pathname = parsedUrl.pathname || "/";
 
       if (pathname.startsWith("/api/")) {
         await handleApi(req, res, method, pathname, parsedUrl.searchParams);
@@ -363,6 +485,7 @@ export async function startHttpServer({
 
       if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
         if (!isNavigationRequest(req)) {
+          logger.warn("http.guard_rejected", { reason: "NAV_REQUIRED", route });
           sendResponse(res, 403, "text/plain; charset=utf-8", "Navigation request required");
           return;
         }
@@ -471,13 +594,16 @@ export async function startHttpServer({
     resolveReady(null);
     if (server.listening) {
       await new Promise((resolve) => server.close(resolve));
+      logger.info("server.closed", { port: actualPort });
     }
+    await logger.flush();
   }
 
   let listening = false;
 
   function markReady(boundPort) {
     listening = true;
+    logger.info("server.ready", { port: boundPort });
     if (typeof syncEngine.runScheduledSync === "function") {
       const tick = () => syncEngine.runScheduledSync();
       tick();
@@ -487,10 +613,12 @@ export async function startHttpServer({
     resolveReady(boundPort);
   }
 
+  logger.debug("server.starting", { port: requestedPort });
   try {
     markReady(await tryBindOnce());
   } catch (err) {
     if (err?.code !== "EADDRINUSE") {
+      logger.error("server.bind_failed", { port: requestedPort, code: err?.code || "BIND_FAILED" });
       rejectReady(err);
       throw err;
     }
@@ -502,11 +630,13 @@ export async function startHttpServer({
         return;
       }
       if (attempt >= maxBgRetries) {
+        logger.error("server.bind_failed", { port: requestedPort, code: err?.code || "EADDRINUSE" });
         rejectReady(err);
         return;
       }
       const delayMs = Math.min(bgMaxDelayMs, bgInitialDelayMs * (2 ** Math.min(attempt, 6)));
       attempt += 1;
+      logger.warn("server.bind_retry", { port: requestedPort, attempt, delayMs });
       retryTimer = setTimeout(async () => {
         retryTimer = null;
         if (closed) {

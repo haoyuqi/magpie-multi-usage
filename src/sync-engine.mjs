@@ -28,6 +28,7 @@ import {
   resolveGitHubApiBaseUrl,
 } from "./config.mjs";
 import { createGitHubRelayStore } from "./github-store.mjs";
+import { NOOP_LOGGER } from "./logger.mjs";
 import {
   DEVICE_ID_PATTERN,
   listLocalMonths,
@@ -286,9 +287,11 @@ export function createSyncEngine({
   timeZone,
   now = () => Date.now(),
   storeFactory = createGitHubRelayStore,
+  logger = NOOP_LOGGER,
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
+  let activeLogger = logger || NOOP_LOGGER;
 
   let ingestInFlight = null;
   let pushInFlight = null;
@@ -352,7 +355,9 @@ export function createSyncEngine({
     return { snapshots, monthHashes, manifest, hourRows };
   }
 
-  async function runIngestLocal() {
+  async function runIngestLocal({ silentLog = false } = {}) {
+    const startMs = Date.now();
+    const log = silentLog ? NOOP_LOGGER : activeLogger;
     const config = await loadConfig(resolvedDataDir, { defaults });
     const identity = await resolveDeviceIdentity({
       dataDir: resolvedDataDir,
@@ -376,6 +381,13 @@ export function createSyncEngine({
         lastSyncedAt: new Date(now()).toISOString(),
         lastError: null,
       };
+      const added = Number(result?.added || 0);
+      const deleted = Number(result?.deleted || 0);
+      log.log(added > 0 || deleted > 0 ? "info" : "debug", "ingest.completed", {
+        added,
+        deleted,
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return { ok: true, identity, config, result };
     } catch (error) {
       const hasLocalData = (await listLocalMonths(resolvedDataDir)).length > 0;
@@ -384,6 +396,9 @@ export function createSyncEngine({
         lastSyncedAt: localSyncStatus.lastSyncedAt,
         lastError: sanitizeErrorForUi(error),
       };
+      log.error("ingest.failed", {
+        code: error?.code || "LOCAL_INGEST_FAILED",
+      });
       return {
         ok: false,
         identity,
@@ -393,9 +408,9 @@ export function createSyncEngine({
     }
   }
 
-  function ingestLocal() {
+  function ingestLocal(options = {}) {
     if (!ingestInFlight) {
-      ingestInFlight = runIngestLocal().finally(() => {
+      ingestInFlight = runIngestLocal(options).finally(() => {
         ingestInFlight = null;
       });
     }
@@ -423,7 +438,9 @@ export function createSyncEngine({
     return { store, token, apiBaseUrl: resolvedApiBaseUrl };
   }
 
-  async function runPushLocal({ force = false, skipIngest = false, automatic = false } = {}) {
+  async function runPushLocal({ force = false, skipIngest = false, automatic = false, silentLog = false } = {}) {
+    const startMs = Date.now();
+    const log = silentLog ? NOOP_LOGGER : activeLogger;
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", writtenMonths: [] };
@@ -449,6 +466,10 @@ export function createSyncEngine({
         // A failed state write must not mask the typed relay failure.
         safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
       }
+      log.error("push.failed", {
+        code: error?.code || "PUSH_FAILED",
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: false,
         skipped: false,
@@ -479,7 +500,7 @@ export function createSyncEngine({
         homeDir,
       });
     } else {
-      const ingested = await ingestLocal();
+      const ingested = await ingestLocal({ silentLog });
       if (!ingested.ok) {
         return {
           ok: false,
@@ -502,6 +523,10 @@ export function createSyncEngine({
         lastPushAttemptAt: new Date(now()).toISOString(),
         lastPushError: safeMessage,
       }));
+      log.error("push.failed", {
+        code: error?.code || "PUSH_FAILED",
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: false,
         skipped: false,
@@ -517,6 +542,12 @@ export function createSyncEngine({
     const state = await readStateStrict(paths.stateFile);
     const pushedRecord = state.pushedTargets?.[targetKey] || null;
     const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
+    if (effectiveIdentity.pinned) {
+      log.warn("identity.switched", {
+        previousDeviceId: effectiveIdentity.deviceId,
+        nextDeviceId: effectiveIdentity.resolvedDeviceId,
+      });
+    }
 
     const previousHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.months
       ? pushedRecord.months
@@ -541,6 +572,13 @@ export function createSyncEngine({
     const firstPublish = !pushedRecord || previousRevision === 0;
 
     if (!firstPublish && changedMonths.length === 0 && removedMonths.length === 0 && !displayNameChanged) {
+      log.debug("push.completed", {
+        pushed: false,
+        reason: "up_to_date",
+        writtenMonths: 0,
+        revision: previousRevision,
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: true,
         skipped: false,
@@ -584,6 +622,13 @@ export function createSyncEngine({
         lastPushError: null,
       }));
 
+      log.info("push.completed", {
+        pushed: true,
+        reason: "synced",
+        writtenMonths: published.publishedMonths.length,
+        revision: nextRevision,
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: true,
         skipped: false,
@@ -600,6 +645,10 @@ export function createSyncEngine({
         lastPushAttemptAt: new Date(now()).toISOString(),
         lastPushError: safeMessage,
       }));
+      log.error("push.failed", {
+        code: error?.code || "PUSH_FAILED",
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: false,
         skipped: false,
@@ -761,6 +810,7 @@ export function createSyncEngine({
   }
 
   async function runPullRemote({ automatic = false } = {}) {
+    const startMs = Date.now();
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
@@ -786,6 +836,10 @@ export function createSyncEngine({
         // A failed state write must not mask the typed relay failure.
         safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
       }
+      activeLogger.error("pull.failed", {
+        code: error?.code || "REMOTE_LIST_FAILED",
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: false,
         skipped: false,
@@ -859,6 +913,10 @@ export function createSyncEngine({
         lastPullAttemptAt: attemptIso,
         lastPullError: safeMessage,
       }));
+      activeLogger.error("pull.failed", {
+        code: error?.code || "REMOTE_LIST_FAILED",
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
       return {
         ok: false,
         skipped: false,
@@ -889,6 +947,8 @@ export function createSyncEngine({
     const nextRemoteDevices = authoritative ? {} : { ...previousRemote };
     const perDeviceOutcome = {};
     let hadFailure = false;
+    let devicesOk = 0;
+    let devicesFailed = 0;
 
     for (const entry of settled) {
       if (entry.status === "fulfilled") {
@@ -903,6 +963,13 @@ export function createSyncEngine({
         };
         if (!result.ok) {
           hadFailure = true;
+          devicesFailed += 1;
+          activeLogger.warn("pull.device_failed", {
+            deviceId: result.deviceId,
+            code: result.code || "REMOTE_PULL_FAILED",
+          });
+        } else {
+          devicesOk += 1;
         }
       }
     }
@@ -948,6 +1015,13 @@ export function createSyncEngine({
         // Post-commit physical GC is best-effort; logical removal in state.json is already authoritative.
       }
     }
+
+    activeLogger.info("pull.completed", {
+      automatic: Boolean(automatic),
+      devicesOk,
+      devicesFailed,
+      durationMs: Math.max(0, Date.now() - startMs),
+    });
 
     return {
       ok: !hadFailure,
@@ -1031,7 +1105,12 @@ export function createSyncEngine({
       lastScheduledSyncMs = tickMs;
       return;
     }
-    if (explicitRefreshInFlight || tickMs - lastScheduledSyncMs < config.autoSyncIntervalMin * 60_000) {
+    const due = !explicitRefreshInFlight && tickMs - lastScheduledSyncMs >= config.autoSyncIntervalMin * 60_000;
+    activeLogger.debug("scheduled.tick", {
+      intervalMin: config.autoSyncIntervalMin,
+      due,
+    });
+    if (!due) {
       return;
     }
 
@@ -1089,6 +1168,10 @@ export function createSyncEngine({
   const engine = {
     dataDir: resolvedDataDir,
 
+    setLogger(nextLogger) {
+      activeLogger = nextLogger || NOOP_LOGGER;
+    },
+
     ingestLocal,
 
     pushLocal(options = {}) {
@@ -1116,7 +1199,7 @@ export function createSyncEngine({
       if (pushInFlight || explicitRefreshInFlight) {
         return null;
       }
-      return engine.pushLocal({ automatic: true }).catch(() => ({
+      return engine.pushLocal({ automatic: true, silentLog: true }).catch(() => ({
         ok: false,
         skipped: false,
         reason: "unexpected_error",

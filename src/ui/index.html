@@ -111,6 +111,50 @@
           </select>
           <p id="lbl-auto-sync-help" class="field-help muted"></p>
         </div>
+        <details id="settings-logging" class="settings-advanced">
+          <summary id="lbl-settings-logging"></summary>
+          <div class="field">
+            <label id="lbl-log-level" for="cfg-log-level"></label>
+            <select id="cfg-log-level" name="logLevel" aria-describedby="lbl-log-level-help">
+              <option id="opt-log-off" value="off" selected></option>
+              <option id="opt-log-error" value="error"></option>
+              <option id="opt-log-warn" value="warn"></option>
+              <option id="opt-log-info" value="info"></option>
+              <option id="opt-log-debug" value="debug"></option>
+            </select>
+            <p id="lbl-log-level-help" class="field-help muted"></p>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label id="lbl-log-max-size" for="cfg-log-max-size"></label>
+              <select id="cfg-log-max-size" name="logMaxSizeMb" aria-describedby="lbl-log-retention-help">
+                <option value="1">1 MiB</option>
+                <option value="2" selected>2 MiB</option>
+                <option value="5">5 MiB</option>
+                <option value="10">10 MiB</option>
+              </select>
+            </div>
+            <div class="field">
+              <label id="lbl-log-max-files" for="cfg-log-max-files"></label>
+              <select id="cfg-log-max-files" name="logMaxFiles" aria-describedby="lbl-log-retention-help">
+                <option value="1">1</option>
+                <option value="3" selected>3</option>
+                <option value="5">5</option>
+                <option value="10">10</option>
+              </select>
+            </div>
+          </div>
+          <p id="lbl-log-retention-help" class="field-help muted"></p>
+          <div class="field">
+            <label id="lbl-log-file" for="cfg-log-file"></label>
+            <input id="cfg-log-file" type="text" readonly class="mono">
+          </div>
+          <div class="log-actions">
+            <button id="view-logs-btn" type="button" class="pill-btn"></button>
+            <button id="clear-logs-btn" type="button" class="link-btn"></button>
+          </div>
+          <pre id="log-preview" class="log-preview mono hidden" aria-live="polite"></pre>
+        </details>
       </div>
       <div id="settings-panel-repo" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-repo">
         <div class="field">

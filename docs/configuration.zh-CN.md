@@ -52,6 +52,10 @@
 | **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
 | **排除转发请求** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
 | **自动同步间隔** | `autoSyncIntervalMin` | `3` | 可选 **手动**、**3 分钟**、**15 分钟**、**30 分钟**或 **60 分钟**。详见[定时同步](#定时同步)。 |
+| **日志记录** *（可折叠区块）* | `logLevel` | `"off"` | 结构化 JSONL 诊断日志级别：**关闭**（`off`）、**错误**（`error`）、**警告**（`warn`）、**信息**（`info`）或 **调试**（`debug`）。默认关闭（未开启前不创建任何日志目录或文件）。 |
+| **单文件上限** | `logMaxSizeMb` | `2` | 触发轮转前的单个日志/归档文件大小上限（可选 `1`、`2`、`5`、`10` MiB）。有效日志关闭时禁用。 |
+| **保留文件数** | `logMaxFiles` | `3` | 包含当前活动文件 `plugin.jsonl` 及轮转归档 `.1..N` 在内的保留总数（可选 `1`、`3`、`5`、`10`）。有效日志关闭时禁用。 |
+| **日志文件路径** | *（只读）* | `<dataDir>/logs/plugin.jsonl` | 当前已校验生效的 JSONL 日志文件完整路径（路径不安全或冲突时显示 **已禁用**），并附带 **查看最近日志** 与 **清空日志** 按钮。 |
 
 ### 同步仓库
 
@@ -96,6 +100,9 @@
 | `autoSyncIntervalMin` | `3` | [定时同步](#定时同步)间隔，单位为分钟。手动为 `0`，其他可选 `3`、`15`、`30`、`60`。 |
 | `pushIntervalSec` | `300` | 钩子触发自动推送之间的最小防抖间隔（秒，`30`–`86400`）。 |
 | `filterForwarded` | `true` | 排除跨 Magpie 转发调用（`via !== ""`），防止重复计数。 |
+| `logLevel` | `"off"` | 结构化诊断日志级别（`off`、`error`、`warn`、`info`、`debug`）。为 `off` 时不写入或创建任何日志文件。 |
+| `logMaxSizeMb` | `2` | 单文件轮转上限（单位 MiB，可选 `1`、`2`、`5`、`10`）。 |
+| `logMaxFiles` | `3` | 包含活动文件 `plugin.jsonl` 在内的最大保留文件数（可选 `1`、`3`、`5`、`10`）。 |
 | `lang`*（config.json）* | `"auto"` | 界面语言（`auto`、`en` 或 `zh`），持久化于 `<dataDir>/config.json`。 |
 
 ### 环境变量
@@ -104,6 +111,8 @@
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | 细粒度 GitHub PAT，优先级高于 `<dataDir>/credentials.json`。 |
 | `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖插件数据目录。优先级：`MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` 或 `~/.local/share/magpie-multi-usage`（POSIX）/ `%LOCALAPPDATA%\magpie-multi-usage`（Windows）。 |
+| `MAGPIE_MULTI_USAGE_LOG_LEVEL` | 可选的运行时日志级别覆盖（`off`、`error`、`warn`、`info`、`debug`），优先级高于 `config.json` 中的 `logLevel`。 |
+| `MAGPIE_MULTI_USAGE_LOG_FILE` | 可选的绝对日志文件路径覆盖。必须位于 Magpie 配置目录之外，不能与插件数据文件或 `.1`/`.owner`/`.lock`/`.reclaim`/`.tmp` 后缀冲突，且通过 `.owner` 文件绑定到单一 `<dataDir>`。 |
 | `MAGPIE_ADDR` | 可选的回环 Magpie 网关地址（缺省时依次读取只读的 `<magpieConfigDir>/settings.json`，再回退 `http://127.0.0.1:3425`）。 |
 | `MAGPIE_CONFIG_DIR` | 可选的只读 Magpie 配置目录路径（缺省时依次回退到 `$XDG_CONFIG_HOME/magpie`、`~/.config/magpie`）。 |
 

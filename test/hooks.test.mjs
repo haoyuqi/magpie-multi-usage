@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import * as hooks from "../hooks.mjs";
-import { resetSharedSyncEngines } from "../src/sync-engine.mjs";
+import { saveConfig } from "../src/config.mjs";
+import { createLogger } from "../src/logger.mjs";
+import { getSharedSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
 describe("hooks", () => {
   it("satisfies Magpie Bun host loader contract with strict no-op onRequest and async onResponse", () => {
@@ -67,6 +69,25 @@ describe("hooks", () => {
           process.env.MAGPIE_MULTI_USAGE_DATA_DIR = previousDataDir;
         }
       }
+    } finally {
+      resetSharedSyncEngines();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("performs zero logger config reads or log file I/O even when an active engine logger is attached", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-hooks-"));
+    try {
+      resetSharedSyncEngines();
+      await saveConfig(dir, { logLevel: "debug", pushEnabled: false });
+      const sharedEngine = getSharedSyncEngine({ dataDir: dir });
+      const attachedLogger = createLogger({ dataDir: dir, magpieConfigDir: path.join(dir, "magpie") });
+      sharedEngine.setLogger(attachedLogger);
+
+      await hooks.onResponse({ status: 200 }, { options: { dataDir: dir, pushEnabled: false } });
+      await attachedLogger.flush();
+      assert.equal(attachedLogger.getStats().writtenCount, 0);
+      await assert.rejects(() => fs.stat(path.join(dir, "logs")), { code: "ENOENT" });
     } finally {
       resetSharedSyncEngines();
       await fs.rm(dir, { recursive: true, force: true });
