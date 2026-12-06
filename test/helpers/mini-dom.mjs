@@ -184,6 +184,25 @@ class MiniNode {
     this._listeners.set(String(type), listeners.filter((entry) => entry !== listener));
   }
 
+  dispatchEvent(event) {
+    if (!event.target) {
+      event.target = this;
+    }
+    if (!event.currentTarget) {
+      event.currentTarget = this;
+    }
+    if (typeof event.preventDefault !== "function") {
+      event.defaultPrevented = false;
+      event.preventDefault = function preventDefault() {
+        this.defaultPrevented = true;
+      };
+    }
+    for (const listener of [...(this._listeners.get(event.type) || [])]) {
+      listener.call(this, event);
+    }
+    return !event.defaultPrevented;
+  }
+
   _emit(type, extra = {}) {
     const event = {
       type,
@@ -244,6 +263,7 @@ class MiniDocument {
     this._listeners = new Map();
     this.activeElement = null;
     this.title = "";
+    this.visibilityState = "visible";
     this.documentElement = null;
     this.body = null;
     this.defaultView = null;
@@ -284,6 +304,25 @@ class MiniDocument {
   removeEventListener(type, listener) {
     const listeners = this._listeners.get(String(type)) || [];
     this._listeners.set(String(type), listeners.filter((entry) => entry !== listener));
+  }
+
+  dispatchEvent(event) {
+    if (!event.target) {
+      event.target = this;
+    }
+    if (!event.currentTarget) {
+      event.currentTarget = this;
+    }
+    if (typeof event.preventDefault !== "function") {
+      event.defaultPrevented = false;
+      event.preventDefault = function preventDefault() {
+        this.defaultPrevented = true;
+      };
+    }
+    for (const listener of [...(this._listeners.get(event.type) || [])]) {
+      listener.call(this, event);
+    }
+    return !event.defaultPrevented;
   }
 
   _focus(node) {

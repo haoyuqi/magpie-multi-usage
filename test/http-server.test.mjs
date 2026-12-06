@@ -1426,4 +1426,56 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       }
     });
   });
+
+  it("forwards pullIfStale and forcePush flags accurately on POST /api/refresh", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const calls = [];
+      const handle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: path.join(dir, "magpie"),
+        env: {},
+        engine: {
+          dataDir,
+          refresh: async (options) => {
+            calls.push(options);
+            return { local: { ok: true }, push: { ok: true }, pull: { ok: true }, summary: null };
+          },
+        },
+      });
+      const headers = {
+        Host: `127.0.0.1:${handle.port}`,
+        [TOKEN_HEADER]: handle.token,
+        "Content-Type": "application/json",
+      };
+      try {
+        for (const payload of [
+          {},
+          { range: "today", device: "1111111111111111", push: false, pull: false, pullIfStale: true },
+          { push: false, pull: true },
+          { push: true, pull: false },
+          { push: false, pull: false },
+        ]) {
+          const res = await rawHttpRequest({
+            port: handle.port,
+            method: "POST",
+            requestPath: "/api/refresh",
+            headers,
+            body: JSON.stringify(payload),
+          });
+          assert.equal(res.status, 200);
+        }
+        assert.deepEqual(calls, [
+          { range: "7d", deviceFilter: "all", push: true, pull: true, pullIfStale: false, forcePush: true },
+          { range: "today", deviceFilter: "1111111111111111", push: false, pull: false, pullIfStale: true, forcePush: false },
+          { range: "7d", deviceFilter: "all", push: false, pull: true, pullIfStale: false, forcePush: true },
+          { range: "7d", deviceFilter: "all", push: true, pull: false, pullIfStale: false, forcePush: true },
+          { range: "7d", deviceFilter: "all", push: false, pull: false, pullIfStale: false, forcePush: false },
+        ]);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

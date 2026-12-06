@@ -533,6 +533,155 @@ describe("end-to-end HTTP + sync + relay flow", () => {
       }
     });
   });
+
+  it("pulls once via POST /api/refresh pullIfStale, skips while fresh, and honors manual mode", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Viewer" }),
+        "utf8",
+      );
+
+      const secretPat = "github_pat_E2E_STALE_PULL_4321";
+      const fakeGitHub = createFakeGitHubServer({
+        expectedToken: secretPat,
+        repos: { "owner/private-stats": { id: 9, private: true } },
+      });
+      const devBId = "22222222222222222222222222222222";
+      const devBRow = normalizeFeedRow({
+        id: "rem_stale_1",
+        t: "2026-11-28T01:00:00Z",
+        agent: "codex",
+        provider: "openai",
+        model: "gpt-5",
+        in: 400,
+        out: 100,
+        cache_read: 0,
+        cache_write: 0,
+        cost: 0.04,
+        status: 200,
+      }, { timeZone: "UTC" });
+      const devBSnap = buildMonthlySnapshot({
+        deviceId: devBId,
+        month: "2026-11",
+        rows: [devBRow],
+        updatedAt: "2026-11-28T01:05:00.000Z",
+      }).snapshot;
+      const devBManifest = buildDeviceManifest({
+        deviceId: devBId,
+        displayName: "Remote Node",
+        updatedAt: "2026-11-28T01:05:00.000Z",
+        snapshots: [devBSnap],
+      });
+      fakeGitHub.seedFile("owner/private-stats", `devices/${devBId}/2026-11.json`, devBSnap);
+      fakeGitHub.seedFile("owner/private-stats", `devices/${devBId}/manifest.json`, devBManifest);
+
+      const fakeMagpie = http.createServer((_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ rows: [], deleted: [], next_cursor: "c_done", has_more: false }));
+      });
+      await new Promise((resolve) => fakeMagpie.listen(0, "127.0.0.1", resolve));
+      const gatewayBaseUrl = `http://127.0.0.1:${fakeMagpie.address().port}`;
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl,
+        apiBaseUrl,
+        timeZone: "UTC",
+        now: () => Date.parse("2026-11-28T03:00:00Z"),
+        env: {},
+      });
+      const server = await startHttpServer({ port: 0, dataDir, magpieConfigDir: magpieDir, env: {}, engine });
+
+      try {
+        const host = `127.0.0.1:${server.port}`;
+        const pageRes = await httpCall({
+          port: server.port,
+          reqPath: "/",
+          headers: { Host: host, "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(pageRes.status, 200);
+        const token = pageRes.text.match(/window\.__MULTI_USAGE_TOKEN__="([0-9a-f]+)"/)[1];
+        const authHeaders = {
+          Host: host,
+          Origin: "null",
+          [TOKEN_HEADER]: token,
+          "Content-Type": "application/json",
+        };
+
+        const cfgRes = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "owner/private-stats",
+            githubToken: secretPat,
+            pushEnabled: false,
+            autoSyncIntervalMin: 3,
+          }),
+        });
+        assert.equal(cfgRes.status, 200);
+
+        const pull1 = JSON.parse((await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+        })).text);
+        assert.equal(pull1.pull.ok, true);
+        assert.equal(pull1.pull.skipped, false);
+        assert.equal(pull1.summary.totals.totalTokens, 500);
+        assert.equal(pull1.summary.sync.autoSyncIntervalMin, 3);
+        assert.equal(pull1.summary.sync.lastPullAt, "2026-11-28T03:00:00.000Z");
+
+        const opsAfterPull1 = fakeGitHub.operations.length;
+        assert.ok(opsAfterPull1 > 0);
+
+        const pull2 = JSON.parse((await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+        })).text);
+        assert.equal(pull2.pull.ok, true);
+        assert.equal(pull2.pull.skipped, true);
+        assert.equal(pull2.pull.reason, "fresh");
+        assert.equal(fakeGitHub.operations.length, opsAfterPull1);
+
+        await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/config",
+          headers: authHeaders,
+          body: JSON.stringify({ autoSyncIntervalMin: 0 }),
+        });
+
+        const pull3 = JSON.parse((await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+        })).text);
+        assert.equal(pull3.pull.ok, true);
+        assert.equal(pull3.pull.skipped, true);
+        assert.equal(pull3.pull.reason, "manual_sync");
+        assert.equal(fakeGitHub.operations.length, opsAfterPull1);
+      } finally {
+        await server.close();
+        await fakeGitHub.close();
+        await new Promise((resolve) => fakeMagpie.close(resolve));
+      }
+    });
+  });
 });
 
 describe("fake GitHub relay helper", () => {

@@ -215,10 +215,12 @@ function makeSummary(range) {
     sync: {
       pushEnabled: false,
       repoConfigured: false,
+      autoSyncIntervalMin: 3,
       lastLocalSyncAt: null,
       lastPushAt: null,
       lastPushError: null,
       lastPullAt: null,
+      lastPullAttemptAt: null,
       lastPullError: null,
     },
   };
@@ -478,6 +480,15 @@ describe("real dashboard page controller (offline)", () => {
         () => bars().length === 7 && document.getElementById("refresh-btn").disabled === false,
         { message: "initial 7d page did not settle" },
       );
+      assert.equal(refreshCalls.length, 1, "unconfigured boot must skip pullIfStale");
+      assert.deepEqual(JSON.parse(refreshCalls[0].body), {
+        range: "7d",
+        device: "all",
+        push: false,
+        pull: false,
+      });
+      assert.match(document.getElementById("sync-footer").textContent, /Local only/);
+      assert.match(document.getElementById("sync-footer").textContent, /Last synced: Never/);
 
       // Today: 24 bars, 12 even-hour labels, no 23:00 axis label.
       clickRange(0);
@@ -536,6 +547,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(shownLabels().length, 6, "30d keeps the reviewed sparse date ticks");
       assert.match(bars()[0].getAttribute("aria-label"), /2026-10-30/);
       assert.match(bars()[29].getAttribute("aria-label"), /2026-11-28/);
+      assert.equal(refreshCalls.length, 1, "range filter clicks must never trigger /api/refresh");
 
       // A failed different selection clears the chart but keeps device navigation.
       failSummary = true;
@@ -1229,6 +1241,309 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(tokenInput.value, "unsaved_pat_value");
       assert.deepEqual(navTracker.replaceTargets, []);
       assert.equal(navTracker.getReloadCalls(), 0);
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it("boots with non-blocking pullIfStale, handles range switches mid-pull, gates visibility resume, and renders sync status/banners", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document);
+
+    const localIso = new Date(2026, 10, 28, 8, 30).toISOString();
+    const pullIso = new Date(2026, 10, 28, 8, 35).toISOString();
+    const pushIso = new Date(2026, 10, 28, 8, 40).toISOString();
+
+    let remotePulled = false;
+    let syncState = {
+      pushEnabled: true,
+      repoConfigured: true,
+      autoSyncIntervalMin: 3,
+      lastLocalSyncAt: localIso,
+      lastPushAt: pushIso,
+      lastPushError: "GitHub 403 Forbidden",
+      lastPullAt: pullIso,
+      lastPullAttemptAt: pullIso,
+      lastPullError: "GitHub 401 Bad credentials",
+    };
+    const storedConfig = {
+      repo: "alice/private-usage",
+      branch: "main",
+      prefix: "devices",
+      deviceId: "1111111111111111",
+      deviceName: "Local",
+      lang: "en",
+      pushEnabled: true,
+      filterForwarded: true,
+      autoSyncIntervalMin: 3,
+      pushIntervalSec: 300,
+      tokenConfigured: true,
+      tokenSource: "file",
+      tokenHint: "gith...1234",
+    };
+
+    const refreshCalls = [];
+    const summaryCalls = [];
+    let stalePullGate = null;
+    let manualRefreshGate = null;
+    let nowMs = 1_000_000;
+    const realDateNow = Date.now;
+    Date.now = () => nowMs;
+
+    const buildSummaryFor = (range) => {
+      const base = makeSummary(range);
+      const devices = remotePulled
+        ? base.devices
+        : [makeDevice("1111111111111111", "Local", true, 3000)];
+      return {
+        ...base,
+        devices,
+        sync: { ...syncState },
+      };
+    };
+
+    const fetchImpl = async (input, init = {}) => {
+      const url = String(input);
+      if (url.startsWith("./api/config")) {
+        return response(storedConfig);
+      }
+      if (url.startsWith("./api/summary")) {
+        const range = new URLSearchParams(url.split("?")[1] || "").get("range") || "7d";
+        summaryCalls.push(range);
+        return response(buildSummaryFor(range));
+      }
+      if (url.startsWith("./api/refresh")) {
+        const body = init.body ? JSON.parse(init.body) : {};
+        refreshCalls.push(body);
+        if (body.pullIfStale && stalePullGate) {
+          await stalePullGate.promise;
+          remotePulled = true;
+        }
+        if (body.push !== false && body.pull !== false && manualRefreshGate) {
+          await manualRefreshGate.promise;
+        }
+        return response({
+          summary: buildSummaryFor(body.range || "7d"),
+          local: { ok: true },
+          push: { ok: true, skipped: body.push === false },
+          pull: { ok: true, skipped: !body.pull && !body.pullIfStale },
+        });
+      }
+      throw new Error(`unexpected offline fetch: ${url}`);
+    };
+
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    const rangeButtons = () => document.getElementById("range-group").children;
+    const deviceTabs = () => document.getElementById("device-tabs").children;
+    const bars = () => {
+      const node = findByClass(document.getElementById("trend-container"), "bars");
+      return node ? node.children : [];
+    };
+
+    try {
+      await withFreshAppImport(async (moduleUrl) => {
+        stalePullGate = Promise.withResolvers();
+        await import(moduleUrl);
+
+      // Boot sends local ingest first, then non-blocking pullIfStale while #refresh-btn stays enabled.
+      await settleUntil(() => refreshCalls.length === 2, {
+        message: "configured boot did not kick off local ingest + pullIfStale",
+      });
+      assert.deepEqual(refreshCalls[0], { range: "7d", device: "all", push: false, pull: false });
+      assert.deepEqual(refreshCalls[1], {
+        range: "7d",
+        device: "all",
+        push: false,
+        pull: false,
+        pullIfStale: true,
+      });
+      assert.equal(document.getElementById("refresh-btn").disabled, false);
+
+      // Footer shows separated Local/Pulled/Pushed timestamps and banners surface pull + push errors without remote devices.
+      const footerText = document.getElementById("sync-footer").textContent;
+      assert.match(footerText, /Relay: alice\/private-usage \(main\)/);
+      assert.match(footerText, /Local: 2026-11-28 08:30 · Pulled: 2026-11-28 08:35 · Pushed: 2026-11-28 08:40/);
+      const bannersText = document.getElementById("banners").textContent;
+      assert.match(bannersText, /Remote pull failed: GitHub 401 Bad credentials/);
+      assert.match(bannersText, /Publish failed: GitHub 403 Forbidden/);
+
+      // Switch to Today while boot pullIfStale is still in flight; range click must not call /api/refresh.
+      const summaryCallsBeforeSwitch = summaryCalls.length;
+      fireEvent(rangeButtons()[0], "click");
+      await settleUntil(() => bars().length === 24 && summaryCalls.length === summaryCallsBeforeSwitch + 1, {
+        message: "Today range switch did not complete while pullIfStale was pending",
+      });
+      assert.equal(refreshCalls.length, 2, "range clicks must never trigger /api/refresh");
+      assert.equal(deviceTabs().length, 2, "only All + Local before remote pull completes");
+
+      // Overlapping visibilitychange while backgroundPulling is true is ignored.
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(refreshCalls.length, 2);
+
+      // Resolving boot pullIfStale must NOT overwrite Today with 7d, and MUST reload Today summary so Remote appears.
+      const summaryCallsBeforeResolve = summaryCalls.length;
+      const gateToResolve = stalePullGate;
+      stalePullGate = null;
+      gateToResolve.resolve();
+      await settleUntil(
+        () => summaryCalls.length === summaryCallsBeforeResolve + 1 && deviceTabs().length === 3,
+        { message: "active Today selection did not reload newly pulled remote device" },
+      );
+      assert.equal(bars().length, 24, "active Today chart must stay selected");
+      assert.equal(summaryCalls.at(-1), "today");
+
+      // Visibility hidden -> ignored; visible -> triggers resume refresh; immediate repeat -> blocked by 15s cooldown.
+      document.visibilityState = "hidden";
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(refreshCalls.length, 2);
+
+      document.visibilityState = "visible";
+      nowMs += 20_000;
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => refreshCalls.length === 3, {
+        message: "visibilitychange did not trigger resume refresh",
+      });
+      assert.deepEqual(refreshCalls[2], {
+        range: "today",
+        device: "all",
+        push: false,
+        pull: false,
+        pullIfStale: true,
+      });
+
+      nowMs += 5_000;
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(refreshCalls.length, 3, "resume cooldown must suppress repeat visibilitychange within 15s");
+
+      // Settings open suppresses resume even after cooldown expires.
+      nowMs += 20_000;
+      fireEvent(document.getElementById("settings-btn"), "click");
+      await settleUntil(() => !document.getElementById("settings-drawer").classList.contains("hidden"));
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(refreshCalls.length, 3, "open settings drawer must suppress resume refresh");
+      fireEvent(document.getElementById("drawer-close"), "click");
+
+      // Active loading suppresses resume, then after loading finishes, resume runs once cooldown has passed.
+      manualRefreshGate = Promise.withResolvers();
+      fireEvent(document.getElementById("refresh-btn"), "click");
+      await settleUntil(() => refreshCalls.length === 4 && document.getElementById("refresh-btn").disabled === true);
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(refreshCalls.length, 4, "active foreground refresh must suppress resume refresh");
+      manualRefreshGate.resolve();
+      await settleUntil(() => document.getElementById("refresh-btn").disabled === false);
+
+      // Deduplicated pull error + viewer mode (pushEnabled: false) hides Pushed timestamp and push banner.
+      syncState = {
+        ...syncState,
+        pushEnabled: false,
+        lastPullError: "GitHub timeout",
+      };
+      const baseSummary = makeSummary("today");
+      baseSummary.devices = [
+        baseSummary.devices[0],
+        { ...baseSummary.devices[1], status: "stale", lastError: "GitHub timeout" },
+      ];
+      baseSummary.sync = { ...syncState };
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = async (input, init) => {
+        if (String(input).startsWith("./api/refresh")) {
+          const body = init.body ? JSON.parse(init.body) : {};
+          refreshCalls.push(body);
+          return response({ summary: baseSummary, local: { ok: true }, push: { ok: true, skipped: true }, pull: { ok: true, skipped: false } });
+        }
+        return origFetch(input, init);
+      };
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => refreshCalls.length === 5);
+      await settleUntil(() => !document.getElementById("sync-footer").textContent.includes("Pushed:"));
+      assert.equal(
+        document.getElementById("sync-footer").textContent.includes("Pushed:"),
+        false,
+        "viewer mode footer must omit Pushed timestamp",
+      );
+      const dedupBanners = document.getElementById("banners").textContent;
+      assert.match(dedupBanners, /Showing cached snapshot for Remote.*GitHub timeout/);
+      assert.equal(dedupBanners.includes("Remote pull failed:"), false);
+      assert.equal(dedupBanners.includes("Publish failed:"), false);
+
+      // Non-fatal background refresh failure retains existing chart cleanly.
+      nowMs += 20_000;
+      globalThis.fetch = async (input) => {
+        if (String(input).startsWith("./api/refresh")) {
+          throw new Error("background server unreachable");
+        }
+        return origFetch(input);
+      };
+      fireEvent(document, "visibilitychange");
+      await settleUntil(() => true);
+      assert.equal(bars().length, 24);
+      });
+    } finally {
+      Date.now = realDateNow;
+      restoreGlobals();
+    }
+  });
+
+  it("skips boot pullIfStale when autoSyncIntervalMin is 0 (Manual)", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document);
+    const storedConfig = {
+      repo: "alice/private-usage",
+      branch: "",
+      prefix: "devices",
+      deviceId: "1111111111111111",
+      deviceName: "Local",
+      lang: "en",
+      pushEnabled: true,
+      filterForwarded: true,
+      autoSyncIntervalMin: 0,
+      pushIntervalSec: 300,
+      tokenConfigured: true,
+      tokenSource: "file",
+      tokenHint: "gith...1234",
+    };
+    const refreshCalls = [];
+    const fetchImpl = async (input, init = {}) => {
+      const url = String(input);
+      if (url.startsWith("./api/config")) {
+        return response(storedConfig);
+      }
+      if (url.startsWith("./api/summary")) {
+        const s = makeSummary("7d");
+        return response({ ...s, sync: { ...s.sync, repoConfigured: true, autoSyncIntervalMin: 0 } });
+      }
+      if (url.startsWith("./api/refresh")) {
+        const body = init.body ? JSON.parse(init.body) : {};
+        refreshCalls.push(body);
+        const s = makeSummary("7d");
+        return response({
+          summary: { ...s, sync: { ...s.sync, repoConfigured: true, autoSyncIntervalMin: 0 } },
+          local: { ok: true },
+          push: { ok: true, skipped: true },
+          pull: { ok: true, skipped: true },
+        });
+      }
+      throw new Error(`unexpected offline fetch: ${url}`);
+    };
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    try {
+      await withFreshAppImport(async (moduleUrl) => {
+        await import(moduleUrl);
+        await settleUntil(
+          () => refreshCalls.length === 1 && document.getElementById("refresh-btn").disabled === false,
+          { message: "manual-mode boot did not settle" },
+        );
+        await settleUntil(() => true);
+        assert.equal(refreshCalls.length, 1, "Manual mode must skip boot pullIfStale");
+        assert.deepEqual(refreshCalls[0], { range: "7d", device: "all", push: false, pull: false });
+      });
     } finally {
       restoreGlobals();
     }

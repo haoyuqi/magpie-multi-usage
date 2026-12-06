@@ -69,6 +69,32 @@ function buildConfigScopeKey(config, apiBaseUrl) {
   return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
 
+export function parseIsoTimestampMs(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return 0;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function getAutoPullDecision({ config = {}, state = {}, nowMs = Date.now() } = {}) {
+  if (!config.repo) {
+    return { due: false, reason: "not_configured" };
+  }
+  if (config.autoSyncIntervalMin === 0) {
+    return { due: false, reason: "manual_sync" };
+  }
+  const lastActivityMs = Math.max(
+    parseIsoTimestampMs(state.lastPullAt),
+    parseIsoTimestampMs(state.lastPullAttemptAt),
+  );
+  const intervalMs = config.autoSyncIntervalMin * 60_000;
+  if (lastActivityMs > 0 && nowMs >= lastActivityMs && nowMs - lastActivityMs < intervalMs) {
+    return { due: false, reason: "fresh" };
+  }
+  return { due: true, reason: lastActivityMs === 0 ? "never_pulled" : "stale" };
+}
+
 async function readStateStrict(stateFile) {
   const result = await readJsonStrict(stateFile);
   if (result.status === "missing") {
@@ -916,14 +942,29 @@ export function createSyncEngine({
     await Promise.allSettled(operations);
   }
 
-  async function refreshUsage({ push, pull, forcePush, range, deviceFilter, todayDay }) {
+  async function refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
     const localResult = await ingestLocal();
     const pushResult = push && localResult.ok
       ? await engine.pushLocal({ force: forcePush, skipIngest: true })
       : push && !localResult.ok
         ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
         : { ok: true, skipped: true };
-    const pullResult = pull ? await engine.pullRemote() : { ok: true, skipped: true };
+    let pullResult;
+    if (pull) {
+      pullResult = await engine.pullRemote();
+    } else if (pullIfStale) {
+      const config = await loadConfig(resolvedDataDir, { defaults });
+      const state = await readStateStrict(paths.stateFile);
+      const decision = getAutoPullDecision({ config, state, nowMs: now() });
+      if (!decision.due) {
+        pullResult = { ok: true, skipped: true, reason: decision.reason };
+      } else {
+        pullResult = await engine.pullRemote({ automatic: true });
+        lastScheduledSyncMs = now();
+      }
+    } else {
+      pullResult = { ok: true, skipped: true };
+    }
     const summary = await engine.getSummary({ range, deviceFilter, todayDay });
 
     return {
@@ -1084,17 +1125,19 @@ export function createSyncEngine({
         sync: {
           pushEnabled: config.pushEnabled,
           repoConfigured: Boolean(config.repo),
+          autoSyncIntervalMin: config.autoSyncIntervalMin,
           lastLocalSyncAt: state.lastLocalSyncAt || null,
           lastPushAt: state.lastPushAt || null,
           lastPushError: state.lastPushError || null,
           lastPullAt: state.lastPullAt || null,
+          lastPullAttemptAt: state.lastPullAttemptAt || null,
           lastPullError: state.lastPullError || null,
         },
       };
     },
 
-    refresh({ push = true, pull = true, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
-      const run = () => refreshUsage({ push, pull, forcePush, range, deviceFilter, todayDay });
+    refresh({ push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
+      const run = () => refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
       if (!forcePush || (!push && !pull)) {
         return run();
       }
