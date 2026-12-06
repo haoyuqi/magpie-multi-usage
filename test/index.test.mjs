@@ -109,6 +109,31 @@ describe("index.mjs plugin entrypoint", () => {
     });
   });
 
+  it("contains an initial bind failure in the Magpie server entrypoint and allows a clean retry", async () => {
+    await withTempDir(async (dir) => {
+      const input = { directory: path.join(dir, "magpie") };
+      const options = { port: 0, dataDir: path.join(dir, "data") };
+      let failedAttempts = 0;
+      http.Server.prototype.listen = function patchedListen() {
+        failedAttempts += 1;
+        throwBindError("EACCES");
+      };
+      assert.deepEqual(await plugin.server(input, options), {});
+      await flushMicrotasks();
+      assert.equal(failedAttempts, 1);
+
+      http.Server.prototype.listen = originalListen;
+      assert.deepEqual(await plugin.server(input, options), {});
+      const handle = await startPluginServer(input, options);
+      assert.equal(await handle.ready, handle.port);
+      assert.ok(handle.port > 0);
+      assert.equal(handle.server.address().address, "127.0.0.1");
+      await stopPluginServerForTests();
+      assert.equal(handle.server.listening, false);
+      await assert.rejects(fs.stat(input.directory), { code: "ENOENT" });
+    });
+  });
+
   it("serves the Magpie server() entrypoint, reuses an active singleton, and never crashes on startup failures", async () => {
     await withTempDir(async (dir) => {
       const hostileOptions = Object.defineProperty({}, "port", {
