@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  SESSION_REAUTH_COOLDOWN_MS,
+  SESSION_REAUTH_PARAM,
   applySummaryResult,
   beginSummaryRequest,
+  buildSessionReloadTarget,
   failSummaryRequest,
   formatDayInTimeZone,
+  isSessionExpiredResponse,
   isSummaryChartCurrent,
+  planSessionRecovery,
   summaryChartDay,
 } from "../src/ui/dashboard-state.mjs";
 
@@ -299,5 +304,106 @@ describe("dashboard request lifecycle", () => {
       result: { ...makeSummary(), devices: undefined },
     }), true);
     assert.deepEqual(state.deviceChoices, []);
+  });
+});
+
+describe("session 401 recovery planning", () => {
+  it("detects local session-expired 401 responses without matching unrelated errors", () => {
+    assert.equal(SESSION_REAUTH_PARAM, "_reauth");
+    assert.equal(SESSION_REAUTH_COOLDOWN_MS, 15_000);
+
+    assert.equal(isSessionExpiredResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" }), true);
+    assert.equal(isSessionExpiredResponse(401, { code: "SESSION_EXPIRED" }), true);
+    assert.equal(isSessionExpiredResponse(401, { error: "Unauthorized" }), true);
+    assert.equal(isSessionExpiredResponse(401, { error: "Different error" }), false);
+    assert.equal(isSessionExpiredResponse(401, {}), false);
+    assert.equal(isSessionExpiredResponse(401, null), false);
+    assert.equal(isSessionExpiredResponse(401, undefined), false);
+    assert.equal(isSessionExpiredResponse(403, { error: "Unauthorized", code: "SESSION_EXPIRED" }), false);
+    assert.equal(isSessionExpiredResponse(500, { code: "SESSION_EXPIRED" }), false);
+  });
+
+  it("plans bounded reloads preserving query parameters and prevents reload loops", () => {
+    const defaultPlan = planSessionRecovery();
+    assert.equal(defaultPlan.action, "reload");
+    assert.match(defaultPlan.nextSearch, /^\?_reauth=\d+$/);
+
+    assert.deepEqual(
+      planSessionRecovery({ allowReload: false, alreadyReloading: true }),
+      { action: "manual" },
+    );
+    assert.deepEqual(
+      planSessionRecovery({ alreadyReloading: true }),
+      { action: "pending" },
+    );
+
+    // Preserves existing query parameters and sets integer timestamp.
+    const preserved = planSessionRecovery({
+      search: "?theme=light&lang=zh&tokens=abc123&bg=%23ffffff",
+      nowMs: 1_700_000_000_999.8,
+    });
+    assert.equal(preserved.action, "reload");
+    const preservedParams = new URLSearchParams(preserved.nextSearch);
+    assert.equal(preservedParams.get("theme"), "light");
+    assert.equal(preservedParams.get("lang"), "zh");
+    assert.equal(preservedParams.get("tokens"), "abc123");
+    assert.equal(preservedParams.get("bg"), "#ffffff");
+    assert.equal(preservedParams.get("_reauth"), "1700000000999");
+
+    // Recent _reauth within cooldown stops reloading.
+    assert.deepEqual(
+      planSessionRecovery({ search: "?_reauth=100000", nowMs: 100_000 }),
+      { action: "exhausted" },
+    );
+    assert.deepEqual(
+      planSessionRecovery({ search: "?_reauth=100000", nowMs: 114_999 }),
+      { action: "exhausted" },
+    );
+
+    // Expired _reauth at or past cooldown reloads and updates _reauth in place.
+    const expired = planSessionRecovery({
+      search: "?theme=dark&_reauth=100000",
+      nowMs: 115_000,
+    });
+    assert.equal(expired.action, "reload");
+    assert.equal(expired.nextSearch, "?theme=dark&_reauth=115000");
+
+    // Malformed, empty, non-integer, or unsafe _reauth values trigger reload.
+    for (const badSearch of [
+      null,
+      "",
+      "?_reauth=",
+      "?_reauth=   ",
+      "?_reauth=abc",
+      "?_reauth=-500",
+      "?_reauth=12.34",
+      "?_reauth=1e5",
+      "?_reauth=99999999999999999999999",
+    ]) {
+      const plan = planSessionRecovery({ search: badSearch, nowMs: 5_000 });
+      assert.equal(plan.action, "reload", String(badSearch));
+      assert.equal(plan.nextSearch, "?_reauth=5000", String(badSearch));
+    }
+
+    // Clock skew backward or negative nowMs never enters an exhausted loop or emits negative timestamps.
+    assert.deepEqual(
+      planSessionRecovery({ search: "?_reauth=100000", nowMs: 95_000 }),
+      { action: "reload", nextSearch: "?_reauth=95000" },
+    );
+    assert.deepEqual(
+      planSessionRecovery({ search: "?_reauth=0", nowMs: -500 }),
+      { action: "reload", nextSearch: "?_reauth=0" },
+    );
+  });
+
+  it("builds relative session reload targets preserving pathname and hash", () => {
+    assert.equal(buildSessionReloadTarget(undefined, "?_reauth=1"), "/?_reauth=1");
+    assert.equal(buildSessionReloadTarget(null, "?_reauth=1"), "/?_reauth=1");
+    assert.equal(buildSessionReloadTarget({ pathname: "", hash: "" }, "?_reauth=1"), "./?_reauth=1");
+    assert.equal(
+      buildSessionReloadTarget({ pathname: "/index.html", hash: "#top" }, "?theme=dark&_reauth=1"),
+      "/index.html?theme=dark&_reauth=1#top",
+    );
+    assert.equal(buildSessionReloadTarget({ pathname: "/" }), "/");
   });
 });

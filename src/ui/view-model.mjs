@@ -124,6 +124,9 @@ export const MESSAGES = Object.freeze({
     branchMissingWarning: "empty repo, will initialize on first sync",
     readOnlyNote: "read-only token",
     readWriteNote: "read/write token",
+    sessionReloading: "Plugin service restarted. Reloading dashboard...",
+    sessionExpired: "Session expired after plugin restart. Reload the page to reconnect.",
+    sessionExpiredWrite: "Session expired after plugin restart. Reload the page before saving again.",
   }),
   zh: Object.freeze({
     title: "多端用量",
@@ -245,6 +248,9 @@ export const MESSAGES = Object.freeze({
     branchMissingWarning: "空仓库，首次同步将自动初始化",
     readOnlyNote: "只读权限",
     readWriteNote: "读写权限",
+    sessionReloading: "插件服务已重启，正在重新加载面板...",
+    sessionExpired: "插件会话已过期，请刷新页面重新连接。",
+    sessionExpiredWrite: "插件服务已重启导致会话过期，请刷新页面后重新保存。",
   }),
 });
 

@@ -1,7 +1,10 @@
 import {
   applySummaryResult,
   beginSummaryRequest,
+  buildSessionReloadTarget,
   failSummaryRequest,
+  isSessionExpiredResponse,
+  planSessionRecovery,
 } from "./dashboard-state.mjs";
 import {
   buildTrendAxisModel,
@@ -57,6 +60,7 @@ const state = {
   clearTokenRequested: false,
   settingsReturnFocus: null,
   settingsLoad: null,
+  sessionReloading: false,
   requestGen: 0,
 };
 
@@ -103,7 +107,16 @@ function getSessionToken() {
   return typeof window.__MULTI_USAGE_TOKEN__ === "string" ? window.__MULTI_USAGE_TOKEN__ : "";
 }
 
-async function apiFetch(relativePath, { method = "GET", body } = {}) {
+function navigateForSessionRecovery(nextSearch) {
+  const target = buildSessionReloadTarget(window.location, nextSearch);
+  if (typeof window.location?.replace === "function") {
+    window.location.replace(target);
+    return;
+  }
+  window.location?.reload?.();
+}
+
+async function apiFetch(relativePath, { method = "GET", body, allowSessionReload = true } = {}) {
   const headers = {
     [TOKEN_HEADER]: getSessionToken(),
   };
@@ -115,6 +128,28 @@ async function apiFetch(relativePath, { method = "GET", body } = {}) {
   const res = await fetch(relativePath, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (isSessionExpiredResponse(res.status, data)) {
+      const plan = planSessionRecovery({
+        search: window.location?.search || "",
+        nowMs: Date.now(),
+        alreadyReloading: state.sessionReloading,
+        allowReload: allowSessionReload,
+      });
+      if (plan.action === "reload") {
+        state.sessionReloading = true;
+        navigateForSessionRecovery(plan.nextSearch);
+      }
+      const message = plan.action === "reload" || plan.action === "pending"
+        ? t(state.lang, "sessionReloading")
+        : plan.action === "manual"
+          ? t(state.lang, "sessionExpiredWrite")
+          : t(state.lang, "sessionExpired");
+      const err = new Error(message);
+      err.code = plan.action === "reload" || plan.action === "pending"
+        ? "SESSION_RELOADING"
+        : "SESSION_EXPIRED";
+      throw err;
+    }
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
@@ -1074,6 +1109,7 @@ async function handleTestConnection() {
     const payload = readFormPayload();
     const res = await apiFetch("./api/test-connection", {
       method: "POST",
+      allowSessionReload: false,
       body: {
         repo: payload.repo,
         branch: payload.branch,
@@ -1104,7 +1140,11 @@ async function handleSaveSettings(event) {
   let refreshDevice = null;
   try {
     const payload = readFormPayload();
-    const saved = await apiFetch("./api/config", { method: "POST", body: payload });
+    const saved = await apiFetch("./api/config", {
+      method: "POST",
+      allowSessionReload: false,
+      body: payload,
+    });
     populateSettingsForm(saved);
 
     refreshRange = state.range;
@@ -1195,9 +1235,16 @@ function wireEvents() {
     renderStaticText();
     renderDashboard();
     try {
-      const saved = await apiFetch("./api/config", { method: "POST", body: { lang: nextPref } });
+      const saved = await apiFetch("./api/config", {
+        method: "POST",
+        allowSessionReload: false,
+        body: { lang: nextPref },
+      });
       state.config = saved;
-    } catch {
+    } catch (err) {
+      if (err?.code === "SESSION_EXPIRED" && isSettingsDrawerOpen()) {
+        setFeedback(err.message, "err");
+      }
       // Keep live language switch even if persisting fails; Save & Sync will retry.
     }
   });

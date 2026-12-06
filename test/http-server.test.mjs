@@ -349,6 +349,10 @@ describe("http-server, launcher, and plugin lifecycle", () => {
             headers: { Host: loopbackHost, Origin: "null" },
           });
           assert.equal(unauth.status, 401, `${method} ${reqPath} must require token`);
+          assert.deepEqual(JSON.parse(unauth.text), {
+            error: "Unauthorized",
+            code: "SESSION_EXPIRED",
+          });
         }
 
         // 5. Token-bearing GET / rejects non-navigate fetches and never sends ACAO or Set-Cookie.
@@ -622,6 +626,10 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           headers: { host, [TOKEN_HEADER]: "" },
         });
         assert.equal(emptyToken.statusCode, 401);
+        assert.deepEqual(JSON.parse(emptyToken.body), {
+          error: "Unauthorized",
+          code: "SESSION_EXPIRED",
+        });
 
         await handle.close();
       } finally {
@@ -1321,6 +1329,100 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       } finally {
         fs.readFile = realReadFile;
         await broken.close();
+      }
+    });
+  });
+
+  it("returns SESSION_EXPIRED after a service restart and issues a fresh token on _reauth navigation", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+
+      const engineOptions = {
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        fetchImpl: async () => {
+          throw new Error("Unexpected network fetch in restart recovery test");
+        },
+      };
+
+      const handleA = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        engine: createSyncEngine(engineOptions),
+      });
+
+      let handleB;
+      try {
+        const boundPort = handleA.port;
+        const oldToken = handleA.token;
+        const host = `127.0.0.1:${boundPort}`;
+
+        const beforeRestart = await rawHttpRequest({
+          port: boundPort,
+          requestPath: "/api/summary?range=7d&device=all",
+          headers: { Host: host, Origin: "null", Connection: "close", [TOKEN_HEADER]: oldToken },
+        });
+        assert.equal(beforeRestart.status, 200);
+
+        await handleA.close();
+
+        handleB = await startHttpServer({
+          port: boundPort,
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: {},
+          engine: createSyncEngine(engineOptions),
+          bgInitialDelayMs: 25,
+          bgMaxDelayMs: 50,
+        });
+        await handleB.ready;
+        assert.equal(handleB.listening, true);
+        assert.equal(handleB.port, boundPort);
+        assert.notEqual(handleB.token, oldToken);
+
+        const staleApi = await rawHttpRequest({
+          port: boundPort,
+          requestPath: "/api/summary?range=7d&device=all",
+          headers: { Host: host, Origin: "null", Connection: "close", [TOKEN_HEADER]: oldToken },
+        });
+        assert.equal(staleApi.status, 401);
+        assert.deepEqual(JSON.parse(staleApi.text), {
+          error: "Unauthorized",
+          code: "SESSION_EXPIRED",
+        });
+
+        const nav = await rawHttpRequest({
+          port: boundPort,
+          requestPath: "/?theme=light&lang=zh&_reauth=123456",
+          headers: { Host: host, Connection: "close", "Sec-Fetch-Mode": "navigate" },
+        });
+        assert.equal(nav.status, 200);
+        assert.equal(nav.headers["set-cookie"], undefined);
+        assert.equal(nav.headers["access-control-allow-origin"], undefined);
+        assert.match(String(nav.headers["content-security-policy"]), /nonce-/);
+
+        const match = nav.text.match(/window\.__MULTI_USAGE_TOKEN__=("[^"]+");/);
+        assert.ok(match, "reloaded page must inject fresh session token");
+        const freshToken = JSON.parse(match[1]);
+        assert.equal(freshToken, handleB.token);
+        assert.notEqual(freshToken, oldToken);
+
+        const afterRestart = await rawHttpRequest({
+          port: boundPort,
+          requestPath: "/api/summary?range=7d&device=all",
+          headers: { Host: host, Origin: "null", Connection: "close", [TOKEN_HEADER]: freshToken },
+        });
+        assert.equal(afterRestart.status, 200);
+      } finally {
+        await handleA.close();
+        if (handleB) {
+          await handleB.close();
+        }
       }
     });
   });

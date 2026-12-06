@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
@@ -233,6 +234,74 @@ function response(data) {
   };
 }
 
+function errorResponse(status, data) {
+  return {
+    ok: false,
+    status,
+    async json() {
+      return data;
+    },
+  };
+}
+
+let pageImportSeq = 0;
+
+/**
+ * Load a fresh execution of src/ui/app.js in both Node and Bun (Bun strips
+ * query strings and resolves symlinks on import(), so each run gets an
+ * isolated entry file whose relative imports point to the real uiDir modules).
+ */
+async function withFreshAppImport(fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-ui-page-"));
+  try {
+    const raw = await fs.readFile(path.join(uiDir, "app.js"), "utf8");
+    const rewritten = raw.replace(
+      /from\s+"\.\/([^"]+)"/g,
+      (_match, file) => `from ${JSON.stringify(pathToFileURL(path.join(uiDir, file)).href)}`,
+    );
+    const entry = path.join(dir, `app-${++pageImportSeq}.mjs`);
+    await fs.writeFile(entry, rewritten, "utf8");
+    await fn(pathToFileURL(entry).href);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+function trackLocationNavigation(window, { allowReplace = true } = {}) {
+  const replaceTargets = [];
+  let reloadCalls = 0;
+  if (allowReplace) {
+    window.location.replace = (url) => {
+      replaceTargets.push(String(url));
+    };
+  } else {
+    window.location.replace = undefined;
+  }
+  window.location.reload = () => {
+    reloadCalls += 1;
+  };
+  return { replaceTargets, getReloadCalls: () => reloadCalls };
+}
+
+function defaultStoredConfig(overrides = {}) {
+  return {
+    repo: "",
+    branch: "",
+    prefix: "devices",
+    deviceId: "1111111111111111",
+    deviceName: "Local",
+    lang: "en",
+    pushEnabled: false,
+    filterForwarded: true,
+    pushIntervalSec: 300,
+    autoSyncIntervalMin: 3,
+    tokenConfigured: true,
+    tokenSource: "file",
+    tokenHint: "masked-file-token",
+    ...overrides,
+  };
+}
+
 function installGlobals(document, window, fetchImpl) {
   const saved = new Map();
   for (const [name, value] of [
@@ -264,6 +333,7 @@ describe("real dashboard page controller (offline)", () => {
     const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
     const document = createDom(html);
     const window = createWindow(document);
+    const navTracker = trackLocationNavigation(window);
     const summaries = {
       today: makeSummary("today"),
       "7d": makeSummary("7d"),
@@ -383,7 +453,7 @@ describe("real dashboard page controller (offline)", () => {
     };
 
     const restoreGlobals = installGlobals(document, window, fetchImpl);
-    const moduleUrl = `${pathToFileURL(path.join(uiDir, "app.js")).href}?page-test=${Date.now()}`;
+    const moduleUrl = `${pathToFileURL(path.join(uiDir, "app.js")).href}?page-test=${Date.now()}-${++pageImportSeq}`;
 
     const trendContainer = () => document.getElementById("trend-container");
     const readout = () => document.getElementById("trend-readout");
@@ -874,6 +944,291 @@ describe("real dashboard page controller (offline)", () => {
       });
       assert.equal(form.classList.contains("settings-load-error"), false);
       assertSelectedTab(generalTab);
+      assert.deepEqual(navTracker.replaceTargets, [], "non-401 HTTP/network errors must never reload");
+      assert.equal(navTracker.getReloadCalls(), 0, "non-401 HTTP/network errors must never reload");
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it("triggers a single bounded reload on concurrent boot 401s and falls back to reload()", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const realDateNow = Date.now;
+    Date.now = () => 1_700_000_000_000;
+    try {
+      for (const allowReplace of [true, false]) {
+        const document = createDom(html);
+        const window = createWindow(document);
+        window.location.search = "?theme=dark&lang=zh&tokens=eyJhIjoiMSJ9&bg=%23112233";
+        const navTracker = trackLocationNavigation(window, { allowReplace });
+        let apiCalls = 0;
+
+        const fetchImpl = async () => {
+          apiCalls += 1;
+          return errorResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" });
+        };
+
+        const restoreGlobals = installGlobals(document, window, fetchImpl);
+        try {
+          await withFreshAppImport((entryUrl) => import(entryUrl));
+          // Intentional zh assertion verifying the localized reloading banner.
+          await settleUntil(
+            () => document.getElementById("banners").textContent.includes("插件服务已重启，正在重新加载面板...")
+              && apiCalls >= 3
+              && document.getElementById("refresh-btn").disabled === false,
+            { message: "boot 401 reloading state did not settle" },
+          );
+
+          if (allowReplace) {
+            assert.equal(navTracker.replaceTargets.length, 1, "concurrent 401s must reload once");
+            assert.equal(navTracker.getReloadCalls(), 0);
+            const target = navTracker.replaceTargets[0];
+            assert.equal(target.startsWith("/?"), true);
+            const params = new URLSearchParams(target.slice(1));
+            assert.equal(params.get("theme"), "dark");
+            assert.equal(params.get("lang"), "zh");
+            assert.equal(params.get("tokens"), "eyJhIjoiMSJ9");
+            assert.equal(params.get("bg"), "#112233");
+            assert.equal(params.get("_reauth"), "1700000000000");
+          } else {
+            assert.equal(navTracker.getReloadCalls(), 1, "unavailable location.replace must fall back to reload()");
+          }
+        } finally {
+          restoreGlobals();
+        }
+      }
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
+  it("triggers bounded reload on Sync now 401 and stops reload loops within _reauth cooldown", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const realDateNow = Date.now;
+    Date.now = () => 1_700_000_050_000;
+    try {
+      // 1) Sync now on 401 triggers one bounded reload and deduplicates pending clicks.
+      {
+        const document = createDom(html);
+        const window = createWindow(document);
+        window.location.search = "?theme=light&lang=en";
+        const navTracker = trackLocationNavigation(window);
+        let expired = false;
+        let refreshCount = 0;
+
+        const fetchImpl = async (input) => {
+          const url = String(input);
+          if (expired) {
+            return errorResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" });
+          }
+          if (url.startsWith("./api/config")) {
+            return response(defaultStoredConfig());
+          }
+          if (url.startsWith("./api/summary")) {
+            return response(makeSummary("7d"));
+          }
+          if (url.startsWith("./api/refresh")) {
+            refreshCount += 1;
+            return response({
+              summary: makeSummary("7d"),
+              local: { ok: true },
+              push: { ok: true, skipped: true },
+              pull: { ok: true, skipped: true },
+            });
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        };
+
+        const restoreGlobals = installGlobals(document, window, fetchImpl);
+        try {
+          await withFreshAppImport((entryUrl) => import(entryUrl));
+          await settleUntil(
+            () => refreshCount > 0 && document.getElementById("refresh-btn").disabled === false,
+            { message: "initial dashboard did not settle before Sync now 401 test" },
+          );
+
+          expired = true;
+          const refreshBtn = document.getElementById("refresh-btn");
+          fireEvent(refreshBtn, "click");
+          await settleUntil(
+            () => navTracker.replaceTargets.length === 1 && refreshBtn.disabled === false,
+            { message: "Sync now 401 did not trigger reload" },
+          );
+          assert.equal(navTracker.replaceTargets[0], "/?theme=light&lang=en&_reauth=1700000050000");
+
+          fireEvent(refreshBtn, "click");
+          await settleUntil(() => refreshBtn.disabled === false, { message: "second Sync now did not settle" });
+          assert.equal(navTracker.replaceTargets.length, 1, "pending session reload must not fire twice");
+        } finally {
+          restoreGlobals();
+        }
+      }
+
+      // 2) Recent _reauth prevents infinite reloads and displays localized sessionExpired.
+      for (const [lang, expectedMsg] of [
+        ["en", "Session expired after plugin restart. Reload the page to reconnect."],
+        // Intentional zh assertion verifying the localized exhausted-cooldown message.
+        ["zh", "插件会话已过期，请刷新页面重新连接。"],
+      ]) {
+        const document = createDom(html);
+        const window = createWindow(document);
+        window.location.search = `?_reauth=1700000045000&lang=${lang}`;
+        const navTracker = trackLocationNavigation(window);
+        let calls = 0;
+
+        const fetchImpl = async () => {
+          calls += 1;
+          return errorResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" });
+        };
+
+        const restoreGlobals = installGlobals(document, window, fetchImpl);
+        try {
+          await withFreshAppImport((entryUrl) => import(entryUrl));
+          await settleUntil(
+            () => document.getElementById("banners").textContent.includes(expectedMsg)
+              && calls >= 3
+              && document.getElementById("refresh-btn").disabled === false,
+            { message: `exhausted _reauth banner did not render for ${lang}` },
+          );
+          assert.deepEqual(navTracker.replaceTargets, []);
+          assert.equal(navTracker.getReloadCalls(), 0);
+          fireEvent(document.getElementById("settings-btn"), "click");
+          await settleUntil(
+            () => document.getElementById("drawer-feedback").textContent === expectedMsg
+              && !document.getElementById("settings-form").hasAttribute("inert"),
+            { message: `exhausted _reauth settings feedback did not render for ${lang}` },
+          );
+          assert.deepEqual(navTracker.replaceTargets, []);
+          assert.equal(navTracker.getReloadCalls(), 0);
+        } finally {
+          restoreGlobals();
+        }
+      }
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
+  it("never reloads on Settings 401 writes, preserves modal and inputs, and shows sessionExpiredWrite", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document);
+    const navTracker = trackLocationNavigation(window);
+    let expireWrites = false;
+    let bootRefreshed = false;
+
+    const fetchImpl = async (input, init = {}) => {
+      const url = String(input);
+      const method = init.method || "GET";
+      if (url.startsWith("./api/config")) {
+        if (method === "POST" && expireWrites) {
+          return errorResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" });
+        }
+        return response(defaultStoredConfig());
+      }
+      if (url.startsWith("./api/summary")) {
+        return response(makeSummary("7d"));
+      }
+      if (url.startsWith("./api/refresh")) {
+        bootRefreshed = true;
+        return response({
+          summary: makeSummary("7d"),
+          local: { ok: true },
+          push: { ok: true, skipped: true },
+          pull: { ok: true, skipped: true },
+        });
+      }
+      if (url.startsWith("./api/test-connection")) {
+        if (expireWrites) {
+          return errorResponse(401, { error: "Unauthorized", code: "SESSION_EXPIRED" });
+        }
+        return response({ ok: true, repo: "alice/private-usage", branch: "main", branchExists: true });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    try {
+      await withFreshAppImport((entryUrl) => import(entryUrl));
+      await settleUntil(
+        () => bootRefreshed && document.getElementById("refresh-btn").disabled === false,
+        { message: "dashboard did not finish boot before Settings 401 test" },
+      );
+
+      const settingsBtn = document.getElementById("settings-btn");
+      const drawer = document.getElementById("settings-drawer");
+      const feedback = document.getElementById("drawer-feedback");
+      const deviceName = document.getElementById("cfg-device-name");
+      const repo = document.getElementById("cfg-repo");
+      const branch = document.getElementById("cfg-branch");
+      const prefix = document.getElementById("cfg-prefix");
+      const tokenInput = document.getElementById("cfg-token");
+      const language = document.getElementById("cfg-lang");
+      const testConnBtn = document.getElementById("test-conn-btn");
+      const saveBtn = document.getElementById("save-cfg-btn");
+
+      fireEvent(settingsBtn, "click");
+      await settleUntil(() => document.getElementById("cfg-device-id").value === "1111111111111111", {
+        message: "settings drawer did not open",
+      });
+
+      deviceName.value = "Unsaved Node";
+      repo.value = "alice/unsaved-repo";
+      branch.value = "work";
+      prefix.value = "custom-devices";
+      tokenInput.value = "unsaved_pat_value";
+
+      expireWrites = true;
+
+      // 1) POST ./api/test-connection 401 keeps modal open & inputs intact.
+      fireEvent(document.getElementById("settings-tab-repo"), "click");
+      fireEvent(testConnBtn, "click");
+      await settleUntil(
+        () => !testConnBtn.disabled && feedback.textContent.includes("Reload the page before saving again"),
+        { message: "test-connection 401 feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false);
+      assert.equal(feedback.textContent, "Session expired after plugin restart. Reload the page before saving again.");
+      assert.equal(deviceName.value, "Unsaved Node");
+      assert.equal(repo.value, "alice/unsaved-repo");
+      assert.equal(branch.value, "work");
+      assert.equal(prefix.value, "custom-devices");
+      assert.equal(tokenInput.value, "unsaved_pat_value");
+      assert.deepEqual(navTracker.replaceTargets, []);
+      assert.equal(navTracker.getReloadCalls(), 0);
+
+      // 2) POST ./api/config (Save and sync) 401 keeps modal open & inputs intact.
+      fireEvent(saveBtn, "click");
+      await settleUntil(
+        () => !saveBtn.disabled && feedback.classList.contains("err"),
+        { message: "save settings 401 did not settle" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false);
+      assert.equal(feedback.textContent, "Session expired after plugin restart. Reload the page before saving again.");
+      assert.equal(deviceName.value, "Unsaved Node");
+      assert.equal(repo.value, "alice/unsaved-repo");
+      assert.equal(branch.value, "work");
+      assert.equal(prefix.value, "custom-devices");
+      assert.equal(tokenInput.value, "unsaved_pat_value");
+      assert.deepEqual(navTracker.replaceTargets, []);
+      assert.equal(navTracker.getReloadCalls(), 0);
+
+      // 3) #cfg-lang change 401 keeps modal open & inputs intact, showing localized warning.
+      language.value = "zh";
+      fireEvent(language, "change");
+      // Intentional zh assertion verifying localized sessionExpiredWrite feedback.
+      await settleUntil(
+        () => feedback.textContent === "插件服务已重启导致会话过期，请刷新页面后重新保存。",
+        { message: "language change 401 feedback did not render" },
+      );
+      assert.equal(drawer.classList.contains("hidden"), false);
+      assert.equal(deviceName.value, "Unsaved Node");
+      assert.equal(repo.value, "alice/unsaved-repo");
+      assert.equal(branch.value, "work");
+      assert.equal(prefix.value, "custom-devices");
+      assert.equal(tokenInput.value, "unsaved_pat_value");
+      assert.deepEqual(navTracker.replaceTargets, []);
+      assert.equal(navTracker.getReloadCalls(), 0);
     } finally {
       restoreGlobals();
     }
