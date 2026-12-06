@@ -38,6 +38,21 @@ Magpie 桌面端和 Web 端的 Agents、模型与供应商标签页均支持加�
 
 完整的 GitHub PAT 创建步骤、设置页面字段说明、插件选项与环境变量参考、无头 `magpie serve` 配置以及故障排查，请参阅 **[配置指南](docs/configuration.zh-CN.md)**。
 
+## 无头命令行（CLI）
+
+无需打开网页界面，直接在终端完成配置、校验仓库读写权限、触发同步、查看用量汇总、审计重复身份与运行只读诊断：
+
+```bash
+magpie-multi-usage status
+magpie-multi-usage config set repo owner/magpie-usage-stats
+printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
+magpie-multi-usage test --require-write
+magpie-multi-usage sync --if-stale
+magpie-multi-usage doctor --strict
+```
+
+兼容 Node 22+（`magpie-multi-usage` / `node bin/cli.mjs`）与 Bun（`bun bin/cli.mjs`）。完整命令参数、`--json` 输出约定、退出码与安全边界请参阅 **[无头命令行（CLI）指南](docs/cli.zh-CN.md)**。
+
 ## 工作原理
 
 1. 每台设备增量拉取自身用量（Magpie 回环 API），并将脱敏后的每月快照发布到仓库中自己的 `<prefix>/<device-id>/` 目录——每设备一次原子提交，互不冲突。
@@ -81,6 +96,7 @@ devices/
 ## 文档与开发
 
 - 配置指南与 GitHub PAT 设置：[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)
+- 无头命令行（CLI）指南：[docs/cli.zh-CN.md](docs/cli.zh-CN.md)
 - 架构与文件索引：[docs/code-map.md](docs/code-map.md)
 - 工程与安全规范：[docs/code-standards.md](docs/code-standards.md)
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  assertIsolatedDataDir,
   clearGitHubToken,
   ConfigError,
   DEFAULT_CONFIG,
@@ -29,6 +30,7 @@ import {
   sanitizeConfig,
   saveConfig,
   saveGitHubToken,
+  updateConfigAndToken,
   validateGitHubToken,
 } from "../src/config.mjs";
 
@@ -234,7 +236,10 @@ describe("package manifest and config", () => {
       assert.equal(publicView.tokenHint, "gith...XYZ9");
       assert.equal(JSON.stringify(publicView).includes(rawToken), false);
 
-      await clearGitHubToken(dir);
+      const cleared = await clearGitHubToken(dir);
+      assert.deepEqual(cleared, { removed: true });
+      const clearedAgain = await clearGitHubToken(dir);
+      assert.deepEqual(clearedAgain, { removed: false });
       const afterClear = await loadGitHubToken(dir, { env: {} });
       assert.deepEqual(afterClear, { token: "", source: "none" });
 
@@ -543,5 +548,104 @@ describe("resolveGitHubApiBaseUrl", () => {
         return true;
       }, `expected rejection for ${value}`);
     }
+  });
+});
+
+describe("assertIsolatedDataDir and updateConfigAndToken", () => {
+  it("rejects data directories inside effective or default Magpie config dirs and symlinks to them", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const defaultMagpie = path.join(homeDir, ".config", "magpie");
+      const overrideMagpie = path.join(dir, "override-magpie");
+      await fs.mkdir(defaultMagpie, { recursive: true, mode: 0o700 });
+      await fs.mkdir(overrideMagpie, { recursive: true, mode: 0o700 });
+
+      const cleanDataDir = path.join(dir, "plugin-data");
+      const resolvedClean = await assertIsolatedDataDir(cleanDataDir, {
+        homeDir,
+        env: {},
+        ensureDir: false,
+      });
+      assert.equal(resolvedClean, path.resolve(cleanDataDir));
+      await assert.rejects(() => fs.stat(cleanDataDir), { code: "ENOENT" });
+
+      await assert.rejects(
+        () => assertIsolatedDataDir(path.join(overrideMagpie, "nested"), {
+          homeDir,
+          magpieConfigDir: overrideMagpie,
+          env: {},
+        }),
+        { code: "DATA_DIR_INSIDE_MAGPIE" },
+      );
+
+      await assert.rejects(
+        () => assertIsolatedDataDir(path.join(defaultMagpie, "sub"), {
+          homeDir,
+          magpieConfigDir: overrideMagpie,
+          env: { [MAGPIE_CONFIG_DIR_ENV]: overrideMagpie },
+        }),
+        { code: "DATA_DIR_INSIDE_MAGPIE" },
+      );
+
+      if (process.platform !== "win32") {
+        const symDataDir = path.join(dir, "sym-data");
+        await fs.symlink(defaultMagpie, symDataDir);
+        await assert.rejects(
+          () => assertIsolatedDataDir(symDataDir, { homeDir, env: {} }),
+          { code: "INSECURE_PATH" },
+        );
+      }
+    });
+  });
+
+  it("serializes config+token writes and rolls back credentials on config save failure", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      await saveConfig(dataDir, { repo: "owner/initial", pushIntervalSec: 300 });
+      const prevToken = "github_pat_prev_token_1111";
+      await saveGitHubToken(dataDir, prevToken);
+
+      await assert.rejects(
+        () => updateConfigAndToken(dataDir, {
+          patch: { repo: "owner/updated" },
+          githubToken: "github_pat_new_token_2222",
+          saveConfigImpl: async () => {
+            throw new Error("simulated disk failure");
+          },
+        }),
+        (err) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, "CONFIG_PARTIAL_WRITE");
+          assert.equal(err.rolledBack, true);
+          return true;
+        },
+      );
+
+      assert.equal((await loadGitHubToken(dataDir, { env: {} })).token, prevToken);
+      assert.equal((await loadConfig(dataDir)).repo, "owner/initial");
+
+      await clearGitHubToken(dataDir);
+      await assert.rejects(
+        () => updateConfigAndToken(dataDir, {
+          patch: { repo: "owner/updated" },
+          githubToken: "github_pat_fresh_token_3333",
+          saveConfigImpl: async () => {
+            throw new Error("simulated disk failure");
+          },
+        }),
+        (err) => err instanceof ConfigError && err.code === "CONFIG_PARTIAL_WRITE" && err.rolledBack === true,
+      );
+      assert.equal((await loadGitHubToken(dataDir, { env: {} })).token, "");
+
+      const cleared = await updateConfigAndToken(dataDir, { clearToken: true });
+      assert.equal(cleared.tokenRemoved, false);
+
+      // Non-ENOENT credential read failure inside updateConfigAndToken must propagate.
+      await fs.mkdir(getConfigPaths(dataDir).credentialsFile, { recursive: true, mode: 0o700 });
+      await assert.rejects(
+        () => updateConfigAndToken(dataDir, { patch: { repo: "owner/other" } }),
+        (err) => err.code === "EISDIR" || err.code === "EPERM",
+      );
+    });
   });
 });

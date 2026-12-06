@@ -36,6 +36,7 @@ const REQUIRED = [
   "index.mjs",
   "src/aggregator.mjs",
   "src/atomic-fs.mjs",
+  "src/cli.mjs",
   "src/config.mjs",
   "src/github-store.mjs",
   "src/http-server.mjs",

@@ -1,7 +1,14 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ensureDir, readJsonStrict, writeJsonAtomic } from "./atomic-fs.mjs";
+import {
+  ensureDir,
+  readJsonStrict,
+  verifyTrustedAncestors,
+  withFileLock,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from "./atomic-fs.mjs";
 
 export const PLUGIN_ID = "magpie-multi-usage";
 export const GITHUB_TOKEN_ENV = "MAGPIE_MULTI_USAGE_GITHUB_TOKEN";
@@ -155,11 +162,90 @@ export function getConfigPaths(dataDir) {
     configFile: path.join(root, "config.json"),
     credentialsFile: path.join(root, "credentials.json"),
     stateFile: path.join(root, "state.json"),
+    configLockFile: path.join(root, ".config.lock"),
     syncLockFile: path.join(root, ".sync.lock"),
     localMonthsDir: path.join(root, "local-months"),
     localRowIndexFile: path.join(root, "local-row-index.json"),
     remoteCacheDir: path.join(root, "remote-cache"),
   };
+}
+
+async function canonicalizeDeepestPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const pending = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = await fs.realpath(current);
+      return pending.length > 0 ? path.join(real, ...pending.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      pending.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isContainedInDir(candidate, parentDir, platform) {
+  const a = platform === "win32" ? candidate.toLowerCase() : candidate;
+  const b = platform === "win32" ? parentDir.toLowerCase() : parentDir;
+  const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`;
+  return a === b || a.startsWith(prefix);
+}
+
+/**
+ * Verify that `dataDir` has trusted non-symlinked ancestors and sits strictly
+ * outside both the effective and default Magpie configuration directories.
+ * Read-only when `ensureDir` is false.
+ */
+export async function assertIsolatedDataDir(
+  dataDir,
+  {
+    magpieConfigDir,
+    env = process.env,
+    homeDir = os.homedir(),
+    platform = process.platform,
+    ensureDir: requirePrivateLeaf = false,
+  } = {},
+) {
+  let trusted;
+  try {
+    trusted = await verifyTrustedAncestors(path.resolve(dataDir), {
+      platform,
+      requirePrivateLeaf,
+    });
+  } catch (err) {
+    throw new ConfigError(err?.code || "INSECURE_PATH", err?.message || "Unsafe data directory path.", {
+      cause: err,
+    });
+  }
+
+  const effectiveMagpie = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
+  const defaultMagpieFromEnv = resolveMagpieConfigDir({
+    env: { ...env, [MAGPIE_CONFIG_DIR_ENV]: "" },
+    homeDir,
+  });
+  const defaultHomeMagpie = path.resolve(homeDir, ".config", "magpie");
+
+  const magpieDirs = await Promise.all(
+    [effectiveMagpie, defaultMagpieFromEnv, defaultHomeMagpie].map((dir) => canonicalizeDeepestPath(dir)),
+  );
+  for (const magpieDir of magpieDirs) {
+    if (isContainedInDir(trusted.canonicalPath, magpieDir, platform)) {
+      throw new ConfigError(
+        "DATA_DIR_INSIDE_MAGPIE",
+        "Plugin data directory must remain outside Magpie's configuration directory.",
+      );
+    }
+  }
+
+  return trusted.canonicalPath;
 }
 
 export function normalizeRepo(value) {
@@ -473,11 +559,99 @@ export async function clearGitHubToken(dataDir) {
   const { credentialsFile } = getConfigPaths(dataDir);
   try {
     await fs.unlink(credentialsFile);
+    return { removed: true };
   } catch (error) {
     if (!error || error.code !== "ENOENT") {
       throw error;
     }
+    return { removed: false };
   }
+}
+
+/**
+ * Serialize config and token read-modify-write operations under <dataDir>/.config.lock.
+ */
+export async function withConfigLock(dataDir, fn, lockOptions = {}) {
+  const { configLockFile } = getConfigPaths(dataDir);
+  return withFileLock(configLockFile, fn, lockOptions);
+}
+
+/**
+ * Atomically validate and update config.json and/or credentials.json under
+ * .config.lock, rolling back credentials if config persistence subsequently fails.
+ */
+export async function updateConfigAndToken(
+  dataDir,
+  {
+    patch = null,
+    githubToken,
+    clearToken = false,
+    defaults = {},
+    saveConfigImpl = saveConfig,
+    lockOptions = {},
+  } = {},
+) {
+  const hasNewToken = !clearToken && typeof githubToken === "string" && githubToken.trim() !== "";
+  if (hasNewToken) {
+    validateGitHubToken(githubToken);
+  }
+
+  return withConfigLock(dataDir, async () => {
+    const current = await loadConfig(dataDir, { defaults });
+    if (patch !== null && patch !== undefined) {
+      sanitizeConfig(patch, current);
+    }
+
+    const { credentialsFile } = getConfigPaths(dataDir);
+    let priorCredText = null;
+    try {
+      priorCredText = await fs.readFile(credentialsFile, "utf8");
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    let credentialsMutated = false;
+    let tokenRemoved = false;
+    if (clearToken) {
+      const clearRes = await clearGitHubToken(dataDir);
+      tokenRemoved = clearRes.removed;
+      credentialsMutated = tokenRemoved;
+    } else if (hasNewToken) {
+      await saveGitHubToken(dataDir, githubToken);
+      credentialsMutated = true;
+    }
+
+    try {
+      const config = patch !== null && patch !== undefined
+        ? await saveConfigImpl(dataDir, patch, { defaults })
+        : current;
+      return { config, tokenRemoved };
+    } catch (err) {
+      if (credentialsMutated) {
+        let rolledBack = false;
+        try {
+          if (priorCredText !== null) {
+            await writeTextAtomic(credentialsFile, priorCredText, { mode: 0o600 });
+          } else {
+            await clearGitHubToken(dataDir);
+          }
+          rolledBack = true;
+        } catch {
+          // Best-effort rollback only; surface partial-write status clearly below.
+        }
+        const partial = new ConfigError(
+          "CONFIG_PARTIAL_WRITE",
+          `Failed to save configuration after updating credentials: ${err?.message || "unknown error"}`,
+          { cause: err },
+        );
+        partial.rolledBack = rolledBack;
+        throw partial;
+      }
+      throw err;
+    }
+  }, lockOptions);
 }
 
 /**

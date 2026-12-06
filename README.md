@@ -38,6 +38,21 @@ To combine usage across multiple machines:
 
 See the full **[Configuration Guide](docs/configuration.md)** for step-by-step GitHub PAT creation instructions, the complete Settings page walkthrough, plugin options and environment variables, headless `magpie serve` setup, and troubleshooting.
 
+## Headless CLI
+
+Manage settings, test repository permissions, sync snapshots, summarize usage, audit duplicate identities, and run offline diagnostics from any terminal without opening the UI:
+
+```bash
+magpie-multi-usage status
+magpie-multi-usage config set repo owner/magpie-usage-stats
+printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
+magpie-multi-usage test --require-write
+magpie-multi-usage sync --if-stale
+magpie-multi-usage doctor --strict
+```
+
+Works with Node 22+ (`magpie-multi-usage` / `node bin/cli.mjs`) and Bun (`bun bin/cli.mjs`). See the **[Headless CLI Reference](docs/cli.md)** for all commands, `--json` contracts, exit codes, and security guarantees.
+
 ## How it works
 
 1. Each device incrementally pulls its own usage from Magpie's loopback API and publishes sanitized monthly snapshots into its own `<prefix>/<device-id>/` folder — one atomic commit per device, no cross-machine conflicts.
@@ -81,6 +96,7 @@ See [Configuration Guide · Troubleshooting](docs/configuration.md#6-troubleshoo
 ## Documentation & development
 
 - Configuration guide & GitHub PAT setup: [docs/configuration.md](docs/configuration.md)
+- Headless CLI reference: [docs/cli.md](docs/cli.md)
 - Architecture and file index: [docs/code-map.md](docs/code-map.md)
 - Engineering and security standards: [docs/code-standards.md](docs/code-standards.md)
 

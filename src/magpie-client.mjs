@@ -7,6 +7,7 @@ import {
   assertContainedPath,
   ensureDir,
   readJsonStrict,
+  readJsonVerified,
   withFileLock,
   writeJsonAtomic,
 } from "./atomic-fs.mjs";
@@ -65,7 +66,7 @@ export async function resolveGatewayBaseUrl({
 
   const configDir = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
   const settingsFile = path.join(configDir, "settings.json");
-  const settings = await readJsonStrict(settingsFile);
+  const settings = await readJsonVerified(settingsFile, { allowRootOwner: true });
 
   if (settings.status === "error") {
     throw new MagpieClientError(
@@ -116,6 +117,7 @@ export async function resolveDeviceIdentity({
   hostname = os.hostname(),
   env = process.env,
   homeDir = os.homedir(),
+  persistFallback = true,
 } = {}) {
   if (!dataDir) {
     throw new MagpieClientError("MISSING_DATA_DIR", "dataDir is required to resolve device identity.");
@@ -123,7 +125,12 @@ export async function resolveDeviceIdentity({
 
   const configDir = magpieConfigDir ? path.resolve(magpieConfigDir) : resolveMagpieConfigDir({ env, homeDir });
   const computerFile = path.join(configDir, "usage-computer.json");
-  const computer = await readJsonStrict(computerFile);
+  const computer = await readJsonVerified(computerFile, { allowRootOwner: true });
+  if (computer.status === "error" && computer.code === "INSECURE_PATH") {
+    throw new MagpieClientError("INSECURE_PATH", `Unsafe Magpie identity path at ${computerFile}.`, {
+      cause: computer.error,
+    });
+  }
 
   let deviceId = "";
   let magpieName = "";
@@ -142,25 +149,45 @@ export async function resolveDeviceIdentity({
 
   if (!deviceId) {
     const paths = getConfigPaths(dataDir);
-    await withFileLock(paths.syncLockFile, async () => {
-      const state = await readPluginStateStrict(paths.stateFile);
-      const existing = typeof state.fallbackDeviceId === "string" ? state.fallbackDeviceId.trim().toLowerCase() : "";
-
+    if (!persistFallback) {
+      const stateRead = await readJsonVerified(paths.stateFile);
+      if (stateRead.status === "error") {
+        throw new MagpieClientError(
+          stateRead.code === "INSECURE_PATH" ? "INSECURE_PATH" : "STATE_READ_ERROR",
+          `Failed to read plugin state at ${paths.stateFile}: ${stateRead.code}`,
+          { cause: stateRead.error },
+        );
+      }
+      const existing = typeof stateRead.value?.fallbackDeviceId === "string"
+        ? stateRead.value.fallbackDeviceId.trim().toLowerCase()
+        : "";
       if (DEVICE_ID_PATTERN.test(existing)) {
         deviceId = existing;
       } else {
-        deviceId = crypto.randomBytes(16).toString("hex");
-        await ensureDir(paths.root, 0o700);
-        await writeJsonAtomic(
-          paths.stateFile,
-          {
-            ...state,
-            fallbackDeviceId: deviceId,
-          },
-          { mode: 0o600 },
-        );
+        deviceId = null;
+        source = "uninitialized";
       }
-    });
+    } else {
+      await withFileLock(paths.syncLockFile, async () => {
+        const state = await readPluginStateStrict(paths.stateFile);
+        const existing = typeof state.fallbackDeviceId === "string" ? state.fallbackDeviceId.trim().toLowerCase() : "";
+
+        if (DEVICE_ID_PATTERN.test(existing)) {
+          deviceId = existing;
+        } else {
+          deviceId = crypto.randomBytes(16).toString("hex");
+          await ensureDir(paths.root, 0o700);
+          await writeJsonAtomic(
+            paths.stateFile,
+            {
+              ...state,
+              fallbackDeviceId: deviceId,
+            },
+            { mode: 0o600 },
+          );
+        }
+      });
+    }
   }
 
   const cleanHost = typeof hostname === "string" ? hostname.replace(/\.local$/i, "") : "";
@@ -168,7 +195,8 @@ export async function resolveDeviceIdentity({
     normalizeDeviceName(deviceNameOverride) ||
     normalizeDeviceName(magpieName) ||
     normalizeDeviceName(cleanHost) ||
-    deviceId;
+    deviceId ||
+    "uninitialized";
 
   return {
     deviceId,

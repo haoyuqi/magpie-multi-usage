@@ -1029,7 +1029,7 @@ export function createSyncEngine({
       return scheduledSyncInFlight;
     },
 
-    async testConnection({ repo, branch, prefix, token } = {}) {
+    async testConnection({ repo, branch, prefix, token, recordState = true } = {}) {
       const config = await loadConfig(resolvedDataDir, { defaults });
       const storedToken = await loadGitHubToken(resolvedDataDir, { env });
       const effectiveToken = typeof token === "string" && token.trim() ? token.trim() : storedToken.token;
@@ -1050,14 +1050,16 @@ export function createSyncEngine({
         return await store.testConnection();
       } catch (error) {
         const safeMessage = sanitizeErrorForUi(error, effectiveToken);
-        try {
-          await updateState((prev) => ({
-            ...prev,
-            lastConnectionTestAt: new Date(now()).toISOString(),
-            lastConnectionTestError: safeMessage,
-          }));
-        } catch {
-          // The typed result below still reaches the caller without state.
+        if (recordState) {
+          try {
+            await updateState((prev) => ({
+              ...prev,
+              lastConnectionTestAt: new Date(now()).toISOString(),
+              lastConnectionTestError: safeMessage,
+            }));
+          } catch {
+            // The typed result below still reaches the caller without state.
+          }
         }
         return {
           ok: false,
@@ -1067,7 +1069,7 @@ export function createSyncEngine({
       }
     },
 
-    async getSummary({ range = "7d", deviceFilter = "all", todayDay } = {}) {
+    async inspectState({ range = "7d", deviceFilter = "all", todayDay, persistFallback = false } = {}) {
       const config = await loadConfig(resolvedDataDir, { defaults });
       const identity = await resolveDeviceIdentity({
         dataDir: resolvedDataDir,
@@ -1076,6 +1078,7 @@ export function createSyncEngine({
         hostname,
         env,
         homeDir,
+        persistFallback,
       });
       const state = await readStateStrict(paths.stateFile);
       const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
@@ -1086,15 +1089,17 @@ export function createSyncEngine({
 
       const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
       const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
-      const localBuilt = await buildLocalSnapshots({
-        config,
-        identity,
-        revision: pushRev,
-        todayDay: effectiveToday,
-      });
+      const localBuilt = identity.deviceId
+        ? await buildLocalSnapshots({
+            config,
+            identity,
+            revision: pushRev,
+            todayDay: effectiveToday,
+          })
+        : { snapshots: [], monthHashes: {}, manifest: null, hourRows: [] };
 
       const localDevice = {
-        deviceId: identity.deviceId,
+        deviceId: identity.deviceId || "uninitialized",
         displayName: identity.displayName,
         isLocal: true,
         status: localSyncStatus.status === "ok"
@@ -1117,8 +1122,11 @@ export function createSyncEngine({
         timeZone: reportingTimeZone,
         filterForwarded: config.filterForwarded,
       });
+      if (!identity.deviceId && aggregated.devices[0]) {
+        aggregated.devices[0] = { ...aggregated.devices[0], deviceId: null };
+      }
 
-      return {
+      const summary = {
         ...aggregated,
         todayDay: effectiveToday,
         reportingTimeZone,
@@ -1134,6 +1142,22 @@ export function createSyncEngine({
           lastPullError: state.lastPullError || null,
         },
       };
+
+      return {
+        config,
+        identity,
+        state,
+        scopeKey,
+        activeTargetKey,
+        localSnapshots: localBuilt.snapshots,
+        remoteDevices,
+        summary,
+      };
+    },
+
+    async getSummary({ range = "7d", deviceFilter = "all", todayDay, persistFallback = true } = {}) {
+      const inspected = await engine.inspectState({ range, deviceFilter, todayDay, persistFallback });
+      return inspected.summary;
     },
 
     refresh({ push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {

@@ -1,19 +1,26 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { promisify } from "node:util";
 import {
   acquireLockFile,
   assertContainedPath,
   canonicalJson,
   isLockContention,
+  openVerifiedRegularFile,
   readJsonStrict,
+  readJsonVerified,
   sha256CanonicalJson,
+  verifyTrustedAncestors,
   withFileLock,
   writeJsonAtomic,
   writeTextAtomic,
 } from "../src/atomic-fs.mjs";
+
+const execFileAsync = promisify(execFile);
 
 async function withTempDir(fn) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-fs-"));
@@ -444,6 +451,402 @@ describe("atomic-fs", () => {
         () => withFileLock(heldLock, async () => "never", { timeoutMs: 60, staleMs: 60_000, pollMs: 5 }),
         { code: "LOCK_TIMEOUT" },
       );
+    });
+  });
+
+  it("verifies trusted ancestors, detects symlinks and unsafe permissions, and enforces canonical paths", async () => {
+    await withTempDir(async (dir) => {
+      const privateLeaf = path.join(dir, "private");
+      await fs.mkdir(privateLeaf, { mode: 0o700 });
+      await fs.chmod(privateLeaf, 0o700);
+      const trusted = await verifyTrustedAncestors(path.join(privateLeaf, "missing-child"), {
+        requirePrivateLeaf: false,
+      });
+      assert.equal(trusted.deepestExisting, privateLeaf);
+      assert.equal(trusted.exists, false);
+
+      const okLeaf = await verifyTrustedAncestors(privateLeaf, { requirePrivateLeaf: true });
+      assert.equal(okLeaf.exists, true);
+      assert.equal(okLeaf.canonicalPath, privateLeaf);
+
+      if (process.platform !== "win32") {
+        const symDir = path.join(dir, "sym-dir");
+        await fs.symlink(privateLeaf, symDir);
+        await assert.rejects(
+          () => verifyTrustedAncestors(path.join(symDir, "nested")),
+          { code: "INSECURE_PATH" },
+        );
+
+        const openLeaf = path.join(dir, "open-leaf");
+        await fs.mkdir(openLeaf, { mode: 0o755 });
+        await fs.chmod(openLeaf, 0o755);
+        await assert.rejects(
+          () => verifyTrustedAncestors(openLeaf, { requirePrivateLeaf: true }),
+          { code: "INSECURE_PATH" },
+        );
+
+        const rootSticky = path.resolve("/tmp");
+        const fakeWorldWritable = path.resolve("/fake/parent/child");
+        await assert.rejects(
+          () => verifyTrustedAncestors(fakeWorldWritable, {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040777 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors(path.join(rootSticky, "bad-child"), {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/tmp") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o041777 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040755 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors("/private/other-uid", {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/private") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 2000, mode: 0o040700 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors(privateLeaf, { platform: "linux", getuid: null }),
+          { code: "INSECURE_PATH" },
+        );
+      }
+
+      await assert.rejects(
+        () => verifyTrustedAncestors("/eperm", {
+          platform: "linux",
+          getuid: () => 1000,
+          lstatImpl: async (p) => {
+            if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+            const err = new Error("perm");
+            err.code = "EPERM";
+            throw err;
+          },
+        }),
+        { code: "INSECURE_PATH" },
+      );
+
+      await assert.rejects(
+        () => verifyTrustedAncestors(privateLeaf, {
+          platform: "win32",
+          lstatImpl: async () => ({ isSymbolicLink: () => false, isDirectory: () => true }),
+          realpathImpl: async () => `${privateLeaf}-canonical-mismatch`,
+        }),
+        { code: "INSECURE_PATH" },
+      );
+
+      const winOk = await verifyTrustedAncestors(privateLeaf, {
+        platform: "win32",
+        lstatImpl: async () => ({ isSymbolicLink: () => false, isDirectory: () => true }),
+        realpathImpl: async (p) => p.toUpperCase(),
+      });
+      assert.equal(winOk.exists, true);
+    });
+  });
+
+  it("opens verified regular files safely and surfaces typed statuses from readJsonVerified", async () => {
+    await withTempDir(async (dir) => {
+      const regular = path.join(dir, "ok.json");
+      await fs.writeFile(regular, JSON.stringify({ hello: "world" }), { mode: 0o600 });
+      await fs.chmod(regular, 0o600);
+      assert.deepEqual(await readJsonVerified(regular, { requirePrivateMode: true }), {
+        status: "ok",
+        value: { hello: "world" },
+      });
+
+      assert.deepEqual(await readJsonVerified(path.join(dir, "absent.json")), {
+        status: "missing",
+      });
+
+      const invalidJson = path.join(dir, "bad.json");
+      await fs.writeFile(invalidJson, "{not-json", { mode: 0o600 });
+      const badParsed = await readJsonVerified(invalidJson);
+      assert.equal(badParsed.status, "error");
+      assert.equal(badParsed.code, "PARSE_ERROR");
+
+      const asDir = path.join(dir, "as-dir.json");
+      await fs.mkdir(asDir, { mode: 0o700 });
+      const dirRes = await readJsonVerified(asDir);
+      assert.equal(dirRes.status, "error");
+      assert.equal(dirRes.code, "INSECURE_PATH");
+
+      if (process.platform !== "win32") {
+        const hardLink = path.join(dir, "hardlink.json");
+        await fs.link(regular, hardLink);
+        const linkRes = await readJsonVerified(hardLink);
+        assert.equal(linkRes.status, "error");
+        assert.equal(linkRes.code, "INSECURE_PATH");
+        await fs.unlink(hardLink);
+
+        const symFile = path.join(dir, "sym.json");
+        await fs.symlink(regular, symFile);
+        const symRes = await readJsonVerified(symFile);
+        assert.equal(symRes.status, "error");
+        assert.equal(symRes.code, "INSECURE_PATH");
+
+        const worldFile = path.join(dir, "world.json");
+        await fs.writeFile(worldFile, "{}", { mode: 0o644 });
+        await fs.chmod(worldFile, 0o644);
+        await assert.rejects(
+          () => openVerifiedRegularFile(worldFile, { requirePrivateMode: true }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => openVerifiedRegularFile(regular, { getuid: () => 99999, allowRootOwner: false }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => openVerifiedRegularFile(regular, { platform: "linux", constants: {} }),
+          { code: "INSECURE_PATH" },
+        );
+
+        await assert.rejects(
+          () => openVerifiedRegularFile(regular, {
+            platform: "linux",
+            lstatImpl: async () => ({ isSymbolicLink: () => false, dev: 999, ino: 999 }),
+          }),
+          { code: "INSECURE_PATH" },
+        );
+
+        const fifoPath = path.join(dir, "pipe.json");
+        await execFileAsync("mkfifo", [fifoPath]).catch(() => {});
+        const fifoExists = await fs.lstat(fifoPath).then(() => true, () => false);
+        if (fifoExists) {
+          await assert.rejects(
+            () => openVerifiedRegularFile(fifoPath),
+            { code: "INSECURE_PATH" },
+          );
+        }
+      }
+
+      const ioErr = await readJsonVerified(regular, {
+        platform: "win32",
+        lstatImpl: async () => ({ isSymbolicLink: () => false, isDirectory: () => true }),
+        realpathImpl: async (p) => p,
+        openImpl: async () => {
+          const err = new Error("boom");
+          err.code = "EIO";
+          throw err;
+        },
+      });
+      assert.equal(ioErr.status, "error");
+      assert.equal(ioErr.code, "IO_ERROR");
+    });
+  });
+
+  it("reclaims confirmed-dead real lock files with nlink=2 recovery, skips corrupt locks, and supports EXDEV fallback", async () => {
+    await withTempDir(async (dir) => {
+      let nowMs = 1_000_000;
+      const lockPath = path.join(dir, ".real.lock");
+      const deadNonce = "deadnonce1234";
+      const tmpPath = `${lockPath}.tmp.999999.${deadNonce}`;
+      const stalePayload = JSON.stringify({ pid: 999999, nonce: deadNonce, acquiredAt: nowMs - 120_000 });
+      await fs.writeFile(tmpPath, stalePayload, { mode: 0o600 });
+      await fs.link(tmpPath, lockPath);
+
+      const ranDeadReclaim = await withFileLock(
+        lockPath,
+        async () => {
+          await assert.rejects(() => fs.lstat(tmpPath), { code: "ENOENT" });
+          return "reclaimed";
+        },
+        {
+          now: () => nowMs,
+          staleMs: 60_000,
+          pollMs: 2,
+          timeoutMs: 1000,
+          kill: () => {
+            const err = new Error("no such process");
+            err.code = "ESRCH";
+            throw err;
+          },
+        },
+      );
+      assert.equal(ranDeadReclaim, "reclaimed");
+
+      const exdevResult = await withFileLock(
+        lockPath,
+        async () => "exdev-ok",
+        {
+          link: async () => {
+            const err = new Error("cross-device");
+            err.code = "EXDEV";
+            throw err;
+          },
+        },
+      );
+      assert.equal(exdevResult, "exdev-ok");
+
+      // Exercise malformed JSON, non-object JSON ("[]"), live-lock EXDEV timeout,
+      // custom-mock release/error, and lock disappeared mid-flight.
+      await fs.writeFile(lockPath, "{corrupt", { mode: 0o600 });
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 1,
+          pollMs: 5,
+          timeoutMs: 15,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        }),
+        { code: "LOCK_TIMEOUT" },
+      );
+
+      await fs.writeFile(lockPath, "[]", { mode: 0o600 });
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 1,
+          pollMs: 5,
+          timeoutMs: 25,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        }),
+        { code: "LOCK_TIMEOUT" },
+      );
+
+      // Dead lock whose .reclaim.<nonce> is already claimed must fail closed without unlinking.
+      await fs.writeFile(lockPath, JSON.stringify({ pid: 999999, nonce: "claimed1", acquiredAt: nowMs - 120_000 }), { mode: 0o600 });
+      const reclaimClaim = `${lockPath}.reclaim.claimed1`;
+      await fs.writeFile(reclaimClaim, "claimed", { mode: 0o600 });
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 60_000,
+          pollMs: 5,
+          timeoutMs: 20,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+          kill: () => {
+            const err = new Error("esrch");
+            err.code = "ESRCH";
+            throw err;
+          },
+        }),
+        { code: "LOCK_TIMEOUT" },
+      );
+      await fs.unlink(reclaimClaim);
+
+      // Stray hardlink (nlink === 2 without matching .tmp.) and nlink === 3 fail metadata inspection.
+      const extraLink = `${lockPath}.stray`;
+      await fs.link(lockPath, extraLink);
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 60_000,
+          pollMs: 5,
+          timeoutMs: 15,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        }),
+        { code: "LOCK_TIMEOUT" },
+      );
+      const extraLink2 = `${lockPath}.stray2`;
+      await fs.link(lockPath, extraLink2);
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 60_000,
+          pollMs: 5,
+          timeoutMs: 15,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        }),
+        { code: "LOCK_TIMEOUT" },
+      );
+      await fs.unlink(extraLink2);
+      await fs.unlink(extraLink);
+
+      // Non-contention errors from link() and EXDEV direct fallback propagate immediately.
+      await assert.rejects(
+        () => withFileLock(path.join(dir, ".eacces.lock"), async () => "never", {
+          link: async () => {
+            const err = new Error("link permission");
+            err.code = "EACCES";
+            throw err;
+          },
+        }),
+        { code: "EACCES" },
+      );
+      await fs.writeFile(lockPath, JSON.stringify({ pid: process.pid, nonce: "live1", acquiredAt: nowMs }), { mode: 0o600 });
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => "never", {
+          now: () => nowMs,
+          staleMs: 60_000,
+          pollMs: 5,
+          timeoutMs: 20,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+          link: async () => {
+            const err = new Error("exdev");
+            err.code = "EXDEV";
+            throw err;
+          },
+        }),
+        (err) => err.code === "LOCK_TIMEOUT" || err.code === "EEXIST",
+      );
+
+      // Clean up the lock before verifying unowned-lock release and disappearing lock behavior.
+      await fs.unlink(lockPath);
+      await withFileLock(lockPath, async () => {
+        await fs.unlink(lockPath);
+      });
+
+      const customResult = await withFileLock(path.join(dir, ".custom-mock.lock"), async () => "custom-ok", {
+        open: async () => ({ writeFile: async () => {}, close: async () => {} }),
+        stat: async () => ({}),
+        unlink: async () => {},
+      });
+      assert.equal(customResult, "custom-ok");
+      await assert.rejects(
+        () => withFileLock(path.join(dir, ".custom-err.lock"), async () => "never", {
+          open: async () => {
+            const err = new Error("open permission denied");
+            err.code = "EACCES";
+            throw err;
+          },
+          stat: async () => ({}),
+          unlink: async () => {},
+        }),
+        { code: "EACCES" },
+      );
+      const foreignLockContent = JSON.stringify({ pid: process.pid, nonce: "foreign", acquiredAt: nowMs });
+      await withFileLock(lockPath, async () => {
+        // Simulate losing ownership mid-flight; release must not unlink another owner's file.
+        await fs.writeFile(lockPath, foreignLockContent, { mode: 0o600 });
+      });
+      assert.equal(await fs.readFile(lockPath, "utf8"), foreignLockContent);
     });
   });
 });

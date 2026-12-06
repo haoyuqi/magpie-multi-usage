@@ -4,6 +4,9 @@
   "description": "Multi-device token usage dashboard plugin for Magpie using a dedicated private GitHub repository relay (no decryption passphrase required).",
   "type": "module",
   "main": "./index.mjs",
+  "bin": {
+    "magpie-multi-usage": "./bin/cli.mjs"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -22,6 +25,7 @@
     "usage-dashboard"
   ],
   "files": [
+    "bin",
     "index.mjs",
     "hooks.mjs",
     "page",

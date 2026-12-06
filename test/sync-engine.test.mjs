@@ -2267,6 +2267,70 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       assert.equal(listCalls, 2);
     });
   });
+
+  it("supports read-only inspectState() and non-mutating testConnection({ recordState: false })", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieConfigDir = path.join(dir, "magpie-config");
+      await fs.mkdir(magpieConfigDir, { recursive: true });
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir,
+        now: () => Date.parse("2026-12-06T00:00:00Z"),
+        timeZone: "UTC",
+        storeFactory: () => ({
+          testConnection: async () => {
+            throw new Error("connection boom");
+          },
+        }),
+      });
+
+      const uninit = await engine.inspectState({ persistFallback: false });
+      assert.equal(uninit.identity.deviceId, null);
+      assert.equal(uninit.summary.devices[0].deviceId, null);
+      assert.equal(uninit.summary.devices[0].status, "empty");
+      await assert.rejects(() => fs.stat(dataDir), { code: "ENOENT" });
+
+      const testResult = await engine.testConnection({ recordState: false });
+      assert.equal(testResult.ok, false);
+      assert.equal(testResult.error, "connection boom");
+      await assert.rejects(() => fs.stat(dataDir), { code: "ENOENT" });
+
+      // Invalid relay base falls back inside inspectState(), and recordState=true tolerates unrecorded state failure.
+      await saveConfig(dataDir, { repo: "owner/invalid-base" });
+      await fs.writeFile(getConfigPaths(dataDir).stateFile, "{corrupt-json", { mode: 0o600 });
+      const badBaseEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir,
+        env: { [GITHUB_API_BASE_ENV]: "ftp://invalid-base" },
+        storeFactory: () => ({
+          testConnection: async () => {
+            throw new Error("connection failed");
+          },
+        }),
+      });
+      await assert.rejects(
+        () => badBaseEngine.inspectState({ persistFallback: false }),
+        { code: "STATE_READ_ERROR" },
+      );
+      await fs.rm(getConfigPaths(dataDir).stateFile, { force: true });
+      const cleanEngine = createSyncEngine({
+        dataDir,
+        magpieConfigDir,
+        env: {},
+      });
+      const expectedScopeKey = (await cleanEngine.inspectState({ persistFallback: false })).scopeKey;
+      const inspectedInvalidBase = await badBaseEngine.inspectState({ persistFallback: false });
+      assert.equal(inspectedInvalidBase.scopeKey, expectedScopeKey);
+
+      await fs.rm(getConfigPaths(dataDir).stateFile, { force: true });
+      await fs.mkdir(getConfigPaths(dataDir).stateFile, { recursive: true, mode: 0o700 });
+      const stateWriteFail = await badBaseEngine.testConnection({ recordState: true });
+      assert.equal(stateWriteFail.ok, false);
+      assert.equal(stateWriteFail.code, "GITHUB_API_BASE_INVALID");
+    });
+  });
 });
 
 async function seedRelayConfig(dataDir, token = "github_pat_stub_token_1234") {
