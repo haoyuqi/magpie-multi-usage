@@ -14,6 +14,7 @@ import {
   assertContainedPath,
   ensureDir,
   readJsonStrict,
+  removeDirSafe,
   sha256Hex,
   withFileLock,
   writeJsonAtomic,
@@ -69,12 +70,94 @@ function buildConfigScopeKey(config, apiBaseUrl) {
   return sha256Hex(`${config.repo || ""}|${config.branch || ""}|${config.prefix || "devices"}${basePart ? `|${basePart}` : ""}`).slice(0, 24);
 }
 
+/**
+ * Resolve the relay API base without throwing on invalid env overrides so
+ * read-only config/status views fall back to the default scope format.
+ */
+function safeResolveRelayApiBaseUrl(env, explicitBaseUrl) {
+  try {
+    return resolveGitHubApiBaseUrl(env, explicitBaseUrl);
+  } catch {
+    return DEFAULT_GITHUB_API_BASE_URL;
+  }
+}
+
 export function parseIsoTimestampMs(value) {
   if (typeof value !== "string" || !value.trim()) {
     return 0;
   }
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Pin publishing/local identity to a target's already-published deviceId so
+ * creating or changing Magpie's usage-computer.json does not publish a second
+ * overlapping directory for the same machine.
+ */
+export function resolvePinnedPublishIdentity(identity, pushedRecord) {
+  const pinnedId = typeof pushedRecord?.deviceId === "string"
+    ? pushedRecord.deviceId.trim().toLowerCase()
+    : "";
+  if (DEVICE_ID_PATTERN.test(pinnedId) && pinnedId !== identity.deviceId) {
+    return {
+      ...identity,
+      deviceId: pinnedId,
+      source: "pinned",
+      pinned: true,
+      resolvedDeviceId: identity.deviceId,
+      resolvedSource: identity.source,
+    };
+  }
+  return {
+    ...identity,
+    pinned: false,
+    resolvedDeviceId: identity.deviceId,
+    resolvedSource: identity.source,
+  };
+}
+
+/**
+ * Resolve the effective device identity for config views and diagnostics,
+ * returning any target-pinned deviceId recorded in state.pushedTargets.
+ */
+export async function resolveEffectiveDeviceIdentity({
+  dataDir,
+  magpieConfigDir,
+  defaults,
+  env,
+  homeDir,
+  hostname,
+  apiBaseUrl,
+  persistFallback = true,
+}) {
+  const paths = getConfigPaths(dataDir);
+  const config = await loadConfig(paths.root, { defaults });
+  const identity = await resolveDeviceIdentity({
+    dataDir: paths.root,
+    magpieConfigDir,
+    deviceNameOverride: config.deviceName,
+    hostname,
+    env,
+    homeDir,
+    persistFallback,
+  });
+  const state = await readStateStrict(paths.stateFile);
+  const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
+  const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+  const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
+  return resolvePinnedPublishIdentity(identity, pushedRecord);
+}
+
+async function readCachedDeviceDirs(targetCacheDir) {
+  try {
+    return await fs.readdir(targetCacheDir);
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") {
+      throw error;
+    }
+    return [];
+  }
 }
 
 export function getAutoPullDecision({ config = {}, state = {}, nowMs = Date.now() } = {}) {
@@ -433,18 +516,19 @@ export function createSyncEngine({
     const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
     const state = await readStateStrict(paths.stateFile);
     const pushedRecord = state.pushedTargets?.[targetKey] || null;
+    const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
 
-    const previousHashes = pushedRecord?.deviceId === identity.deviceId && pushedRecord.months
+    const previousHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.months
       ? pushedRecord.months
       : {};
-    const previousRevision = pushedRecord?.deviceId === identity.deviceId && Number.isInteger(pushedRecord.revision)
+    const previousRevision = pushedRecord?.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
       ? pushedRecord.revision
       : 0;
     const nextRevision = previousRevision + 1;
 
     const { snapshots, monthHashes, manifest } = await buildLocalSnapshots({
       config,
-      identity,
+      identity: effectiveIdentity,
       revision: nextRevision,
     });
 
@@ -453,7 +537,7 @@ export function createSyncEngine({
       .map((snap) => ({ month: snap.month, snapshot: snap }));
 
     const removedMonths = Object.keys(previousHashes).filter((m) => !Object.prototype.hasOwnProperty.call(monthHashes, m));
-    const displayNameChanged = pushedRecord ? pushedRecord.displayName !== identity.displayName : false;
+    const displayNameChanged = pushedRecord ? pushedRecord.displayName !== effectiveIdentity.displayName : false;
     const firstPublish = !pushedRecord || previousRevision === 0;
 
     if (!firstPublish && changedMonths.length === 0 && removedMonths.length === 0 && !displayNameChanged) {
@@ -462,13 +546,15 @@ export function createSyncEngine({
         skipped: false,
         pushed: false,
         reason: "up_to_date",
+        deviceId: effectiveIdentity.deviceId,
+        pinned: effectiveIdentity.pinned,
         writtenMonths: [],
       };
     }
 
     try {
       const published = await store.publishDevice({
-        deviceId: identity.deviceId,
+        deviceId: effectiveIdentity.deviceId,
         manifest,
         changedMonths,
         removedMonths,
@@ -487,8 +573,8 @@ export function createSyncEngine({
             repoId: verified.repoId,
             branch: verified.branch,
             prefix: verified.prefix,
-            deviceId: identity.deviceId,
-            displayName: identity.displayName,
+            deviceId: effectiveIdentity.deviceId,
+            displayName: effectiveIdentity.displayName,
             revision: nextRevision,
             months: monthHashes,
             lastCommitSha: published.commitSha,
@@ -503,6 +589,8 @@ export function createSyncEngine({
         skipped: false,
         pushed: true,
         revision: nextRevision,
+        deviceId: effectiveIdentity.deviceId,
+        pinned: effectiveIdentity.pinned,
         writtenMonths: published.publishedMonths,
       };
     } catch (error) {
@@ -722,11 +810,25 @@ export function createSyncEngine({
     const state = await readStateStrict(paths.stateFile);
 
     let verifiedTarget;
-    let deviceIds;
+    let listed;
+    let authoritative = false;
     try {
-      const listed = await store.listDeviceIds();
+      if (typeof store.listAuthoritativeDeviceIds === "function") {
+        try {
+          listed = await store.listAuthoritativeDeviceIds();
+          authoritative = Boolean(listed.authoritative);
+        } catch (treeErr) {
+          if (treeErr?.code !== "GITHUB_TREE_TRUNCATED") {
+            throw treeErr;
+          }
+          listed = await store.listDeviceIds();
+          authoritative = false;
+        }
+      } else {
+        listed = await store.listDeviceIds();
+        authoritative = false;
+      }
       verifiedTarget = listed.target;
-      deviceIds = listed.deviceIds.filter((id) => id !== identity.deviceId);
     } catch (error) {
       const safeMessage = sanitizeErrorForUi(error, token);
       const attemptIso = new Date(now()).toISOString();
@@ -767,6 +869,9 @@ export function createSyncEngine({
     }
 
     const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
+    const effectiveIdentity = resolvePinnedPublishIdentity(identity, state.pushedTargets?.[targetKey]);
+    const listedAllSet = new Set(listed.deviceIds);
+    const deviceIds = listed.deviceIds.filter((id) => id !== effectiveIdentity.deviceId);
     const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
     const previousRemote = state.remoteTargets?.[targetKey]?.devices || {};
 
@@ -781,7 +886,7 @@ export function createSyncEngine({
       }),
     );
 
-    const nextRemoteDevices = { ...previousRemote };
+    const nextRemoteDevices = authoritative ? {} : { ...previousRemote };
     const perDeviceOutcome = {};
     let hadFailure = false;
 
@@ -802,6 +907,18 @@ export function createSyncEngine({
       }
     }
 
+    let prunedDevices = [];
+    if (authoritative) {
+      const existingDirs = await readCachedDeviceDirs(targetCacheDir);
+      const knownCandidateIds = new Set([
+        ...Object.keys(previousRemote).filter((id) => DEVICE_ID_PATTERN.test(id)),
+        ...existingDirs.filter((name) => DEVICE_ID_PATTERN.test(name)),
+      ]);
+      prunedDevices = Array.from(knownCandidateIds)
+        .filter((id) => !listedAllSet.has(id))
+        .sort();
+    }
+
     const attemptIso = new Date(now()).toISOString();
     await updateState((prev) => ({
       ...prev,
@@ -816,6 +933,7 @@ export function createSyncEngine({
           repoId: verifiedTarget.repoId,
           branch: verifiedTarget.branch,
           prefix: verifiedTarget.prefix,
+          ...(authoritative || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
           devices: nextRemoteDevices,
         },
       },
@@ -823,47 +941,37 @@ export function createSyncEngine({
       lastPullError: hadFailure ? "One or more remote devices failed to refresh." : null,
     }));
 
+    for (const removedId of prunedDevices) {
+      try {
+        await removeDirSafe(targetCacheDir, path.join(targetCacheDir, removedId));
+      } catch {
+        // Post-commit physical GC is best-effort; logical removal in state.json is already authoritative.
+      }
+    }
+
     return {
       ok: !hadFailure,
       skipped: false,
       devices: perDeviceOutcome,
+      prunedDevices,
     };
-  }
-
-  /**
-   * Read-time relay API base resolution that never throws: an invalid
-   * MAGPIE_MULTI_USAGE_GITHUB_API_BASE keeps the pre-override scope format
-   * while push/pull/testConnection surface the typed failure.
-   */
-  function safeRelayApiBaseUrl() {
-    try {
-      return resolveGitHubApiBaseUrl(env, apiBaseUrl);
-    } catch {
-      return DEFAULT_GITHUB_API_BASE_URL;
-    }
   }
 
   async function loadCachedRemoteDevices(selfDeviceId, config, state) {
     if (!config.repo) {
       return [];
     }
-    const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
+    const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
     const targetKey = state.scopeTargetMap?.[scopeKey] || null;
     if (!targetKey) {
       return [];
     }
 
     const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
-    const remoteMetaMap = state.remoteTargets?.[targetKey]?.devices || {};
-
-    let dirNames = [];
-    try {
-      dirNames = await fs.readdir(targetCacheDir);
-    } catch (error) {
-      if (!error || error.code !== "ENOENT") {
-        throw error;
-      }
-    }
+    const targetRecord = state.remoteTargets?.[targetKey];
+    const remoteMetaMap = targetRecord?.devices || {};
+    const authoritative = targetRecord?.authoritative === true;
+    const dirNames = authoritative ? [] : await readCachedDeviceDirs(targetCacheDir);
 
     const candidateIds = new Set([
       ...Object.keys(remoteMetaMap).filter((id) => DEVICE_ID_PATTERN.test(id)),
@@ -1081,26 +1189,28 @@ export function createSyncEngine({
         persistFallback,
       });
       const state = await readStateStrict(paths.stateFile);
-      const scopeKey = buildConfigScopeKey(config, safeRelayApiBaseUrl());
+      const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
       const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
-      const pushRev = activeTargetKey && Number.isInteger(state.pushedTargets?.[activeTargetKey]?.revision)
-        ? state.pushedTargets[activeTargetKey].revision
+      const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
+      const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
+      const pushRev = pushedRecord && pushedRecord.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
+        ? pushedRecord.revision
         : 0;
 
       const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
       const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
-      const localBuilt = identity.deviceId
+      const localBuilt = effectiveIdentity.deviceId
         ? await buildLocalSnapshots({
             config,
-            identity,
+            identity: effectiveIdentity,
             revision: pushRev,
             todayDay: effectiveToday,
           })
         : { snapshots: [], monthHashes: {}, manifest: null, hourRows: [] };
 
       const localDevice = {
-        deviceId: identity.deviceId || "uninitialized",
-        displayName: identity.displayName,
+        deviceId: effectiveIdentity.deviceId || "uninitialized",
+        displayName: effectiveIdentity.displayName,
         isLocal: true,
         status: localSyncStatus.status === "ok"
           ? (localBuilt.snapshots.length > 0 ? "ok" : "empty")
@@ -1112,7 +1222,7 @@ export function createSyncEngine({
         verified: localSyncStatus.status !== "error",
       };
 
-      const remoteDevices = await loadCachedRemoteDevices(identity.deviceId, config, state);
+      const remoteDevices = await loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state);
 
       const aggregated = aggregateDevices({
         devices: [localDevice, ...remoteDevices],
@@ -1122,7 +1232,7 @@ export function createSyncEngine({
         timeZone: reportingTimeZone,
         filterForwarded: config.filterForwarded,
       });
-      if (!identity.deviceId && aggregated.devices[0]) {
+      if (!effectiveIdentity.deviceId && aggregated.devices[0]) {
         aggregated.devices[0] = { ...aggregated.devices[0], deviceId: null };
       }
 
@@ -1145,7 +1255,7 @@ export function createSyncEngine({
 
       return {
         config,
-        identity,
+        identity: effectiveIdentity,
         state,
         scopeKey,
         activeTargetKey,

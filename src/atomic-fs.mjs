@@ -217,6 +217,51 @@ export function assertContainedPath(rootDir, targetPath) {
   return resolvedTarget;
 }
 
+async function walkAndRemoveDir(currentDir) {
+  const entries = await fs.readdir(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const entryPath = path.join(currentDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw createInsecurePathError(entryPath);
+    }
+    if (entry.isDirectory()) {
+      await walkAndRemoveDir(entryPath);
+    } else {
+      await fs.unlink(entryPath);
+    }
+  }
+  await fs.rmdir(currentDir);
+}
+
+/**
+ * Safely remove a directory strictly contained within rootDir without
+ * following symlinks or accepting untrusted ancestor directories.
+ */
+export async function removeDirSafe(rootDir, targetDir, options = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = assertContainedPath(resolvedRoot, targetDir);
+  if (resolvedTarget === resolvedRoot) {
+    throw createInsecurePathError(resolvedTarget);
+  }
+
+  let targetStat;
+  try {
+    targetStat = await fs.lstat(resolvedTarget);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { removed: false };
+    }
+    throw err;
+  }
+  if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+    throw createInsecurePathError(resolvedTarget);
+  }
+
+  await verifyTrustedAncestors(resolvedTarget, options);
+  await walkAndRemoveDir(resolvedTarget);
+  return { removed: true };
+}
+
 /**
  * Atomically write UTF-8 text via a unique sibling temp file and rename.
  */

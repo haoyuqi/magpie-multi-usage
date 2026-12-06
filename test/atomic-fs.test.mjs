@@ -13,6 +13,7 @@ import {
   openVerifiedRegularFile,
   readJsonStrict,
   readJsonVerified,
+  removeDirSafe,
   sha256CanonicalJson,
   verifyTrustedAncestors,
   withFileLock,
@@ -847,6 +848,45 @@ describe("atomic-fs", () => {
         await fs.writeFile(lockPath, foreignLockContent, { mode: 0o600 });
       });
       assert.equal(await fs.readFile(lockPath, "utf8"), foreignLockContent);
+    });
+  });
+
+  it("removes contained directory trees safely while rejecting symlinks, non-dirs, and root deletion", async () => {
+    await withTempDir(async (dir) => {
+      const rootDir = path.join(dir, "cache-root");
+      const targetDir = path.join(rootDir, "dev1");
+      await fs.mkdir(path.join(targetDir, "generations", "g1"), { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(targetDir, "current.json"), "{}", { mode: 0o600 });
+      await fs.writeFile(path.join(targetDir, "generations", "g1", "manifest.json"), "{}", { mode: 0o600 });
+
+      assert.deepEqual(await removeDirSafe(rootDir, targetDir), { removed: true });
+      await assert.rejects(() => fs.lstat(targetDir), { code: "ENOENT" });
+      assert.deepEqual(await removeDirSafe(rootDir, targetDir), { removed: false });
+
+      await assert.rejects(() => removeDirSafe(rootDir, rootDir), { code: "INSECURE_PATH" });
+      await assert.rejects(() => removeDirSafe(rootDir, path.join(dir, "outside")), { code: "PATH_TRAVERSAL" });
+
+      const fileTarget = path.join(rootDir, "not-a-dir");
+      await fs.writeFile(fileTarget, "x", { mode: 0o600 });
+      await assert.rejects(() => removeDirSafe(rootDir, fileTarget), { code: "INSECURE_PATH" });
+      await assert.rejects(() => removeDirSafe(fileTarget, path.join(fileTarget, "child")), (err) => err.code !== "ENOENT");
+
+      if (process.platform !== "win32") {
+        const outsideDir = path.join(dir, "outside-secret");
+        await fs.mkdir(outsideDir, { recursive: true, mode: 0o700 });
+        await fs.writeFile(path.join(outsideDir, "keep.txt"), "keep", { mode: 0o600 });
+
+        const symTarget = path.join(rootDir, "sym-dev");
+        await fs.symlink(outsideDir, symTarget);
+        await assert.rejects(() => removeDirSafe(rootDir, symTarget), { code: "INSECURE_PATH" });
+        await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
+
+        const nestedWithSym = path.join(rootDir, "nested-sym");
+        await fs.mkdir(nestedWithSym, { recursive: true, mode: 0o700 });
+        await fs.symlink(outsideDir, path.join(nestedWithSym, "inner-sym"));
+        await assert.rejects(() => removeDirSafe(rootDir, nestedWithSym), { code: "INSECURE_PATH" });
+        await assert.doesNotReject(() => fs.stat(path.join(outsideDir, "keep.txt")));
+      }
     });
   });
 });
