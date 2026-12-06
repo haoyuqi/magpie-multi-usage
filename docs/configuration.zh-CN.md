@@ -4,7 +4,7 @@
 
 [← 返回 README](../README.zh-CN.md) · [命令行指南 →](cli.zh-CN.md)
 
-`magpie-multi-usage` 对本机用量开箱即用，无需任何配置。如需在多台设备（工作站、笔记本、无头 `magpie serve` 节点）之间汇总用量，请配置一个专用的私有 GitHub 仓库作为同步中继。
+`magpie-multi-usage` 对本机用量开箱即用，无需任何配置。当多台设备使用**不同的 Magpie 配置**（例如工作与个人配置分开，或独立的无头 `magpie serve` 节点，没有同步同一份配置）时，可通过专用的私有 GitHub 仓库汇总各端脱敏用量，而不合并你的 Magpie 配置，也不修改 Magpie 自身用量文件。
 
 ## 1. 创建专用私有 GitHub 仓库
 
@@ -52,10 +52,17 @@
 | **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
 | **排除转发请求** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
 | **自动同步间隔** | `autoSyncIntervalMin` | `3` | 可选 **手动**、**3 分钟**、**15 分钟**、**30 分钟**或 **60 分钟**。详见[定时同步](#定时同步)。 |
-| **日志记录** *（可折叠区块）* | `logLevel` | `"off"` | 结构化 JSONL 诊断日志级别：**关闭**（`off`）、**错误**（`error`）、**警告**（`warn`）、**信息**（`info`）或 **调试**（`debug`）。默认关闭（未开启前不创建任何日志目录或文件）。 |
-| **单文件上限** | `logMaxSizeMb` | `2` | 触发轮转前的单个日志/归档文件大小上限（可选 `1`、`2`、`5`、`10` MiB）。有效日志关闭时禁用。 |
-| **保留文件数** | `logMaxFiles` | `3` | 包含当前活动文件 `plugin.jsonl` 及轮转归档 `.1..N` 在内的保留总数（可选 `1`、`3`、`5`、`10`）。有效日志关闭时禁用。 |
-| **日志文件路径** | *（只读）* | `<dataDir>/logs/plugin.jsonl` | 当前已校验生效的 JSONL 日志文件完整路径（路径不安全或冲突时显示 **已禁用**），并附带 **查看最近日志** 与 **清空日志** 按钮。 |
+
+### 日志记录
+
+展开 **设置 → 常规** 底部的 **日志记录**，可在 `<dataDir>/logs/plugin.jsonl` 启用脱敏后的 JSONL 诊断日志：
+
+| 界面字段 | 配置键 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| **日志级别** | `logLevel` | `"off"` | 诊断日志详略：**关闭**（`off`）、**错误**（`error`）、**警告**（`warn`）、**信息**（`info`）或 **调试**（`debug`）。默认关闭（未开启前不创建任何日志目录或文件）。 |
+| **单文件上限** | `logMaxSizeMb` | `2` | 触发轮转前的单个日志/归档文件大小上限（可选 `1`、`2`、`5`、`10` MiB）。有效日志关闭时实时禁用。 |
+| **保留文件数** | `logMaxFiles` | `3` | 包含活动文件与 `.1..N` 轮转归档在内的保留总数（可选 `1`、`3`、`5`、`10`）。有效日志关闭时实时禁用。 |
+| **日志文件路径** | *（只读）* | `<dataDir>/logs/plugin.jsonl` | 当前已校验生效的日志路径（路径不安全或冲突时显示 **已禁用**），附带 **查看最近日志** 与 **清空日志** 按钮。 |
 
 ### 同步仓库
 
@@ -105,16 +112,40 @@
 | `logMaxFiles` | `3` | 包含活动文件 `plugin.jsonl` 在内的最大保留文件数（可选 `1`、`3`、`5`、`10`）。 |
 | `lang`*（config.json）* | `"auto"` | 界面语言（`auto`、`en` 或 `zh`），持久化于 `<dataDir>/config.json`。 |
 
+### 数据目录（`<dataDir>`）
+
+所有插件数据都存放在独立于 `~/.config/magpie` 之外的 `<dataDir>` 中。插件服务端、请求钩子与 CLI 按以下完全一致的优先级解析该路径：
+
+1. 环境变量：`MAGPIE_MULTI_USAGE_DATA_DIR`
+2. 插件选项：`options.dataDir`
+3. 操作系统默认目录：
+   - **Linux / macOS**：`$XDG_DATA_HOME/magpie-multi-usage`（未设置时默认为 `~/.local/share/magpie-multi-usage`）
+   - **Windows**：`%LOCALAPPDATA%\magpie-multi-usage`（未设置时回退为 `%USERPROFILE%\AppData\Local\magpie-multi-usage`）
+
+`<dataDir>` 内的核心文件：
+- `config.json`（`0600`）：非敏感配置设置
+- `credentials.json`（`0600`）：本地保存的 GitHub PAT
+- `state.json`（`0600`）：备用设备 ID、本地消费游标与同步状态
+- `logs/plugin.jsonl`（`0600`）：默认结构化日志文件（仅在启用日志后创建）
+- `local-months/`、`remote-cache/`：本地月度台账与远端设备缓存快照
+
 ### 环境变量
 
 | 变量 | 说明 |
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | 细粒度 GitHub PAT，优先级高于 `<dataDir>/credentials.json`。 |
-| `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖插件数据目录。优先级：`MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` 或 `~/.local/share/magpie-multi-usage`（POSIX）/ `%LOCALAPPDATA%\magpie-multi-usage`（Windows）。 |
+| `MAGPIE_MULTI_USAGE_DATA_DIR` | 覆盖 `<dataDir>`（须位于 `~/.config/magpie` 之外）。详见[数据目录](#数据目录datadir)。 |
+| `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | 可选的 GitHub Enterprise Server REST API 基地址（须为不含用户信息、查询串或锚点的绝对 `http://` / `https://` URL；默认为 `https://api.github.com`）。 |
 | `MAGPIE_MULTI_USAGE_LOG_LEVEL` | 可选的运行时日志级别覆盖（`off`、`error`、`warn`、`info`、`debug`），优先级高于 `config.json` 中的 `logLevel`。 |
 | `MAGPIE_MULTI_USAGE_LOG_FILE` | 可选的绝对日志文件路径覆盖。必须位于 Magpie 配置目录之外，不能与插件数据文件或 `.1`/`.owner`/`.lock`/`.reclaim`/`.tmp` 后缀冲突，且通过 `.owner` 文件绑定到单一 `<dataDir>`。 |
 | `MAGPIE_ADDR` | 可选的回环 Magpie 网关地址（缺省时依次读取只读的 `<magpieConfigDir>/settings.json`，再回退 `http://127.0.0.1:3425`）。 |
 | `MAGPIE_CONFIG_DIR` | 可选的只读 Magpie 配置目录路径（缺省时依次回退到 `$XDG_CONFIG_HOME/magpie`、`~/.config/magpie`）。 |
+
+### Token 计算
+
+- **总 Token**：`input + output + cacheRead + cacheWrite`（缓存 Token 不会重复计入 `input`）。
+- **缓存命中率**：`cacheRead / (input + cacheRead + cacheWrite)`，与 Magpie 的 `Totals.HitRate()` 口径一致。
+- **转发去重**：默认排除 `via` 非空的转发请求（`filterForwarded: true`），避免多节点转发同一请求时重复统计。
 
 ## 5. 无头 `magpie serve` 配置
 
@@ -144,4 +175,7 @@
   - **轮换**：在 GitHub 生成新的 Fine-grained PAT，粘贴到 **同步仓库** 的 **GitHub Fine-grained PAT** 输入框，点击 **测试连接** 再点击 **保存并同步**（或更新 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 并重启 Magpie）。
   - **清除**：在 **同步仓库** 中点击 **清除令牌**，再点击 **保存并同步** 以删除 `<dataDir>/credentials.json`。若令牌来自 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`，请取消该环境变量并重启 Magpie。
 - **设备名显示为主机名或设备 ID**：在 **设置 → 常规 → 本机名称** 中填写自定义名称，再点击 **保存并同步**。
+- **诊断日志异常（`INVALID_LOG_FILE_ENV`、`INSECURE_LOG_TARGET`、`LOG_TARGET_OWNER_CONFLICT`）**：
+  - 日志默认值为 `"off"`，开启前不会创建任何文件；可在 **设置 → 常规 → 日志记录** 开启，或执行 `magpie-multi-usage config set logLevel debug` 开启、用 `magpie-multi-usage logs` 查看，并用 `magpie-multi-usage logs --clear` 或 **清空日志** 清理。
+  - 若环境变量 `MAGPIE_MULTI_USAGE_LOG_FILE` 被拒绝，请确认其为绝对路径、位于 `~/.config/magpie` 之外、POSIX 权限私密（目录 `0700` / 文件 `0600`）、未占用插件存储文件名或 `.1`/`.owner`/`.lock`/`.reclaim`/`.tmp` 保留后缀，且未通过 `.owner` 绑定到其他 `<dataDir>`。
 - **重置插件本地数据**：删除 `<dataDir>`（POSIX 默认 `~/.local/share/magpie-multi-usage`，Windows 默认 `%LOCALAPPDATA%\magpie-multi-usage`）。Magpie 自身在 `~/.config/magpie` 中的数据不受影响，下次打开会自动重新拉取。

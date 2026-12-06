@@ -4,19 +4,19 @@
 
 [← 返回 README](../README.zh-CN.md) · [配置指南 →](configuration.zh-CN.md)
 
-`magpie-multi-usage` CLI 支持在无桌面 UI 环境下直接完成配置、测试中继仓库连通性、触发同步、查看汇总统计、审计重复设备身份以及运行只读健康诊断。CLI 与插件 HTTP 服务及网关钩子共用同一隔离数据目录（`<dataDir>`）、跨进程文件锁及 Magpie 只读隔离边界。
+`magpie-multi-usage` CLI 支持在无桌面 UI 环境下直接完成配置、测试中继仓库连通性、触发同步、查看汇总统计、审计重复设备身份、查看诊断日志以及运行只读健康检查。CLI 与插件服务端及网关钩子共用同一隔离的[数据目录（`<dataDir>`）](configuration.zh-CN.md#数据目录datadir)、跨进程文件锁及 Magpie 只读隔离边界。
 
 ## 1. 调用方式
 
-可通过 Node 22+ 或 Bun 以以下任意方式运行：
+可通过 Node 22+ 或 Bun 按以下方式运行：
 
 ```bash
-# 全局安装或在 PATH 中可用时
-magpie-multi-usage <command> [options]
-
-# 或直接运行仓库中的 CLI 入口
+# 从本地克隆或已安装插件目录直接运行 CLI 入口
 node /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
 bun /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
+
+# 若已链接至 PATH，也可直接运行命令名
+magpie-multi-usage <command> [options]
 ```
 
 随时查看帮助或版本号：
@@ -56,6 +56,17 @@ magpie-multi-usage --version
 | `3` | `devices audit --fail-on-findings` 发现身份分叉/重叠日期，或 `doctor` 出现 `fail` 检查项（启用 `--strict` 时出现 `warn` 也会返回 `3`）。 |
 
 ## 3. 子命令参考
+
+| 命令 | 性质 | 用途 |
+| --- | --- | --- |
+| `status` | 只读 | 查看配置摘要、日志配置、设备身份、同步时间与服务健康状态 |
+| `sync` | 写入 | 拉取本机 Magpie 用量、推送本机快照或拉取远端设备数据 |
+| `test` | 只读 | 校验私有仓库属性、分支可达性与令牌权限 |
+| `summary` | 默认只读（`--local-sync` 时写入） | 查看多端及单设备 Token 用量汇总与拆解 |
+| `config` | 只读（`get`）/ 写入（`set`、`set-token`、`clear-token`） | 读写 `config.json` 与 `0600` 权限的 `credentials.json` |
+| `devices` | 只读 | 列出设备并审计身份分叉或日期重叠 |
+| `logs` | 默认只读（`--clear` 时清空） | 查看、过滤、跟踪或清空脱敏 JSONL 诊断日志 |
+| `doctor` | 只读 | 检查存储信任链、文件完整性、权限、锁产物、日志与本地健康 |
 
 ### `status`（只读）
 
@@ -246,6 +257,14 @@ magpie-multi-usage sync --if-stale
 
 ```bash
 magpie-multi-usage doctor --strict --json
+```
+
+### 开启与排查诊断日志
+
+```bash
+magpie-multi-usage config set logLevel debug
+magpie-multi-usage logs --follow
+magpie-multi-usage logs --clear
 ```
 
 ## 5. 安全与隔离约束

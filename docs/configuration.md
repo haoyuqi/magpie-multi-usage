@@ -4,7 +4,7 @@
 
 [← Back to README](../README.md) · [CLI Reference →](cli.md)
 
-`magpie-multi-usage` works out of the box for local usage with zero configuration. To aggregate usage across multiple machines (workstations, laptops, and headless `magpie serve` nodes), configure a dedicated private GitHub repository as a sync relay.
+`magpie-multi-usage` works out of the box for local usage with zero configuration. When multiple machines use **separate Magpie configurations** (instead of syncing the same config — e.g. separate work and personal setups, or standalone headless `magpie serve` nodes), configure a dedicated private GitHub repository to aggregate their sanitized usage without merging your Magpie configs or modifying Magpie's own usage files.
 
 ## 1. Create a dedicated private GitHub repository
 
@@ -52,10 +52,17 @@ Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch betw
 | **Device display name** | `deviceName` | `""` | Optional friendly label (up to 80 characters). When blank, falls back to Magpie's `usage-computer.json` name, then OS hostname, then device ID. |
 | **Exclude forwarded requests** | `filterForwarded` | `true` | Exclude calls with a non-empty `via` field so requests forwarded between two Magpie nodes are not double-counted when both machines report. |
 | **Automatic sync interval** | `autoSyncIntervalMin` | `3` | Choose **Manual**, **3**, **15**, **30**, or **60 minutes**. See [Scheduled sync](#scheduled-sync). |
-| **Logging** *(collapsible section)* | `logLevel` | `"off"` | Diagnostic structured JSONL log verbosity: **Off**, **Error**, **Warning**, **Info**, or **Debug**. Disabled by default (no log files or directories created until enabled). |
-| **Max size per file** | `logMaxSizeMb` | `2` | Maximum active/archive log file size in MiB before rotation (`1`, `2`, `5`, or `10`). Disabled when effective logging is off. |
-| **Retained files** | `logMaxFiles` | `3` | Total log files retained including the active `plugin.jsonl` plus rotated `.1..N` archives (`1`, `3`, `5`, or `10`). Disabled when effective logging is off. |
-| **Log file path** | *(read-only)* | `<dataDir>/logs/plugin.jsonl` | Active validated JSONL log target (or **Disabled** if an override path is unsafe or conflicting), accompanied by **View recent logs** and **Clear logs** actions. |
+
+### Logging
+
+Expand **Logging** at the bottom of **Settings → General** to capture redacted local JSONL diagnostics under `<dataDir>/logs/plugin.jsonl`:
+
+| UI Field | Config Key | Default | Description |
+| --- | --- | --- | --- |
+| **Log level** | `logLevel` | `"off"` | Diagnostic verbosity: **Off**, **Error**, **Warning**, **Info**, or **Debug**. Disabled by default (no log directory or files created until enabled). |
+| **Max size per file** | `logMaxSizeMb` | `2` | Maximum active/archive size in MiB before rotation (`1`, `2`, `5`, or `10`). Disabled live when effective logging is off. |
+| **Retained files** | `logMaxFiles` | `3` | Total log files retained including the active file and `.1..N` archives (`1`, `3`, `5`, or `10`). Disabled live when effective logging is off. |
+| **Log file path** | *(read-only)* | `<dataDir>/logs/plugin.jsonl` | Active validated log target (displays **Disabled** if an override path is unsafe or conflicting), with **View recent logs** and **Clear logs** actions. |
 
 ### Sync Repository
 
@@ -105,16 +112,40 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 | `logMaxFiles` | `3` | Total log files retained including active `plugin.jsonl` (`1`, `3`, `5`, or `10`). |
 | `lang` *(config.json)* | `"auto"` | UI language (`auto`, `en`, or `zh`), persisted in `<dataDir>/config.json`. |
 
+### Data directory (`<dataDir>`)
+
+All plugin state lives inside an isolated `<dataDir>` strictly outside `~/.config/magpie`. The path is resolved identically across the plugin service, hooks, and CLI in this precedence order:
+
+1. Environment variable: `MAGPIE_MULTI_USAGE_DATA_DIR`
+2. Plugin option: `options.dataDir`
+3. OS default:
+   - **Linux / macOS**: `$XDG_DATA_HOME/magpie-multi-usage` (defaults to `~/.local/share/magpie-multi-usage`)
+   - **Windows**: `%LOCALAPPDATA%\magpie-multi-usage` (falls back to `%USERPROFILE%\AppData\Local\magpie-multi-usage`)
+
+Key paths inside `<dataDir>`:
+- `config.json` (`0600`) — non-sensitive persisted settings
+- `credentials.json` (`0600`) — GitHub PAT when stored locally
+- `state.json` (`0600`) — fallback device ID, feed cursor, and sync state
+- `logs/plugin.jsonl` (`0600`) — default log file (created only when logging is enabled)
+- `local-months/`, `remote-cache/` — monthly local ledgers and cached remote device snapshots
+
 ### Environment variables
 
 | Variable | Description |
 | --- | --- |
 | `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` | Fine-grained GitHub PAT. Takes precedence over `<dataDir>/credentials.json`. |
-| `MAGPIE_MULTI_USAGE_DATA_DIR` | Override plugin data directory. Precedence: `MAGPIE_MULTI_USAGE_DATA_DIR` → `options.dataDir` → `$XDG_DATA_HOME/magpie-multi-usage` or `~/.local/share/magpie-multi-usage` (POSIX) / `%LOCALAPPDATA%\magpie-multi-usage` (Windows). |
+| `MAGPIE_MULTI_USAGE_DATA_DIR` | Override `<dataDir>` outside `~/.config/magpie`. See [Data directory](#data-directory-datadir). |
+| `MAGPIE_MULTI_USAGE_GITHUB_API_BASE` | Optional GitHub Enterprise Server REST API base URL (must be an absolute `http://` or `https://` URL with no userinfo, query, or fragment; defaults to `https://api.github.com`). |
 | `MAGPIE_MULTI_USAGE_LOG_LEVEL` | Optional runtime log level override (`off`, `error`, `warn`, `info`, `debug`), taking precedence over `config.json` `logLevel`. |
 | `MAGPIE_MULTI_USAGE_LOG_FILE` | Optional absolute path override for the structured JSONL log file. Must stay outside Magpie config dirs, avoid reserved suffixes/storage paths, and match `.owner` ownership for the active `<dataDir>`. |
 | `MAGPIE_ADDR` | Optional loopback Magpie gateway address (falls back to read-only `<magpieConfigDir>/settings.json`, then `http://127.0.0.1:3425`). |
 | `MAGPIE_CONFIG_DIR` | Optional read-only Magpie configuration directory path (falls back to `$XDG_CONFIG_HOME/magpie`, then `~/.config/magpie`). |
+
+### Token accounting
+
+- **Total tokens**: `input + output + cacheRead + cacheWrite` (cache tokens are never double-counted inside `input`).
+- **Cache hit rate**: `cacheRead / (input + cacheRead + cacheWrite)`, matching Magpie's `Totals.HitRate()`.
+- **Forwarding deduplication**: Calls with a non-empty `via` field are excluded by default (`filterForwarded: true`) to prevent double-counting forwarded requests across two Magpie nodes.
 
 ## 5. Headless `magpie serve` setup
 
@@ -144,4 +175,7 @@ On servers without a desktop UI, you can either manage settings directly with th
   - **Rotate**: generate a new Fine-grained PAT on GitHub, paste it into **GitHub Fine-grained PAT** in Settings, click **Test connection**, then **Save and sync** (or update `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` and restart Magpie).
   - **Clear**: in **Sync Repository**, click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. If the token comes from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, unset the variable and restart Magpie.
 - **Device name shows the hostname or device ID**: Set a friendly label in **Settings → General → Device display name**, then click **Save and sync**.
+- **Diagnostic logging (`INVALID_LOG_FILE_ENV`, `INSECURE_LOG_TARGET`, `LOG_TARGET_OWNER_CONFLICT`)**:
+  - Logging defaults to `"off"` and writes nothing until enabled in **Settings → General → Logging** or `magpie-multi-usage config set logLevel debug` (inspect via `magpie-multi-usage logs` and clear with `magpie-multi-usage logs --clear` or **Clear logs**).
+  - If `MAGPIE_MULTI_USAGE_LOG_FILE` is rejected, verify that it is an absolute path outside `~/.config/magpie`, has private directory/file permissions on POSIX (`0700`/`0600`), does not collide with plugin storage filenames or reserved suffixes (`.1`, `.owner`, `.lock`, `.reclaim`, `.tmp`), and is not owned by a different `<dataDir>` via `<logFile>.owner`.
 - **Resetting local plugin state**: Remove `<dataDir>` (default `~/.local/share/magpie-multi-usage` on POSIX or `%LOCALAPPDATA%\magpie-multi-usage` on Windows). Magpie's own data in `~/.config/magpie` is never modified and re-ingests cleanly on next open.
