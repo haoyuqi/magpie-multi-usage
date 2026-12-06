@@ -124,26 +124,6 @@ function installFakeServerFactory(fake) {
   };
 }
 
-function installHandledPromise() {
-  const NativePromise = Promise;
-  class HandledPromise extends NativePromise {
-    constructor(executor) {
-      super(executor);
-      // Mark the created promise as handled so the deliberate rejection of the
-      // internal `ready` promise in the throw path cannot fail the test run.
-      NativePromise.prototype.then.call(this, undefined, () => {});
-    }
-
-    static get [Symbol.species]() {
-      return NativePromise;
-    }
-  }
-  globalThis.Promise = HandledPromise;
-  return () => {
-    globalThis.Promise = NativePromise;
-  };
-}
-
 function createMockResponse() {
   return {
     statusCode: null,
@@ -827,7 +807,6 @@ describe("http-server, launcher, and plugin lifecycle", () => {
       // 2. Exhausted retries reject ready with the original bind error.
       const exhaustedFake = new FakeBindServer({ script: ["EADDRINUSE"] });
       const restoreExhausted = installFakeServerFactory(exhaustedFake);
-      const restorePromise = installHandledPromise();
       let exhaustedHandle;
       try {
         exhaustedHandle = await startHttpServer({
@@ -843,7 +822,6 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         if (exhaustedHandle) {
           await exhaustedHandle.close();
         }
-        restorePromise();
         restoreExhausted();
       }
 
@@ -961,7 +939,6 @@ describe("http-server, launcher, and plugin lifecycle", () => {
     await withTempDir(async (dir) => {
       const fake = new FakeBindServer({ script: ["EACCES"] });
       const restoreHttp = installFakeServerFactory(fake);
-      const restorePromise = installHandledPromise();
       try {
         await assert.rejects(
           () => startHttpServer({
@@ -972,10 +949,11 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           }),
           (err) => err.code === "EACCES",
         );
-        // Allow the internal ready rejection to be observed while marked handled.
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        // Let the runtime report any unhandled rejection from the failed bind.
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(fake.listenCalls, 1);
+        assert.equal(fake.listening, false);
       } finally {
-        restorePromise();
         restoreHttp();
       }
     });
