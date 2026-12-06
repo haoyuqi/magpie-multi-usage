@@ -48,7 +48,7 @@
 | 界面字段 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | **界面语言** | `lang` | `"auto"` | 界面显示语言：**跟随系统**（`auto`）、**English**（`en`）或 **中文**（`zh`）。切换后立即生效并持久化到 `<dataDir>/config.json`。 |
-| **持久设备 ID** | *（只读）* | *（自动）* | 本机唯一标识（优先读取只读的 Magpie `usage-computer.json`，否则自动生成并保存于 `<dataDir>/state.json`）。决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。 |
+| **持久设备 ID** | *（只读）* | *（自动）* | 决定本机在中继仓库中的 `<prefix>/<device-id>/` 目录。插件优先使用 Magpie `usage-computer.json` 中的设备 ID，其次使用 `<dataDir>/state.json` 中已保存的备用 ID。两者都不可用时，插件会生成并保存由 32 个十六进制字符组成的备用 ID。现有设备 ID 和历史用量无需迁移。 |
 | **本机名称** | `deviceName` | `""` | 可选的自定义名称（最多 80 个字符）。留空时依次回退到 Magpie `usage-computer.json` 的名称、操作系统主机名、设备 ID。 |
 | **排除转发请求** | `filterForwarded` | `true` | 排除 `via` 字段非空的调用，防止两个 Magpie 节点转发并同时上报时重复计数。 |
 | **自动同步间隔** | `autoSyncIntervalMin` | `3` | 可选 **手动**、**3 分钟**、**15 分钟**、**30 分钟**或 **60 分钟**。详见[定时同步](#定时同步)。 |

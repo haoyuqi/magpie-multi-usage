@@ -106,8 +106,8 @@ async function readPluginStateStrict(stateFile) {
  * Resolve this machine's persistent device ID and display name.
  *
  * Reads <magpieConfigDir>/usage-computer.json read-only. If absent or unparseable,
- * generates and persists a stable 16-char lowercase hex ID under <dataDir>/state.json
- * without ever writing to Magpie's config directory.
+ * reuses any valid persisted fallback ID or generates and persists a stable 32-char
+ * lowercase hex ID under <dataDir>/state.json without ever writing to Magpie's config directory.
  */
 export async function resolveDeviceIdentity({
   dataDir,
@@ -149,7 +149,7 @@ export async function resolveDeviceIdentity({
       if (DEVICE_ID_PATTERN.test(existing)) {
         deviceId = existing;
       } else {
-        deviceId = crypto.randomBytes(8).toString("hex");
+        deviceId = crypto.randomBytes(16).toString("hex");
         await ensureDir(paths.root, 0o700);
         await writeJsonAtomic(
           paths.stateFile,
