@@ -2,6 +2,8 @@
 
 ## Repository structure
 
+CLI `config set` selects `updateConfigAndToken({ overridesOnly: true })` so `saveConfig()` writes explicit overrides while returning the effective CLI configuration. Other config writers use the full-save behavior.
+
 | Path | Layer | Responsibility | Key invariants |
 | --- | --- | --- | --- |
 | [package.json](../package.json) | Manifest | Magpie plugin manifest (`magpie.page`, `magpie.page.service`, `magpie.hooks`, `options`) and `bin` CLI entrypoint | Pure ESM, zero runtime npm dependencies, `permissions: []`, zero secret keys in `options`, exposes `magpie-multi-usage` binary (`./bin/cli.mjs`) |

@@ -16,6 +16,7 @@ import {
   verifyTrustedAncestors,
 } from "./atomic-fs.mjs";
 import {
+  ALLOWED_LOG_MAX_SIZE_MB,
   assertIsolatedDataDir,
   getPublicConfigView,
   loadConfig,
@@ -524,6 +525,9 @@ export async function runCli(argv, deps = {}) {
       homeDir,
       platform,
       now,
+      // The Magpie service can inherit a smaller limit than the CLI default.
+      defaults: cmdName === "config" ? { logMaxSizeMb: Math.min(...ALLOWED_LOG_MAX_SIZE_MB) } : undefined,
+      rotate: cmdName !== "config",
     });
     cliLogger.debug("cli.command", {
       command: cmdName,
@@ -931,17 +935,20 @@ export async function runCli(argv, deps = {}) {
           throw new CliError(2, "INVALID_CONFIG_KEY", "Unsupported or secret config key for config set.");
         }
 
+        const changesRetention = key === "logMaxSizeMb" || key === "logMaxFiles";
         const { config, afterSaveResult } = await updateConfigAndToken(resolvedDataDir, {
           patch: { [key]: coerced },
-          afterSave: (saved) => enforceLogRetention({
+          overridesOnly: true,
+          afterSave: changesRetention ? (saved) => enforceLogRetention({
             dataDir: resolvedDataDir,
             magpieConfigDir: resolvedMagpieConfigDir,
             env,
             homeDir,
             platform,
-            maxSizeMb: saved.logMaxSizeMb,
-            maxFiles: saved.logMaxFiles,
-          }),
+            // CLI cannot resolve the host's default for the other limit.
+            maxSizeMb: key === "logMaxSizeMb" ? saved.logMaxSizeMb : Infinity,
+            maxFiles: key === "logMaxFiles" ? saved.logMaxFiles : Infinity,
+          }) : undefined,
         });
         await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
         emitResult(

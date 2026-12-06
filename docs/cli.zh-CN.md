@@ -165,12 +165,14 @@ magpie-multi-usage config clear-token
 
 `config get <key>` 支持的公开键：`port`、`deviceName`、`lang`、`repo`、`branch`、`prefix`、`pushEnabled`、`pushIntervalSec`、`autoSyncIntervalMin`、`filterForwarded`、`logLevel`、`effectiveLogLevel`、`logLevelSource`、`logMaxSizeMb`、`logMaxFiles`、`logFilePath`、`deviceId`、`tokenConfigured`、`tokenSource`、`tokenHint`。
 
+`config set` 将指定的键保存到 `<dataDir>/config.json`，并保留文件中已有的其他覆盖项。Magpie 服务加载配置时，文件中缺少的键仍会继承 Magpie 插件选项。独立 CLI 的输出根据配置文件和内置默认值生成。
+
 `config set <key> <value>` 支持的配置键与类型：
 - **字符串**：`deviceName`、`lang`（`auto|en|zh`）、`repo`、`branch`、`prefix`、`logLevel`（`off|error|warn|info|debug`）
 - **布尔值**（仅接受 `true|1|false|0`）：`pushEnabled`、`filterForwarded`
 - **整数**：`port`（`1024–65535`）、`pushIntervalSec`（`30–86400`）、`autoSyncIntervalMin`（`0|3|15|30|60`）、`logMaxSizeMb`（`1|2|5|10`）、`logMaxFiles`（`1|3|5|10`）
 
-向 `config get`/`config set` 传入 `githubToken` 或未知键、在 `config set-token` 命令行参数中直接传递令牌、交互式 TTY 输入令牌或 stdin 超过 4096 字节，均会以退出码 `2` 拒绝。写入类的 `config` 命令在保存后会执行 `enforceLogRetention()`，并在开启日志时记录一条 `cli.command` 调试日志（只读命令不会写日志）。
+向 `config get`/`config set` 传入 `githubToken` 或未知键、在 `config set-token` 命令行参数中直接传递令牌、交互式 TTY 输入令牌或 stdin 超过 4096 字节，均会以退出码 `2` 拒绝。设置 `logMaxSizeMb` 或 `logMaxFiles` 后立即应用本次指定的限制，`--json` 输出包含执行状态。开启调试日志且有可用空间时，写入类 `config` 命令会追加一条 `cli.command` 日志，追加操作保留现有日志和归档。只读命令不会写日志。
 
 ### `devices`
 
