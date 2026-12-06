@@ -625,7 +625,8 @@ export async function startHttpServer({
   } catch (err) {
     if (err?.code !== "EADDRINUSE") {
       logger.error("server.bind_failed", { port: requestedPort, code: err?.code || "BIND_FAILED" });
-      rejectReady(err);
+      // Startup throws before handing ready to a caller, so settle it silently.
+      resolveReady(null);
       throw err;
     }
 
