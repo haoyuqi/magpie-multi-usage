@@ -771,6 +771,13 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       await set("logLevel", "debug");
       const logFile = getConfigPaths(dataDir).defaultLogFile;
       const archive = `${logFile}.4`;
+      const nearHostLimit = Buffer.alloc(1024 * 1024 - 1, 97);
+      const configFile = getConfigPaths(dataDir).configFile;
+      await fs.writeFile(configFile, JSON.stringify({ logLevel: "debug" }), { mode: 0o600 });
+      await fs.writeFile(logFile, nearHostLimit, { mode: 0o600 });
+      assert.equal((await set("logLevel", "debug")).retentionApplied, undefined);
+      assert.deepEqual(await fs.readFile(logFile), nearHostLimit);
+
       const activeContents = Buffer.alloc(3 * 1024 * 1024, 97);
       await fs.writeFile(logFile, activeContents, { mode: 0o600 });
       await fs.writeFile(archive, "existing archive\n", { mode: 0o600 });

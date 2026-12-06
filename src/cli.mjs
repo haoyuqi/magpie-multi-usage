@@ -16,6 +16,7 @@ import {
   verifyTrustedAncestors,
 } from "./atomic-fs.mjs";
 import {
+  ALLOWED_LOG_MAX_SIZE_MB,
   assertIsolatedDataDir,
   getPublicConfigView,
   loadConfig,
@@ -524,6 +525,8 @@ export async function runCli(argv, deps = {}) {
       homeDir,
       platform,
       now,
+      // The Magpie service can inherit a smaller limit than the CLI default.
+      defaults: cmdName === "config" ? { logMaxSizeMb: Math.min(...ALLOWED_LOG_MAX_SIZE_MB) } : undefined,
       rotate: cmdName !== "config",
     });
     cliLogger.debug("cli.command", {
