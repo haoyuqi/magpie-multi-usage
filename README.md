@@ -63,6 +63,8 @@ magpie-multi-usage doctor --strict
 
 Diagnostic logging (`<dataDir>/logs/plugin.jsonl`) is **off** by default and can be toggled in **Settings → General → Logging** or via `magpie-multi-usage config set logLevel info` and inspected with `magpie-multi-usage logs`. See the **[Headless CLI Reference](docs/cli.md)** for full commands, flags, exit codes, and `--json` contracts.
 
+Each `config set` command saves only the setting you specify. Other settings can still inherit their values from Magpie plugin options.
+
 ## Privacy & Data Model
 
 - **Strict Magpie boundary**: Plugin files live inside an isolated `<dataDir>` outside `~/.config/magpie`. Local credentials live only in `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` or `0600` `<dataDir>/credentials.json`, and the plugin web UI binds strictly to `127.0.0.1`.

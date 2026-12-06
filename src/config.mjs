@@ -471,17 +471,10 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   };
 }
 
-/**
- * Load non-sensitive plugin configuration from <dataDir>/config.json.
- * Throws if config.json exists but cannot be read or parsed (never silently resets).
- */
-export async function loadConfig(dataDir, { defaults = {} } = {}) {
-  const base = sanitizeConfig(defaults, DEFAULT_CONFIG);
-  const { configFile } = getConfigPaths(dataDir);
+async function readConfigOverrides(configFile) {
   const result = await readJsonStrict(configFile);
-
   if (result.status === "missing") {
-    return base;
+    return {};
   }
   if (result.status === "error") {
     throw new ConfigError(
@@ -491,18 +484,42 @@ export async function loadConfig(dataDir, { defaults = {} } = {}) {
     );
   }
 
-  return sanitizeConfig(result.value, base);
+  return result.value;
+}
+
+/**
+ * Load non-sensitive plugin configuration from <dataDir>/config.json.
+ * Throws if config.json exists but cannot be read or parsed (never silently resets).
+ */
+export async function loadConfig(dataDir, { defaults = {} } = {}) {
+  const base = sanitizeConfig(defaults, DEFAULT_CONFIG);
+  const { configFile } = getConfigPaths(dataDir);
+  return sanitizeConfig(await readConfigOverrides(configFile), base);
 }
 
 /**
  * Merge and persist non-sensitive configuration atomically to <dataDir>/config.json.
  */
-export async function saveConfig(dataDir, patch, { defaults = {} } = {}) {
-  const current = await loadConfig(dataDir, { defaults });
-  const next = sanitizeConfig(patch, current);
+export async function saveConfig(dataDir, patch, { defaults = {}, overridesOnly = false } = {}) {
+  const base = sanitizeConfig(defaults, DEFAULT_CONFIG);
   const { root, configFile } = getConfigPaths(dataDir);
+  const currentOverrides = await readConfigOverrides(configFile);
+  const current = sanitizeConfig(currentOverrides, base);
+  const next = sanitizeConfig(patch, current);
+  let persisted = next;
+  if (overridesOnly) {
+    persisted = {};
+    for (const key of Object.keys(next)) {
+      if (Object.hasOwn(patch, key) && patch[key] !== undefined) {
+        persisted[key] = next[key];
+      } else if (Object.hasOwn(currentOverrides, key)) {
+        // Preserve values such as port: null that inherit the host default.
+        persisted[key] = currentOverrides[key];
+      }
+    }
+  }
   await ensureDir(root, 0o700);
-  await writeJsonAtomic(configFile, next, { mode: 0o600 });
+  await writeJsonAtomic(configFile, persisted, { mode: 0o600 });
   return next;
 }
 
@@ -637,6 +654,7 @@ export async function updateConfigAndToken(
     githubToken,
     clearToken = false,
     defaults = {},
+    overridesOnly = false,
     saveConfigImpl = saveConfig,
     afterSave,
     lockOptions = {},
@@ -677,7 +695,7 @@ export async function updateConfigAndToken(
     let config;
     try {
       config = patch !== null && patch !== undefined
-        ? await saveConfigImpl(dataDir, patch, { defaults })
+        ? await saveConfigImpl(dataDir, patch, { defaults, overridesOnly })
         : current;
     } catch (err) {
       if (credentialsMutated) {
