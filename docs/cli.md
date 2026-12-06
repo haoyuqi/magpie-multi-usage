@@ -165,12 +165,14 @@ magpie-multi-usage config clear-token
 
 Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `logLevel`, `effectiveLogLevel`, `logLevelSource`, `logMaxSizeMb`, `logMaxFiles`, `logFilePath`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
 
+`config set` saves the requested key in `<dataDir>/config.json` and preserves other existing overrides. Keys absent from the file continue to inherit Magpie plugin options when the Magpie service loads the configuration. The standalone CLI resolves its output using the file and built-in defaults.
+
 Writable keys for `config set <key> <value>`:
 - **Strings**: `deviceName`, `lang` (`auto|en|zh`), `repo`, `branch`, `prefix`, `logLevel` (`off|error|warn|info|debug`)
 - **Booleans** (`true|1|false|0`): `pushEnabled`, `filterForwarded`
 - **Integers**: `port` (`1024–65535`), `pushIntervalSec` (`30–86400`), `autoSyncIntervalMin` (`0|3|15|30|60`), `logMaxSizeMb` (`1|2|5|10`), `logMaxFiles` (`1|3|5|10`)
 
-Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`. Mutating `config` writes also enforce saved log retention (`enforceLogRetention`) and emit a `cli.command` debug log entry when logging is enabled (read-only commands write zero log lines).
+Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`. Setting `logMaxSizeMb` or `logMaxFiles` immediately applies only the new limit and includes retention status in `--json`. Config writes can append a `cli.command` debug entry when enabled and space is available. Appending this entry never rotates or prunes existing logs. Read-only commands write zero log lines.
 
 ### `devices`
 

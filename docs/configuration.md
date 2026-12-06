@@ -94,6 +94,7 @@ The dashboard footer displays separate **Local**, **Pulled**, and (when publishi
 ### Plugin options (`magpie plugin options`)
 
 Options configured via `magpie plugin options` act as defaults; values saved in `<dataDir>/config.json` override them.
+CLI writes preserve this precedence by saving only the requested override and retaining existing file overrides. If an earlier CLI write already saved unintended overrides, restore the intended settings through Settings or `config set`.
 
 | Option | Default | Constraints / Notes |
 | --- | --- | --- |

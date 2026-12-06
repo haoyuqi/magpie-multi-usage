@@ -94,6 +94,7 @@
 ### 插件选项（`magpie plugin options`）
 
 通过 `magpie plugin options` 配置的值作为默认值；`<dataDir>/config.json` 中已保存的值优先级更高。
+CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。如果旧版 CLI 已写入非预期的覆盖项，可在设置页或通过 `config set` 恢复正确的值。
 
 | 选项 | 默认值 | 约束与说明 |
 | --- | --- | --- |

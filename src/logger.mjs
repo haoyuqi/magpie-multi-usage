@@ -1083,14 +1083,12 @@ async function rotateBeforeAppendLocked(target, { nextLineBytes, maxSizeMb, maxF
   await fs.rename(target.logFilePath, `${target.logFilePath}.1`);
 }
 
-async function appendLineToTargetLocked(target, line, { maxSizeMb, maxFiles, platform }) {
+async function appendLineToTargetLocked(target, line, { maxSizeMb, maxFiles, platform, rotate }) {
   await ensureAndVerifyLogOwner(target, platform);
-  await rotateBeforeAppendLocked(target, {
-    nextLineBytes: Buffer.byteLength(line, "utf8"),
-    maxSizeMb,
-    maxFiles,
-    platform,
-  });
+  const nextLineBytes = Buffer.byteLength(line, "utf8");
+  if (rotate) {
+    await rotateBeforeAppendLocked(target, { nextLineBytes, maxSizeMb, maxFiles, platform });
+  }
 
   let opened;
   try {
@@ -1100,11 +1098,15 @@ async function appendLineToTargetLocked(target, line, { maxSizeMb, maxFiles, pla
       throw err;
     }
     await createExclusiveWithPayload(target.logFilePath, line, 0o600, { platform });
-    return;
+    return true;
   }
 
   try {
+    if (!rotate && opened.stat.size + nextLineBytes > maxSizeMb * MIB_BYTES) {
+      return false;
+    }
     await opened.handle.writeFile(line, "utf8");
+    return true;
   } finally {
     await safeCloseHandle(opened.handle);
   }
@@ -1328,6 +1330,7 @@ export function createLogger({
   platform = process.platform,
   extraSecrets = [],
   now = () => Date.now(),
+  rotate = true,
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
@@ -1441,12 +1444,17 @@ export function createLogger({
         meta: buildSanitizedMeta(schema, item.meta, extraSecrets),
       };
       const encoded = encodeBoundedLogLine(record);
-      await appendLineToTargetLocked(target, encoded, {
+      const written = await appendLineToTargetLocked(target, encoded, {
         maxSizeMb: authConfig.logMaxSizeMb,
         maxFiles: authConfig.logMaxFiles,
         platform,
+        rotate,
       });
-      writtenCount += 1;
+      if (written) {
+        writtenCount += 1;
+      } else {
+        droppedCount += 1;
+      }
     });
   }
 

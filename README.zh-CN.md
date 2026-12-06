@@ -63,6 +63,8 @@ magpie-multi-usage doctor --strict
 
 结构化诊断日志（`<dataDir>/logs/plugin.jsonl`）默认关闭，可在 **设置 → 常规 → 日志记录** 开启，或执行 `magpie-multi-usage config set logLevel info` 后通过 `magpie-multi-usage logs` 查看。完整命令、参数、`--json` 输出格式与退出码请参阅 **[无头命令行（CLI）指南](docs/cli.zh-CN.md)**。
 
+每次执行 `config set` 只保存指定项，其余配置仍可继承 Magpie 插件选项。
+
 ## 隐私与数据模型
 
 - **严格目录隔离**：所有插件数据存放在独立于 `~/.config/magpie` 的 `<dataDir>` 中；GitHub PAT 仅存于 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 或 `0600` 权限的 `<dataDir>/credentials.json`，本地页面服务仅监听 `127.0.0.1`。
