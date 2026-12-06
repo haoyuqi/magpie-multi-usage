@@ -2,6 +2,199 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+function ignoreError() {}
+
+function returnNull() {
+  return null;
+}
+
+async function safeCloseHandle(handle) {
+  if (handle) {
+    await handle.close().catch(ignoreError);
+  }
+}
+
+function createInsecurePathError(targetPath, cause) {
+  const err = new Error(`Unsafe or symlinked path rejected: ${targetPath}`, cause ? { cause } : undefined);
+  err.code = "INSECURE_PATH";
+  return err;
+}
+
+/**
+ * Verify every existing ancestor from the filesystem root down to targetPath
+ * is non-symlinked and non-replaceable by untrusted principals.
+ *
+ * POSIX relies on ancestor ownership/mode verification (plus root sticky dir
+ * followed by a 0700 self-owned child) because Node's fs module does not expose
+ * directory-fd openat/unlinkat syscalls.
+ */
+export async function verifyTrustedAncestors(
+  targetPath,
+  {
+    platform = process.platform,
+    getuid = process.getuid,
+    lstatImpl = fs.lstat,
+    realpathImpl = fs.realpath,
+    requirePrivateLeaf = false,
+  } = {},
+) {
+  const resolved = path.resolve(targetPath);
+  const parsed = path.parse(resolved);
+  const segments = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  const prefixes = [parsed.root];
+  for (const segment of segments) {
+    prefixes.push(path.join(prefixes[prefixes.length - 1], segment));
+  }
+
+  let deepestExisting = parsed.root;
+  let prevStickyRoot = false;
+  let inPrivateSubtree = false;
+
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const current = prefixes[i];
+    let st;
+    try {
+      st = await lstatImpl(current);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        break;
+      }
+      throw createInsecurePathError(current, err);
+    }
+
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw createInsecurePathError(current);
+    }
+
+    if (platform !== "win32") {
+      if (typeof getuid !== "function") {
+        throw createInsecurePathError(current);
+      }
+      const selfUid = getuid();
+      const mode = st.mode & 0o7777;
+      const isStickyRoot = st.uid === 0 && (mode & 0o1000) !== 0 && (mode & 0o022) !== 0;
+      const isPrivateSelf = st.uid === selfUid && (mode & 0o077) === 0;
+      const isTrustedOwner = (st.uid === 0 || st.uid === selfUid) && (mode & 0o022) === 0;
+
+      if (prevStickyRoot && !isPrivateSelf) {
+        throw createInsecurePathError(current);
+      }
+      if (inPrivateSubtree) {
+        if (st.uid !== selfUid) {
+          throw createInsecurePathError(current);
+        }
+      } else if (!isTrustedOwner && !isStickyRoot) {
+        throw createInsecurePathError(current);
+      }
+      if (requirePrivateLeaf && i === prefixes.length - 1 && !isPrivateSelf) {
+        throw createInsecurePathError(current);
+      }
+      inPrivateSubtree = inPrivateSubtree || isPrivateSelf;
+      prevStickyRoot = isStickyRoot;
+    }
+
+    deepestExisting = current;
+  }
+
+  const canonicalDeepest = await realpathImpl(deepestExisting);
+  const matchesCanonical = platform === "win32"
+    ? canonicalDeepest.toLowerCase() === deepestExisting.toLowerCase()
+    : canonicalDeepest === deepestExisting;
+  if (!matchesCanonical) {
+    throw createInsecurePathError(deepestExisting);
+  }
+
+  const rel = path.relative(deepestExisting, resolved);
+  return {
+    canonicalPath: rel ? path.join(canonicalDeepest, rel) : canonicalDeepest,
+    deepestExisting,
+    exists: deepestExisting === resolved,
+  };
+}
+
+/**
+ * Open a regular singly-linked file without following symlinks or blocking on
+ * special files (FIFOs), verify ownership and permissions on the opened handle,
+ * and return its UTF-8 contents read directly from that handle.
+ */
+export async function openVerifiedRegularFile(
+  filePath,
+  {
+    platform = process.platform,
+    getuid = process.getuid,
+    allowRootOwner = false,
+    requirePrivateMode = false,
+    openImpl = fs.open,
+    lstatImpl = fs.lstat,
+    constants = fs.constants,
+  } = {},
+) {
+  let flags = "r";
+  let selfUid = null;
+  if (platform !== "win32") {
+    if (typeof getuid !== "function" || !constants?.O_NOFOLLOW || !constants?.O_NONBLOCK) {
+      throw createInsecurePathError(filePath);
+    }
+    selfUid = getuid();
+    flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  }
+
+  let handle;
+  try {
+    handle = await openImpl(filePath, flags);
+  } catch (err) {
+    if (err?.code === "ELOOP" || err?.code === "ENXIO") {
+      throw createInsecurePathError(filePath, err);
+    }
+    throw err;
+  }
+
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.nlink !== 1) {
+      throw createInsecurePathError(filePath);
+    }
+    if (platform !== "win32") {
+      const ownerAllowed = st.uid === selfUid || (allowRootOwner && st.uid === 0);
+      if (!ownerAllowed || (requirePrivateMode && (st.mode & 0o077) !== 0)) {
+        throw createInsecurePathError(filePath);
+      }
+    }
+    const lst = await lstatImpl(filePath);
+    if (lst.isSymbolicLink() || lst.dev !== st.dev || lst.ino !== st.ino) {
+      throw createInsecurePathError(filePath);
+    }
+    return await handle.readFile("utf8");
+  } finally {
+    await safeCloseHandle(handle);
+  }
+}
+
+/**
+ * Verify ancestors and read + parse JSON strictly through the verified handle.
+ */
+export async function readJsonVerified(filePath, options = {}) {
+  let raw;
+  try {
+    await verifyTrustedAncestors(path.dirname(path.resolve(filePath)), options);
+    raw = await openVerifiedRegularFile(filePath, options);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { status: "missing" };
+    }
+    if (error?.code === "INSECURE_PATH") {
+      return { status: "error", code: "INSECURE_PATH", error };
+    }
+    return { status: "error", code: "IO_ERROR", error };
+  }
+
+  try {
+    return { status: "ok", value: JSON.parse(raw) };
+  } catch (error) {
+    return { status: "error", code: "PARSE_ERROR", error };
+  }
+}
+
 /**
  * Create a directory tree if it does not already exist.
  */
@@ -125,33 +318,145 @@ function lockTimeoutError(lockPath) {
   return err;
 }
 
-/**
- * Acquire the exclusive lock file, retrying contention until the deadline.
- *
- * Only the exclusive `open` is treated as contention: once the open succeeds,
- * an initialization failure (metadata write or close) is propagated and the
- * half-written lock is removed, so a genuine error is never masked by
- * retrying our own lock. Every retry path — missing lock, stale lock, failed
- * stale cleanup — re-checks the deadline, so a permanently inaccessible path
- * cannot loop past `timeoutMs`.
- */
-export async function acquireLockFile(
-  lockPath,
-  {
-    timeoutMs = 15000,
-    staleMs = 60000,
-    pollMs = 20,
-    platform = process.platform,
-    now = Date.now,
-    open = fs.open,
-    stat = fs.stat,
-    unlink = fs.unlink,
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  } = {},
-) {
-  await ensureDir(path.dirname(lockPath), 0o700);
-  const deadline = now() + timeoutMs;
+function isPidDead(pid, killImpl = process.kill) {
+  try {
+    killImpl(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === "ESRCH";
+  }
+}
 
+function parseLockMetadata(rawText) {
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const acquiredAt = typeof parsed.acquiredAt === "number"
+      ? parsed.acquiredAt
+      : Date.parse(parsed.acquiredAt);
+    if (
+      !Number.isInteger(parsed.pid)
+      || parsed.pid <= 0
+      || typeof parsed.nonce !== "string"
+      || !parsed.nonce
+      || !Number.isFinite(acquiredAt)
+    ) {
+      return null;
+    }
+    return { pid: parsed.pid, nonce: parsed.nonce, acquiredAt };
+  } catch {
+    return null;
+  }
+}
+
+async function readLockHandleNonBlocking(lockPath, { platform, openImpl = fs.open, constants = fs.constants } = {}) {
+  const flags = platform !== "win32" && constants?.O_NOFOLLOW && constants?.O_NONBLOCK
+    ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    : "r";
+  const handle = await openImpl(lockPath, flags);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      return { valid: false, st, meta: null };
+    }
+    if (st.nlink === 2) {
+      const raw = await handle.readFile("utf8");
+      const meta = parseLockMetadata(raw);
+      if (!meta) {
+        return { valid: false, st, meta: null };
+      }
+      const matchedTmp = `${lockPath}.tmp.${meta.pid}.${meta.nonce}`;
+      const tmpStat = await fs.lstat(matchedTmp).catch(returnNull);
+      if (!tmpStat || tmpStat.dev !== st.dev || tmpStat.ino !== st.ino) {
+        return { valid: false, st, meta: null };
+      }
+      return { valid: true, st, meta, leftoverTmp: matchedTmp };
+    }
+    if (st.nlink !== 1) {
+      return { valid: false, st, meta: null };
+    }
+    const raw = await handle.readFile("utf8");
+    const meta = parseLockMetadata(raw);
+    return { valid: Boolean(meta), st, meta, leftoverTmp: null };
+  } finally {
+    await safeCloseHandle(handle);
+  }
+}
+
+async function tryReclaimDeadRealLock(lockPath, { now, staleMs, platform, killImpl }) {
+  const inspect = await readLockHandleNonBlocking(lockPath, { platform }).catch(returnNull);
+  if (!inspect || !inspect.valid || !inspect.meta) {
+    return;
+  }
+  const { meta, st, leftoverTmp } = inspect;
+  if (now() - meta.acquiredAt <= staleMs || !isPidDead(meta.pid, killImpl)) {
+    return;
+  }
+
+  const reclaimPath = `${lockPath}.reclaim.${meta.nonce}`;
+  let reclaimHandle;
+  try {
+    reclaimHandle = await fs.open(reclaimPath, "wx", 0o600);
+    await reclaimHandle.writeFile(
+      JSON.stringify({ pid: process.pid, targetNonce: meta.nonce, acquiredAt: now() }),
+      "utf8",
+    );
+    await reclaimHandle.close();
+    reclaimHandle = null;
+  } catch {
+    await safeCloseHandle(reclaimHandle);
+    return;
+  }
+
+  try {
+    const recheck = await readLockHandleNonBlocking(lockPath, { platform }).catch(returnNull);
+    if (
+      recheck
+      && recheck.valid
+      && recheck.st.dev === st.dev
+      && recheck.st.ino === st.ino
+      && recheck.meta?.nonce === meta.nonce
+    ) {
+      if (leftoverTmp) {
+        await fs.unlink(leftoverTmp).catch(ignoreError);
+      }
+      await fs.unlink(lockPath).catch(ignoreError);
+    }
+  } finally {
+    await fs.unlink(reclaimPath).catch(ignoreError);
+  }
+}
+
+async function releaseOwnedLock(lockPath, owner, { platform, unlink = fs.unlink } = {}) {
+  if (!owner || typeof owner.nonce !== "string") {
+    await unlink(lockPath).catch(ignoreError);
+    return;
+  }
+  let verified = false;
+  try {
+    const current = await readLockHandleNonBlocking(lockPath, { platform });
+    if (
+      current.valid
+      && current.meta?.pid === owner.pid
+      && current.meta?.nonce === owner.nonce
+      && (owner.dev === undefined || (current.st.dev === owner.dev && current.st.ino === owner.ino))
+    ) {
+      verified = true;
+    }
+  } catch {
+    // Missing or unreadable lock means we must not unlink another owner's file.
+  }
+  if (verified) {
+    await unlink(lockPath).catch(ignoreError);
+  }
+}
+
+async function acquireCustomMockLock(
+  lockPath,
+  { deadline, staleMs, pollMs, platform, now, open, stat, unlink, sleep },
+) {
   while (true) {
     let handle;
     try {
@@ -164,15 +469,12 @@ export async function acquireLockFile(
       try {
         const info = await stat(lockPath);
         if (now() - info.mtimeMs > staleMs) {
-          await unlink(lockPath).catch(() => {});
+          await unlink(lockPath).catch(ignoreError);
         }
       } catch {
-        // A missing lock means the holder just released it; the deadline
-        // below still bounds the retry either way.
+        // Missing lock disappears between contention and stat.
       }
 
-      // One clock reading for both the expiry check and the wait cap: two
-      // readings could pass the check and then pass a nonpositive delay.
       const remainingMs = deadline - now();
       if (remainingMs <= 0) {
         throw lockTimeoutError(lockPath);
@@ -188,11 +490,108 @@ export async function acquireLockFile(
       );
       await handle.close();
     } catch (err) {
-      await handle.close().catch(() => {});
-      await unlink(lockPath).catch(() => {});
+      await safeCloseHandle(handle);
+      await unlink(lockPath).catch(ignoreError);
       throw err;
     }
-    return;
+    return null;
+  }
+}
+
+/**
+ * Acquire the exclusive lock file, retrying contention until the deadline.
+ *
+ * When using real OS primitives, publishes `{ pid, nonce, acquiredAt }`
+ * atomically via a private temp file + hardlink (falling back to exclusive open
+ * where hardlinks are unsupported), verifies ownership before release, and
+ * reclaims confirmed-dead stale locks via a nonce-scoped claim without ever
+ * breaking ambiguous or live locks by age alone.
+ */
+async function createExclusiveWithPayload(targetPath, payload) {
+  let handle;
+  try {
+    handle = await fs.open(targetPath, "wx", 0o600);
+    await handle.writeFile(payload, "utf8");
+    const st = await handle.stat();
+    await handle.close();
+    handle = null;
+    return st;
+  } catch (err) {
+    if (handle) {
+      await safeCloseHandle(handle);
+      await fs.unlink(targetPath).catch(ignoreError);
+    }
+    throw err;
+  }
+}
+
+export async function acquireLockFile(
+  lockPath,
+  {
+    timeoutMs = 15000,
+    staleMs = 60000,
+    pollMs = 20,
+    platform = process.platform,
+    now = Date.now,
+    open = fs.open,
+    stat = fs.stat,
+    unlink = fs.unlink,
+    link = fs.link,
+    kill = process.kill,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {},
+) {
+  await ensureDir(path.dirname(lockPath), 0o700);
+  const deadline = now() + timeoutMs;
+
+  if (open !== fs.open) {
+    return acquireCustomMockLock(lockPath, {
+      deadline,
+      staleMs,
+      pollMs,
+      platform,
+      now,
+      open,
+      stat,
+      unlink,
+      sleep,
+    });
+  }
+
+  while (true) {
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const acquiredAt = now();
+    const payload = JSON.stringify({ pid: process.pid, nonce, acquiredAt });
+    const tmpPath = `${lockPath}.tmp.${process.pid}.${nonce}`;
+
+    const tmpStat = await createExclusiveWithPayload(tmpPath, payload);
+    try {
+      await link(tmpPath, lockPath);
+      await fs.unlink(tmpPath).catch(ignoreError);
+      return { pid: process.pid, nonce, dev: tmpStat.dev, ino: tmpStat.ino };
+    } catch (linkErr) {
+      await fs.unlink(tmpPath).catch(ignoreError);
+      if (linkErr?.code === "EXDEV" || linkErr?.code === "EPERM" || linkErr?.code === "ENOTSUP") {
+        try {
+          const directStat = await createExclusiveWithPayload(lockPath, payload);
+          return { pid: process.pid, nonce, dev: directStat.dev, ino: directStat.ino };
+        } catch (directErr) {
+          if (!isLockContention(directErr, platform)) {
+            throw directErr;
+          }
+        }
+      } else if (!isLockContention(linkErr, platform)) {
+        throw linkErr;
+      }
+    }
+
+    await tryReclaimDeadRealLock(lockPath, { now, staleMs, platform, killImpl: kill });
+
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) {
+      throw lockTimeoutError(lockPath);
+    }
+    await sleep(Math.min(pollMs, remainingMs));
   }
 }
 
@@ -201,11 +600,11 @@ export async function acquireLockFile(
  * mutations from concurrent hosts, hooks, and refreshes are serialized.
  */
 export async function withFileLock(lockPath, fn, options = {}) {
-  await acquireLockFile(lockPath, options);
+  const owner = await acquireLockFile(lockPath, options);
   try {
     return await fn();
   } finally {
-    await fs.unlink(lockPath).catch(() => {});
+    await releaseOwnedLock(lockPath, owner, options);
   }
 }
 

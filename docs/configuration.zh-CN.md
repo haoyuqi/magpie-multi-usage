@@ -2,7 +2,7 @@
 
 [English](configuration.md) | **简体中文**
 
-[← 返回 README](../README.zh-CN.md)
+[← 返回 README](../README.zh-CN.md) · [命令行指南 →](cli.zh-CN.md)
 
 `magpie-multi-usage` 对本机用量开箱即用，无需任何配置。如需在多台设备（工作站、笔记本、无头 `magpie serve` 节点）之间汇总用量，请配置一个专用的私有 GitHub 仓库作为同步中继。
 
@@ -34,7 +34,7 @@
 ### 在插件中添加令牌
 
 - **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击右上角 **设置**（齿轮图标，或提示条中的 **去配置**）→ 打开 **同步仓库** → 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
-- **无头 `magpie serve` 节点**：通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，或写入 `0600` 权限的 `<dataDir>/credentials.json`。详见下方 [无头 `magpie serve` 配置](#5-无头-magpie-serve-配置)。
+- **无头 `magpie serve` 节点**：可使用[无头命令行（CLI）](cli.zh-CN.md)（`magpie-multi-usage config set ...` 与 `config set-token --stdin`）、通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，或写入 `0600` 权限的 `<dataDir>/credentials.json`。详见下方 [无头 `magpie serve` 配置](#5-无头-magpie-serve-配置)。
 
 > [!CAUTION]
 > 切勿将 GitHub PAT 写入 Magpie 的明文 `plugins.json`（`magpie.options`）。插件会从 `config.json` 中剔除敏感字段，且只从 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 或 `0600` 权限的 `<dataDir>/credentials.json` 读取 PAT。
@@ -109,12 +109,12 @@
 
 ## 5. 无头 `magpie serve` 配置
 
-在没有桌面界面的服务器上：
+在没有桌面界面的服务器上，既可直接通过[无头命令行（CLI）](cli.zh-CN.md)配置与同步，也可手动设置 `magpie plugin options` 与凭据：
 
-1. 通过 `magpie plugin options` 设置非敏感选项（例如 `repo`、`deviceName`、`pushEnabled`、`autoSyncIntervalMin`、`pushIntervalSec`）。
-2. 通过以下两种安全方式之一提供 Fine-grained PAT：
+1. 通过 `magpie-multi-usage config set <key> <value>` 或 `magpie plugin options` 设置非敏感选项（例如 `repo`、`deviceName`、`pushEnabled`、`autoSyncIntervalMin`、`pushIntervalSec`）。
+2. 通过以下安全方式之一提供 Fine-grained PAT：
    - **环境变量（推荐用于 systemd / Docker）**：在服务环境中设置 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...`。
-   - **凭据文件**：创建 `0600` 权限（仅属主可读写）的 `<dataDir>/credentials.json`：
+   - **CLI / 凭据文件**：运行 `printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin` 写入（或手动创建 `0600` 权限的 `<dataDir>/credentials.json`）：
      ```bash
      mkdir -p ~/.local/share/magpie-multi-usage
      chmod 700 ~/.local/share/magpie-multi-usage

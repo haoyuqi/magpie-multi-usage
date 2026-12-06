@@ -1,0 +1,1308 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
+import {
+  getConfigPaths,
+  saveConfig,
+  saveGitHubToken,
+} from "../src/config.mjs";
+import { CliError, parseCliArgs, runCli, sanitizeCliOutput } from "../src/cli.mjs";
+import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BIN_PATH = path.join(REPO_ROOT, "bin", "cli.mjs");
+
+async function withTempDir(fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-cli-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+function createBufferStream({ isTTY = false } = {}) {
+  let text = "";
+  return {
+    isTTY,
+    write(chunk) {
+      text += String(chunk);
+      return true;
+    },
+    read() {
+      return text;
+    },
+  };
+}
+
+async function runCaptured(argv, deps = {}) {
+  const stdout = createBufferStream({ isTTY: Boolean(deps.isTTY) });
+  const stderr = createBufferStream({ isTTY: Boolean(deps.isTTY) });
+  const exitCode = await runCli(argv, {
+    env: {},
+    now: () => Date.parse("2026-12-06T00:00:00Z"),
+    ...deps,
+    stdout,
+    stderr,
+  });
+  return {
+    exitCode,
+    stdout: stdout.read(),
+    stderr: stderr.read(),
+  };
+}
+
+async function seedStandardEnv(rootDir, { withToken = true, withMagpieId = "aaaaaaaaaaaaaaaa" } = {}) {
+  const homeDir = path.join(rootDir, "home");
+  const dataDir = path.join(rootDir, "data");
+  const magpieDir = path.join(rootDir, "magpie");
+  await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+  if (withMagpieId) {
+    await fs.writeFile(
+      path.join(magpieDir, "usage-computer.json"),
+      JSON.stringify({ id: withMagpieId, name: "CLI Workstation" }),
+      { mode: 0o600 },
+    );
+  }
+  await saveConfig(dataDir, {
+    repo: "owner/usage-relay",
+    branch: "main",
+    prefix: "devices",
+    pushEnabled: true,
+    pushIntervalSec: 300,
+    autoSyncIntervalMin: 3,
+  });
+  if (withToken) {
+    await saveGitHubToken(dataDir, "github_pat_cli_test_secret_9876");
+  }
+  return { homeDir, dataDir, magpieDir };
+}
+
+describe("CLI utilities and argument parsing", () => {
+  it("sanitizes explicit secrets, PATs, auth headers, and URL credentials without leaking", () => {
+    assert.equal(sanitizeCliOutput(null), "");
+    const raw = [
+      "Authorization: Bearer super_secret_jwt_value",
+      "Proxy-Authorization=Basic dXNlcjpwYXNz",
+      "X-Multi-Usage-Token: local_session_tok",
+      "ghp_abcdefghijklmnopqrstuvwxyz1234",
+      "github_pat_11AAAAA_0123456789abcdef",
+      "Bearer shorttok token=kvsecret999 token: colonsecret",
+      "https://alice:hunter2@ghe.example.com/api/v3",
+      "custom_secret_needle",
+    ].join(" | ");
+    const cleaned = sanitizeCliOutput(raw, ["", "  custom_secret_needle  ", null]);
+    assert.equal(cleaned.includes("super_secret_jwt_value"), false);
+    assert.equal(cleaned.includes("dXNlcjpwYXNz"), false);
+    assert.equal(cleaned.includes("local_session_tok"), false);
+    assert.equal(cleaned.includes("ghp_"), false);
+    assert.equal(cleaned.includes("github_pat_"), false);
+    assert.equal(cleaned.includes("shorttok"), false);
+    assert.equal(cleaned.includes("kvsecret999"), false);
+    assert.equal(cleaned.includes("colonsecret"), false);
+    assert.equal(cleaned.includes("hunter2"), false);
+    assert.equal(cleaned.includes("custom_secret_needle"), false);
+  });
+
+  it("parses valid commands and rejects unknown commands, options, and --version combos without echoing values", () => {
+    const parsed = parseCliArgs(["--json", "summary", "30d", "--breakdown", "models"]);
+    assert.equal(parsed.command, "summary");
+    assert.deepEqual(parsed.positionals, ["30d"]);
+    assert.equal(parsed.flags.json, true);
+    assert.equal(parsed.flags.breakdown, "models");
+
+    assert.throws(() => parseCliArgs(["--unknown-flag"]), (err) => (
+      err instanceof CliError && err.exitCode === 2 && err.code === "INVALID_ARGUMENTS"
+    ));
+    assert.throws(() => parseCliArgs(["--version", "status"]), (err) => (
+      err instanceof CliError && err.exitCode === 2 && err.code === "INVALID_ARGUMENTS"
+    ));
+    assert.throws(() => parseCliArgs(["ghp_secretUnknownCmd123"]), (err) => (
+      err instanceof CliError
+      && err.exitCode === 2
+      && err.code === "UNKNOWN_COMMAND"
+      && !err.message.includes("ghp_secretUnknownCmd123")
+    ));
+    assert.throws(() => parseCliArgs(["status", "--strict"]), (err) => (
+      err instanceof CliError && err.exitCode === 2 && err.code === "INVALID_OPTION"
+    ));
+    assert.throws(() => parseCliArgs(["--strict"]), (err) => (
+      err instanceof CliError && err.exitCode === 2 && err.code === "INVALID_OPTION"
+    ));
+  });
+
+  it("prints help and real package.json version cleanly across text and JSON modes", async () => {
+    const helpTop = await runCaptured([]);
+    assert.equal(helpTop.exitCode, 0);
+    assert.ok(helpTop.stdout.includes("Commands:"));
+
+    const helpSync = await runCaptured(["sync", "--help"]);
+    assert.equal(helpSync.exitCode, 0);
+    assert.ok(helpSync.stdout.includes("magpie-multi-usage sync"));
+
+    const verText = await runCaptured(["--version"]);
+    assert.equal(verText.exitCode, 0);
+    assert.match(verText.stdout.trim(), /^magpie-multi-usage v\d+\.\d+\.\d+/);
+
+    const verJson = await runCaptured(["-v", "--json"]);
+    assert.equal(verJson.exitCode, 0);
+    assert.equal(JSON.parse(verJson.stdout).ok, true);
+    assert.ok(JSON.parse(verJson.stdout).version);
+  });
+
+  it("executes bin/cli.mjs as a standalone ESM CLI process", async () => {
+    await withTempDir(async (dir) => {
+      const { stdout, stderr } = await execFileAsync(process.execPath, [BIN_PATH, "--version"], {
+        env: { ...process.env, HOME: dir },
+      });
+      assert.match(stdout.trim(), /^magpie-multi-usage v\d+\.\d+\.\d+/);
+      assert.equal(stderr, "");
+    });
+  });
+
+  it("refuses commands whose --data-dir sits inside Magpie config directory", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+      const res = await runCaptured(
+        ["--data-dir", path.join(magpieDir, "inside"), "--magpie-config-dir", magpieDir, "--json", "status"],
+        { homeDir },
+      );
+      assert.equal(res.exitCode, 1);
+      assert.equal(res.stderr, "");
+      const payload = JSON.parse(res.stdout);
+      assert.equal(payload.ok, false);
+      assert.equal(payload.code, "DATA_DIR_INSIDE_MAGPIE");
+    });
+  });
+});
+
+describe("CLI subcommands: status and test", () => {
+  it("keeps status read-only on uninitialized dirs and probes loopback health accurately", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const dataDir = path.join(dir, "absent-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+      const uninit = await runCaptured(
+        ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+        {
+          homeDir,
+          fetchImpl: async () => {
+            throw new Error("ECONNREFUSED");
+          },
+        },
+      );
+      assert.equal(uninit.exitCode, 0);
+      await assert.rejects(() => fs.stat(dataDir), { code: "ENOENT" });
+      const parsed = JSON.parse(uninit.stdout);
+      assert.equal(parsed.identity.source, "uninitialized");
+      assert.equal(parsed.identity.deviceId, null);
+      assert.equal(parsed.service.running, false);
+      assert.equal(parsed.service.error, "Service not reachable.");
+
+      await assert.doesNotReject(() => fs.mkdir(dataDir, { recursive: true, mode: 0o700 }));
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "bbbbbbbbbbbbbbbb", name: "Host B" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, { port: 19991, repo: "owner/r" });
+      await saveGitHubToken(dataDir, "github_pat_status_check_123456");
+      await fs.writeFile(
+        getConfigPaths(dataDir).stateFile,
+        JSON.stringify({ fallbackDeviceId: "cccccccccccccccc" }),
+        { mode: 0o600 },
+      );
+
+      const healthServer = http.createServer((req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/api/health") {
+          res.end(JSON.stringify({ ok: true, pluginVersion: "0.4.0" }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+      await new Promise((resolve) => healthServer.listen(0, "127.0.0.1", resolve));
+      const { port } = healthServer.address();
+      try {
+        await saveConfig(dataDir, { port });
+        const human = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--no-color", "status"],
+          { homeDir, isTTY: true },
+        );
+        assert.equal(human.exitCode, 0);
+        assert.ok(human.stdout.includes("Identity split: YES"));
+        assert.ok(human.stdout.includes(`running on port ${port}`));
+
+        // Exercise status without --magpie-config-dir, without repo/token, and with pushedTargets split check.
+        const defaultMagpie = path.join(homeDir, ".config", "magpie");
+        await fs.mkdir(defaultMagpie, { recursive: true, mode: 0o700 });
+        await saveConfig(dataDir, { repo: "" });
+        await runCaptured(["--data-dir", dataDir, "config", "clear-token"], { homeDir });
+        await fs.writeFile(
+          getConfigPaths(dataDir).stateFile,
+          JSON.stringify({}),
+          { mode: 0o600 },
+        );
+        const noMismatch = await runCaptured(["--data-dir", dataDir, "status"], {
+          homeDir,
+          fetchImpl: async () => {
+            throw new Error("offline");
+          },
+        });
+        assert.equal(noMismatch.exitCode, 0);
+        assert.ok(noMismatch.stdout.includes("Repository:     (not configured)"));
+        assert.ok(noMismatch.stdout.includes("GitHub token:   not configured"));
+        assert.ok(noMismatch.stdout.includes("Identity split: no"));
+
+        // Status via MAGPIE_MULTI_USAGE_DATA_DIR (omitting --data-dir), 200 {ok:false}, pushedTargets split, and version override
+        const pushedSplitStatus = await runCaptured(
+          ["--json", "status"],
+          {
+            homeDir,
+            env: { MAGPIE_MULTI_USAGE_DATA_DIR: dataDir },
+            version: "0.4.0-test",
+            createSyncEngineImpl: () => ({
+              inspectState: async () => ({
+                identity: { deviceId: "1111111111111111", source: "magpie" },
+                activeTargetKey: "k1",
+                state: { pushedTargets: { k1: { deviceId: "2222222222222222" } } },
+                summary: { sync: {} },
+              }),
+            }),
+            fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: false }) }),
+          },
+        );
+        const splitParsed = JSON.parse(pushedSplitStatus.stdout);
+        assert.equal(splitParsed.identityMismatch, true);
+        assert.equal(splitParsed.pushedDeviceId, "2222222222222222");
+        assert.equal(splitParsed.service.error, "HTTP 200");
+
+        const timeoutRes = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+          {
+            homeDir,
+            probeTimeoutMs: 5,
+            fetchImpl: async (_url, { signal }) => new Promise((_, reject) => {
+              signal.addEventListener("abort", () => {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            }),
+          },
+        );
+        assert.equal(JSON.parse(timeoutRes.stdout).service.error, "Timed out probing service health.");
+
+        const http500Res = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+          {
+            homeDir,
+            fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({ ok: false }) }),
+          },
+        );
+        assert.equal(JSON.parse(http500Res.stdout).service.error, "HTTP 500");
+      } finally {
+        await new Promise((resolve) => healthServer.close(resolve));
+      }
+
+      const badPos = await runCaptured(
+        ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "status", "extra"],
+        { homeDir },
+      );
+      assert.equal(badPos.exitCode, 2);
+    });
+  });
+
+  it("tests GitHub relay connectivity read-only without mutating state.json and enforces --require-write", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withToken: false });
+      const fakeGitHub = createFakeGitHubServer({
+        repos: {
+          "owner/usage-relay": { private: true, empty: true, canPush: true },
+          "owner/readonly-relay": { private: true, branchExists: true, defaultBranch: "main", canPush: false },
+        },
+        expectedToken: "github_pat_stdin_only_8888",
+      });
+      const apiBase = await fakeGitHub.listen();
+      try {
+        const resWriteOk = await runCaptured(
+          [
+            "--data-dir", envSetup.dataDir,
+            "--magpie-config-dir", envSetup.magpieDir,
+            "--json",
+            "test",
+            "--repo", "owner/usage-relay",
+            "--branch", "main",
+            "--prefix", "devices",
+            "--token-stdin",
+            "--require-write",
+          ],
+          {
+            homeDir: envSetup.homeDir,
+            env: { MAGPIE_MULTI_USAGE_GITHUB_API_BASE: apiBase },
+            stdin: Readable.from(["github_pat_stdin_only_8888\n"]),
+            isStdinTTY: false,
+          },
+        );
+        assert.equal(resWriteOk.exitCode, 0);
+        assert.equal(JSON.parse(resWriteOk.stdout).canPush, true);
+        await assert.rejects(() => fs.stat(getConfigPaths(envSetup.dataDir).stateFile), { code: "ENOENT" });
+
+        const resWriteMissing = await runCaptured(
+          [
+            "--data-dir", envSetup.dataDir,
+            "--magpie-config-dir", envSetup.magpieDir,
+            "test",
+            "--repo", "owner/readonly-relay",
+            "--branch", "main",
+            "--token-stdin",
+            "--require-write",
+          ],
+          {
+            homeDir: envSetup.homeDir,
+            env: { MAGPIE_MULTI_USAGE_GITHUB_API_BASE: apiBase },
+            stdin: Readable.from(["github_pat_stdin_only_8888\r\n"]),
+            isStdinTTY: false,
+          },
+        );
+        assert.equal(resWriteMissing.exitCode, 1);
+        assert.equal(resWriteMissing.stdout, "");
+        assert.ok(resWriteMissing.stderr.includes("--require-write"));
+
+        const badCred = await runCaptured(
+          [
+            "--data-dir", envSetup.dataDir,
+            "--magpie-config-dir", envSetup.magpieDir,
+            "--json",
+            "test",
+            "--token-stdin",
+          ],
+          {
+            homeDir: envSetup.homeDir,
+            env: { MAGPIE_MULTI_USAGE_GITHUB_API_BASE: apiBase },
+            stdin: Readable.from(["github_pat_wrong_secret_0000\n"]),
+            isStdinTTY: false,
+          },
+        );
+        assert.equal(badCred.exitCode, 1);
+        assert.equal(badCred.stdout.includes("github_pat_wrong_secret_0000"), false);
+
+        const humanFail = await runCaptured(
+          ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir, "test", "--token-stdin"],
+          {
+            homeDir: envSetup.homeDir,
+            env: { MAGPIE_MULTI_USAGE_GITHUB_API_BASE: apiBase },
+            stdin: Readable.from(["github_pat_wrong_secret_0000\n"]),
+            isStdinTTY: false,
+          },
+        );
+        assert.equal(humanFail.exitCode, 1);
+        assert.equal(humanFail.stderr.includes("github_pat_wrong_secret_0000"), false);
+
+        const badPos = await runCaptured(
+          ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir, "test", "extra"],
+          { homeDir: envSetup.homeDir },
+        );
+        assert.equal(badPos.exitCode, 2);
+      } finally {
+        await fakeGitHub.close();
+      }
+    });
+  });
+});
+
+describe("CLI subcommands: sync and summary", () => {
+  it("validates sync flags, enforces mutually exclusive modes, and routes SyncEngine phases accurately", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir);
+      const calls = [];
+      let fakeResponses = {
+        ingest: { ok: true, rowsIngested: 4 },
+        push: { ok: true, pushed: true, revision: 2 },
+        pull: { ok: true, updatedDevices: 1 },
+        refresh: { local: { ok: true }, push: { ok: true }, pull: { ok: true }, summary: {} },
+      };
+
+      const makeStubEngine = () => ({
+        async ingestLocal() {
+          calls.push("ingestLocal");
+          return fakeResponses.ingest;
+        },
+        async pushLocal(opts) {
+          calls.push(["pushLocal", opts]);
+          return fakeResponses.push;
+        },
+        async pullRemote(opts) {
+          calls.push(["pullRemote", opts || {}]);
+          return fakeResponses.pull;
+        },
+        async refresh(opts) {
+          calls.push(["refresh", opts]);
+          return fakeResponses.refresh;
+        },
+      });
+
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+      for (const badArgs of [
+        ["sync", "extra"],
+        ["sync", "--local-only", "--push-only"],
+        ["sync", "--local-only", "--if-stale"],
+        ["sync", "--local-only", "--force"],
+        ["sync", "--push-only", "--if-stale"],
+        ["sync", "--pull-only", "--force"],
+      ]) {
+        const res = await runCaptured([...base, ...badArgs], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+        assert.equal(res.exitCode, 2, `expected exit 2 for ${badArgs.join(" ")}`);
+      }
+
+      const localOk = await runCaptured([...base, "sync", "--local-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(localOk.exitCode, 0);
+      assert.ok(localOk.stdout.includes("+4 rows"));
+
+      fakeResponses.ingest = { ok: true };
+      const localBareOk = await runCaptured([...base, "sync", "--local-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(localBareOk.exitCode, 0);
+      assert.ok(localBareOk.stdout.includes("+0 rows"));
+
+      fakeResponses.ingest = { ok: false, code: "GW_DOWN", error: "gateway unavailable" };
+      const localFail = await runCaptured([...base, "sync", "--local-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(localFail.exitCode, 1);
+      assert.equal(localFail.stdout, "");
+      assert.ok(localFail.stderr.includes("gateway unavailable"));
+
+      fakeResponses.ingest = { ok: false };
+      const localBareFail = await runCaptured([...base, "sync", "--local-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(localBareFail.exitCode, 1);
+
+      const pushAborted = await runCaptured([...base, "--json", "sync", "--push-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(pushAborted.exitCode, 1);
+      assert.equal(JSON.parse(pushAborted.stdout).code, "LOCAL_INGEST_FAILED");
+      assert.equal(pushAborted.stderr, "");
+
+      fakeResponses.ingest = { ok: true, rowsIngested: 0 };
+      const pushOk = await runCaptured([...base, "sync", "--push-only", "--force"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(pushOk.exitCode, 0);
+      assert.deepEqual(calls.pop(), ["pushLocal", { force: true, skipIngest: true }]);
+
+      fakeResponses.push = { ok: true, pushed: false };
+      const pushUpToDate = await runCaptured([...base, "sync", "--push-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(pushUpToDate.exitCode, 0);
+      assert.ok(pushUpToDate.stdout.includes("up_to_date"));
+
+      fakeResponses.push = { ok: false, error: "push denied" };
+      const pushFail = await runCaptured([...base, "sync", "--push-only"], { homeDir: envSetup.homeDir, createSyncEngineImpl: makeStubEngine });
+      assert.equal(pushFail.exitCode, 1);
+      assert.ok(pushFail.stderr.includes("push denied"));
+
+      // pull-only with corrupt state under --if-stale must fail closed
+      const { stateFile } = getConfigPaths(envSetup.dataDir);
+      await fs.rm(stateFile, { force: true });
+      fakeResponses.pull = { ok: false };
+      const pullAbsentFail = await runCaptured([...base, "sync", "--pull-only", "--if-stale"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullAbsentFail.exitCode, 1);
+
+      await fs.writeFile(stateFile, "{corrupt-state", { mode: 0o600 });
+      const pullCorrupt = await runCaptured([...base, "--json", "sync", "--pull-only", "--if-stale"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullCorrupt.exitCode, 1);
+      assert.equal(JSON.parse(pullCorrupt.stdout).code, "PARSE_ERROR");
+
+      // pull-only --if-stale skipped when fresh
+      const freshTs = "2026-12-05T23:59:00Z";
+      await fs.writeFile(stateFile, JSON.stringify({ lastPullAt: freshTs, lastPullAttemptAt: freshTs }), { mode: 0o600 });
+      calls.length = 0;
+      const pullSkipped = await runCaptured([...base, "sync", "--pull-only", "--if-stale"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullSkipped.exitCode, 0);
+      assert.deepEqual(calls, []);
+      assert.ok(pullSkipped.stdout.includes("Pull skipped"));
+
+      // pull-only --if-stale due triggers automatic pull
+      await fs.writeFile(stateFile, JSON.stringify({ lastPullAt: "2026-12-05T00:00:00Z" }), { mode: 0o600 });
+      fakeResponses.pull = { ok: true, updatedDevices: 1 };
+      const pullDue = await runCaptured([...base, "sync", "--pull-only", "--if-stale"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullDue.exitCode, 0);
+      assert.deepEqual(calls[0], ["pullRemote", { automatic: true }]);
+
+      const pullOk = await runCaptured([...base, "sync", "--pull-only"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullOk.exitCode, 0);
+      assert.ok(pullOk.stdout.includes("Pull complete."));
+
+      fakeResponses.pull = { ok: false, error: "pull failed" };
+      const pullErr = await runCaptured([...base, "sync", "--pull-only"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullErr.exitCode, 1);
+      assert.ok(pullErr.stderr.includes("pull failed"));
+
+      fakeResponses.refresh = { local: { ok: true }, push: { ok: false }, pull: { ok: true }, summary: {} };
+      const syncErr = await runCaptured([...base, "--json", "sync", "--if-stale", "--force"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(syncErr.exitCode, 1);
+      assert.equal(JSON.parse(syncErr.stdout).mode, "sync-if-stale");
+
+      fakeResponses.refresh = { local: { ok: true }, push: { ok: true }, pull: { ok: true }, summary: {} };
+      const syncOk = await runCaptured([...base, "sync"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(syncOk.exitCode, 0);
+      assert.ok(syncOk.stdout.includes("Sync completed successfully."));
+    });
+  });
+
+  it("renders summary read-only by default, prints ANSI breakdowns on TTY, and fails closed on --local-sync ingest failure", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const dataDir = path.join(dir, "ro-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+
+      const base = ["--data-dir", dataDir, "--magpie-config-dir", magpieDir];
+      for (const badArgs of [
+        ["summary", "7d", "extra"],
+        ["summary", "99d"],
+        ["summary", "--breakdown", "invalid"],
+      ]) {
+        const bad = await runCaptured([...base, ...badArgs], { homeDir });
+        assert.equal(bad.exitCode, 2);
+      }
+
+      const emptyRead = await runCaptured([...base, "--json", "summary", "today"], { homeDir });
+      assert.equal(emptyRead.exitCode, 0);
+      await assert.rejects(() => fs.stat(dataDir), { code: "ENOENT" });
+
+      const defaultSummary = await runCaptured(
+        [...base, "summary", "--breakdown", "agents"],
+        {
+          homeDir,
+          createSyncEngineImpl: () => ({
+            getSummary: async () => ({
+              devices: [],
+              totals: { calls: 0, errors: 0, totalTokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, cacheHitRatio: 0 },
+              breakdowns: null,
+              sync: {},
+            }),
+          }),
+        },
+      );
+      assert.equal(defaultSummary.exitCode, 0);
+      assert.ok(defaultSummary.stdout.includes("Usage Summary (7d)"));
+
+      const sampleSummary = {
+        devices: [{ deviceId: "dev1" }],
+        totals: { calls: 3, errors: 0, totalTokens: 1500, input: 1000, output: 500, cacheRead: 0, cacheWrite: 0, cost: 0.25, cacheHitRatio: 0.5 },
+        breakdowns: {
+          models: [{ name: "claude-sonnet", totalTokens: 1500, calls: 3, cost: 0.25 }],
+        },
+        sync: {},
+      };
+
+      const ttySummary = await runCaptured(
+        [...base, "summary", "all", "--breakdown", "models"],
+        {
+          homeDir,
+          isTTY: true,
+          createSyncEngineImpl: () => ({
+            getSummary: async () => sampleSummary,
+          }),
+        },
+      );
+      assert.equal(ttySummary.exitCode, 0);
+      assert.ok(ttySummary.stdout.includes("\u001b[1mUsage Summary (all)\u001b[0m"));
+      assert.ok(ttySummary.stdout.includes("claude-sonnet"));
+
+      // --local-sync failure serves error + lastGood in JSON, stderr in human mode
+      const failJson = await runCaptured(
+        [...base, "--json", "summary", "30d", "--local-sync"],
+        {
+          homeDir,
+          createSyncEngineImpl: () => ({
+            ingestLocal: async () => ({ ok: false, code: "GATEWAY_OFFLINE", error: "refused" }),
+            getSummary: async () => sampleSummary,
+          }),
+        },
+      );
+      assert.equal(failJson.exitCode, 1);
+      assert.equal(failJson.stderr, "");
+      const parsedFail = JSON.parse(failJson.stdout);
+      assert.equal(parsedFail.ok, false);
+      assert.equal(parsedFail.summary.totals.calls, 3);
+
+      const failHuman = await runCaptured(
+        [...base, "summary", "7d", "--local-sync"],
+        {
+          homeDir,
+          createSyncEngineImpl: () => ({
+            ingestLocal: async () => ({ ok: false, error: "gw down" }),
+            getSummary: async () => {
+              throw new Error("no last good");
+            },
+          }),
+        },
+      );
+      assert.equal(failHuman.exitCode, 1);
+      assert.equal(failHuman.stdout, "");
+      assert.ok(failHuman.stderr.includes("LOCAL_INGEST_FAILED"));
+
+      const syncOk = await runCaptured(
+        [...base, "--json", "summary", "7d", "--local-sync"],
+        {
+          homeDir,
+          createSyncEngineImpl: () => ({
+            ingestLocal: async () => ({ ok: true }),
+            getSummary: async () => sampleSummary,
+          }),
+        },
+      );
+      assert.equal(syncOk.exitCode, 0);
+    });
+  });
+});
+
+describe("CLI subcommands: config, devices, and doctor", () => {
+  it("manages config get/set and stdin-only token storage securely", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withToken: false });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+
+      for (const badArgs of [
+        ["config"],
+        ["config", "unknown"],
+        ["config", "get", "repo", "extra"],
+        ["config", "get", "--stdin"],
+        ["config", "get", "githubToken"],
+        ["config", "set", "repo"],
+        ["config", "set", "--stdin", "repo", "owner/a"],
+        ["config", "set", "pushEnabled", "maybe"],
+        ["config", "set", "port", "not-an-int"],
+        ["config", "set", "githubToken", "ghp_bad"],
+        ["config", "set-token"],
+        ["config", "set-token", "--stdin", "raw_token_in_argv"],
+        ["config", "clear-token", "extra"],
+        ["config", "clear-token", "--stdin"],
+      ]) {
+        const res = await runCaptured([...base, ...badArgs], { homeDir: envSetup.homeDir });
+        assert.equal(res.exitCode, 2, `expected exit 2 for ${badArgs.join(" ")}`);
+      }
+
+      // TTY stdin and >4096B stdin must exit 2
+      const ttyErr = await runCaptured([...base, "config", "set-token", "--stdin"], {
+        homeDir: envSetup.homeDir,
+        stdin: Readable.from(["github_pat_tty_123456"]),
+        isStdinTTY: true,
+      });
+      assert.equal(ttyErr.exitCode, 2);
+
+      const largeErr = await runCaptured([...base, "config", "set-token", "--stdin"], {
+        homeDir: envSetup.homeDir,
+        stdin: Readable.from(["a".repeat(4097)]),
+        isStdinTTY: false,
+      });
+      assert.equal(largeErr.exitCode, 2);
+
+      const badTokErr = await runCaptured([...base, "config", "set-token", "--stdin"], {
+        homeDir: envSetup.homeDir,
+        stdin: Readable.from(["bad token spaces"]),
+        isStdinTTY: false,
+      });
+      assert.equal(badTokErr.exitCode, 2);
+
+      // Valid config mutations
+      const setBool = await runCaptured([...base, "--json", "config", "set", "pushEnabled", "0"], { homeDir: envSetup.homeDir });
+      assert.equal(JSON.parse(setBool.stdout).config.pushEnabled, false);
+      const setBool1 = await runCaptured([...base, "config", "set", "pushEnabled", "1"], { homeDir: envSetup.homeDir });
+      assert.equal(setBool1.exitCode, 0);
+      const setBoolFalse = await runCaptured([...base, "config", "set", "pushEnabled", "false"], { homeDir: envSetup.homeDir });
+      assert.equal(setBoolFalse.exitCode, 0);
+      const setBoolTrue = await runCaptured([...base, "config", "set", "pushEnabled", "true"], { homeDir: envSetup.homeDir });
+      assert.equal(setBoolTrue.exitCode, 0);
+      const setInt = await runCaptured([...base, "--json", "config", "set", "autoSyncIntervalMin", "15"], { homeDir: envSetup.homeDir });
+      assert.equal(JSON.parse(setInt.stdout).config.autoSyncIntervalMin, 15);
+      const setStr = await runCaptured([...base, "config", "set", "deviceName", "CLI Node"], { homeDir: envSetup.homeDir });
+      assert.equal(setStr.exitCode, 0);
+
+      const tokOk = await runCaptured([...base, "--json", "config", "set-token", "--stdin"], {
+        homeDir: envSetup.homeDir,
+        stdin: Readable.from([Buffer.from("github_pat_saved_via_stdin_7777\n", "utf8")]),
+        isStdinTTY: false,
+      });
+      assert.equal(tokOk.exitCode, 0);
+      assert.equal(tokOk.stdout.includes("github_pat_saved_via_stdin_7777"), false);
+      assert.equal(JSON.parse(tokOk.stdout).tokenHint, "gith...7777");
+
+      const getKey = await runCaptured([...base, "--json", "config", "get", "deviceName"], { homeDir: envSetup.homeDir });
+      assert.equal(JSON.parse(getKey.stdout).value, "CLI Node");
+      const getAll = await runCaptured([...base, "config", "get"], { homeDir: envSetup.homeDir });
+      assert.equal(getAll.exitCode, 0);
+      assert.ok(getAll.stdout.includes('"tokenHint": "gith...7777"'));
+
+      const clear1 = await runCaptured([...base, "--json", "config", "clear-token"], { homeDir: envSetup.homeDir });
+      assert.equal(JSON.parse(clear1.stdout).removed, true);
+      const clear2 = await runCaptured([...base, "config", "clear-token"], { homeDir: envSetup.homeDir });
+      assert.equal(clear2.exitCode, 0);
+      assert.ok(clear2.stdout.includes("No stored GitHub token file existed."));
+
+      // Read config get when deviceId is null (no magpie id, no fallback)
+      const uninitCfgDir = path.join(dir, "uninit-cfg-data");
+      const emptyMagpieDir = path.join(dir, "uninit-cfg-magpie");
+      await fs.mkdir(emptyMagpieDir, { recursive: true, mode: 0o700 });
+      const getUninit = await runCaptured(
+        ["--data-dir", uninitCfgDir, "--magpie-config-dir", emptyMagpieDir, "--json", "config", "get"],
+        { homeDir: envSetup.homeDir },
+      );
+      assert.equal(getUninit.exitCode, 0);
+      assert.equal(JSON.parse(getUninit.stdout).config.deviceId, "");
+    });
+  });
+
+  it("lists devices and audits identity mismatches, aggregate matches, local-ledger prefixes, and partial overlaps", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withMagpieId: "1111111111111111" });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+
+      for (const badArgs of [
+        ["devices"],
+        ["devices", "unknown"],
+        ["devices", "list", "--fetch"],
+        ["devices", "list", "--fail-on-findings"],
+      ]) {
+        const res = await runCaptured([...base, ...badArgs], { homeDir: envSetup.homeDir });
+        assert.equal(res.exitCode, 2);
+      }
+
+      // Empty device list text fallback & pushedTargets-only audit mismatch
+      const emptyList = await runCaptured([...base, "devices", "list"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            identity: { deviceId: null, source: "uninitialized" },
+            summary: { devices: [{ deviceId: null, displayName: "Uninitialized", isLocal: true, status: "empty", verified: true, lastSyncedAt: null, coverage: {}, totals: { calls: 0 } }] },
+          }),
+        }),
+      });
+      assert.ok(emptyList.stdout.includes("(uninitialized)"));
+
+      const zeroDevicesList = await runCaptured([...base, "devices", "list"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            identity: { deviceId: null, source: "uninitialized" },
+            summary: { devices: [] },
+          }),
+        }),
+      });
+      assert.ok(zeroDevicesList.stdout.includes("No devices found."));
+
+      const cleanList = await runCaptured([...base, "devices", "list"], { homeDir: envSetup.homeDir });
+      assert.equal(cleanList.exitCode, 0);
+      const cleanAudit = await runCaptured([...base, "devices", "audit", "--fail-on-findings"], { homeDir: envSetup.homeDir });
+      assert.equal(cleanAudit.exitCode, 0);
+      assert.ok(cleanAudit.stdout.includes("Audit found zero"));
+
+      // Build deterministic rows for local ledger + remote snapshots
+      const paths = getConfigPaths(envSetup.dataDir);
+      await fs.mkdir(paths.localMonthsDir, { recursive: true, mode: 0o700 });
+      const r1 = normalizeFeedRow({
+        id: "r1", seq: 1, t: "2026-12-01T10:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet", input: 100, output: 50, total_tokens: 150, cost_usd: 0.01,
+      }, { timeZone: "UTC" });
+      const r2 = normalizeFeedRow({
+        id: "r2", seq: 2, t: "2026-12-01T11:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet", input: 200, output: 80, total_tokens: 280, cost_usd: 0.02,
+      }, { timeZone: "UTC" });
+      await fs.writeFile(
+        path.join(paths.localMonthsDir, "2026-12.json"),
+        JSON.stringify({ month: "2026-12", updatedAt: "2026-12-06T00:00:00Z", rows: { r1, r2 } }),
+        { mode: 0o600 },
+      );
+
+      const oldFallbackId = "2222222222222222";
+      const partialRemoteId = "3333333333333333";
+      const fetchedCloneId = "4444444444444444";
+
+      const fallbackDec = buildMonthlySnapshot({ deviceId: oldFallbackId, month: "2026-12", rows: [r1], filterForwarded: false }).snapshot;
+      const equalDec = buildMonthlySnapshot({ deviceId: fetchedCloneId, month: "2026-12", rows: [r1, r2], filterForwarded: false }).snapshot;
+      const partialRow = normalizeFeedRow({
+        id: "p1", seq: 1, t: "2026-12-01T12:00:00Z", agent: "codex", provider: "openai", model: "gpt-5", input: 10, output: 5, total_tokens: 15, cost_usd: 0.001,
+      }, { timeZone: "UTC" });
+      const partialDec = buildMonthlySnapshot({ deviceId: partialRemoteId, month: "2026-12", rows: [partialRow], filterForwarded: false }).snapshot;
+
+      const stubRemoteDevices = [
+        { deviceId: oldFallbackId, displayName: "Fallback Old", isLocal: false, status: "ok", verified: true, months: [fallbackDec] },
+        { deviceId: partialRemoteId, displayName: "Other Host", isLocal: false, status: "ok", verified: true, months: [partialDec] },
+      ];
+      const selfDec = buildMonthlySnapshot({ deviceId: "1111111111111111", month: "2026-12", rows: [r1, r2], filterForwarded: false }).snapshot;
+
+      const stubEngine = () => ({
+        inspectState: async () => ({
+          config: { repo: "owner/usage-relay", branch: "main", prefix: "devices", filterForwarded: true },
+          identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+          state: { fallbackDeviceId: oldFallbackId, pushedTargets: { k1: { deviceId: oldFallbackId } } },
+          activeTargetKey: "k1",
+          localSnapshots: [selfDec],
+          remoteDevices: stubRemoteDevices,
+          summary: {
+            devices: [
+              { deviceId: "1111111111111111", displayName: "Main Box", isLocal: true, status: "ok", verified: true, lastSyncedAt: null, coverage: {}, totals: { calls: 2 } },
+              ...stubRemoteDevices.map((d) => ({ ...d, lastSyncedAt: null, coverage: {}, totals: { calls: 1 } })),
+            ],
+          },
+        }),
+      });
+
+      const listPop = await runCaptured([...base, "devices", "list"], { homeDir: envSetup.homeDir, createSyncEngineImpl: stubEngine });
+      assert.equal(listPop.exitCode, 0);
+      assert.ok(listPop.stdout.includes("Main Box"));
+
+      const auditFetch = await runCaptured(
+        [...base, "--json", "devices", "audit", "--fetch", "--fail-on-findings"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: stubEngine,
+          createStoreImpl: () => ({
+            listDeviceIds: async () => ({
+              deviceIds: ["1111111111111111", oldFallbackId, "missing-manifest", fetchedCloneId],
+              target: { repo: "owner/usage-relay", branch: "main", prefix: "devices" },
+            }),
+            fetchDeviceManifest: async (id) => (
+              id === "missing-manifest"
+                ? { status: "missing" }
+                : { status: "ok", manifest: buildDeviceManifest({ deviceId: id, displayName: "", snapshots: [equalDec, { month: "2026-11", days: {} }] }) }
+            ),
+            fetchDeviceMonth: async (_id, month) => (
+              month === "2026-11"
+                ? { status: "missing" }
+                : { status: "ok", snapshot: equalDec }
+            ),
+          }),
+        },
+      );
+      assert.equal(auditFetch.exitCode, 3);
+      const findings = JSON.parse(auditFetch.stdout).findings;
+      const kinds = new Set(findings.map((f) => f.kind));
+      assert.ok(kinds.has("identity_mismatch"));
+      assert.ok(kinds.has("local_ledger_prefix_match"));
+      assert.ok(kinds.has("aggregate_day_match"));
+      assert.ok(kinds.has("partial_overlap"));
+
+      // Sparse {} bucket & human output formatting with findings + pushedTargets mismatch without fallbackDeviceId
+      const sparseMonth = { month: "2026-12", days: { "2026-12-03": {} } };
+      const sparseMismatch = await runCaptured(
+        [...base, "devices", "audit"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "fallback" },
+              state: { pushedTargets: { k1: { deviceId: "9999999999999999" } } },
+              activeTargetKey: "k1",
+              localSnapshots: [sparseMonth],
+              remoteDevices: [{ deviceId: "8888888888888888", displayName: "Remote", months: [sparseMonth] }],
+              summary: { devices: [] },
+            }),
+          }),
+        },
+      );
+      assert.equal(sparseMismatch.exitCode, 0);
+      assert.ok(sparseMismatch.stdout.includes("[identity_mismatch]"));
+      assert.ok(sparseMismatch.stdout.includes("[aggregate_day_match] 2026-12-03"));
+
+      // Exercise negative branches of checkLocalLedgerPrefixMatch and month/day skipping in devices audit.
+      const extraOldId = "5555555555555555";
+      const extraSelfDec = {
+        ...selfDec,
+        month: "2026-12",
+        days: {
+          ...selfDec.days,
+          "bad-day": selfDec.days["2026-12-01"],
+          "2026-12-02": selfDec.days["2026-12-01"],
+        },
+      };
+      const oldOtherMonth = buildMonthlySnapshot({ deviceId: extraOldId, month: "2026-11", rows: [], filterForwarded: false }).snapshot;
+      const mismatchedFallbackDec = buildMonthlySnapshot({
+        deviceId: extraOldId,
+        month: "2026-12",
+        rows: [partialRow],
+        filterForwarded: false,
+      }).snapshot;
+
+      const auditNegatives = await runCaptured(
+        [...base, "devices", "audit"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+              state: { fallbackDeviceId: extraOldId },
+              activeTargetKey: null,
+              localSnapshots: [extraSelfDec],
+              remoteDevices: [{ deviceId: extraOldId, displayName: "Mismatch", months: [oldOtherMonth, mismatchedFallbackDec] }],
+              summary: { devices: [] },
+            }),
+          }),
+        },
+      );
+      assert.equal(auditNegatives.exitCode, 0);
+
+      // Duplicate seq / missing seq / missing month file all classify cleanly as partial_overlap without throwing.
+      await fs.writeFile(
+        path.join(paths.localMonthsDir, "2026-12.json"),
+        JSON.stringify({ month: "2026-12", updatedAt: "2026-12-06T00:00:00Z", rows: { r1: { ...r1, seq: 1 }, r2: { ...r2, seq: 1 } } }),
+        { mode: 0o600 },
+      );
+      await runCaptured([...base, "devices", "audit"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+            identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+            state: { fallbackDeviceId: extraOldId },
+            activeTargetKey: null,
+            localSnapshots: [selfDec],
+            remoteDevices: [{ deviceId: extraOldId, displayName: "DupSeq", months: [mismatchedFallbackDec] }],
+            summary: { devices: [] },
+          }),
+        }),
+      });
+
+      await fs.writeFile(
+        path.join(paths.localMonthsDir, "2026-12.json"),
+        JSON.stringify({ month: "2026-12", updatedAt: "2026-12-06T00:00:00Z", rows: { r1: { ...r1, seq: "bad" } } }),
+        { mode: 0o600 },
+      );
+      await runCaptured([...base, "devices", "audit"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+            identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+            state: { fallbackDeviceId: extraOldId },
+            activeTargetKey: null,
+            localSnapshots: [selfDec],
+            remoteDevices: [{ deviceId: extraOldId, displayName: "BadSeq", months: [mismatchedFallbackDec] }],
+            summary: { devices: [] },
+          }),
+        }),
+      });
+
+      await fs.unlink(path.join(paths.localMonthsDir, "2026-12.json"));
+      const missingLedgerAudit = await runCaptured([...base, "--json", "devices", "audit"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+            identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+            state: { fallbackDeviceId: extraOldId },
+            activeTargetKey: null,
+            localSnapshots: [selfDec],
+            remoteDevices: [{ deviceId: extraOldId, displayName: "NoLedger", months: [mismatchedFallbackDec] }],
+            summary: { devices: [] },
+          }),
+        }),
+      });
+      assert.equal(JSON.parse(missingLedgerAudit.stdout).findings.some((f) => f.kind === "partial_overlap"), true);
+
+      // Reverse order (fallback before selfId), newDay mismatch vs local-months, uninitialized selfId, missing months, empty manifest
+      await fs.writeFile(
+        path.join(paths.localMonthsDir, "2026-12.json"),
+        JSON.stringify({ month: "2026-12", updatedAt: "2026-12-06T00:00:00Z", rows: { r1, r2 } }),
+        { mode: 0o600 },
+      );
+      await runCaptured(
+        [...base, "--json", "devices", "audit", "--fetch"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "owner/usage-relay", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+              state: { fallbackDeviceId: oldFallbackId },
+              activeTargetKey: null,
+              localSnapshots: [],
+              remoteDevices: [
+                { deviceId: oldFallbackId, displayName: "Fallback First", months: [oldOtherMonth, fallbackDec] },
+                { deviceId: "1111111111111111", displayName: "Self Second", months: [mismatchedFallbackDec] },
+                { deviceId: "7777777777777777", displayName: "NoMonths" },
+              ],
+              summary: { devices: [] },
+            }),
+          }),
+          createStoreImpl: () => ({
+            listDeviceIds: async () => ({ deviceIds: ["fetch-empty-months"], target: {} }),
+            fetchDeviceManifest: async () => ({ status: "ok", manifest: { displayName: "NoMonthsRemote" } }),
+          }),
+        },
+      );
+
+      await runCaptured(
+        [...base, "devices", "audit"],
+        {
+          homeDir: envSetup.homeDir,
+          createSyncEngineImpl: () => ({
+            inspectState: async () => ({
+              config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+              identity: { deviceId: null, displayName: "Uninit", source: "uninitialized" },
+              state: { pushedTargets: { k1: { deviceId: "9999" } } },
+              activeTargetKey: "k1",
+              localSnapshots: [],
+              remoteDevices: [],
+              summary: { devices: [] },
+            }),
+          }),
+        },
+      );
+    });
+  });
+
+  it("runs comprehensive read-only doctor checks across healthy, warn/--strict, win32, untrusted dataDir, and stuck lock states", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir);
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+
+      const badPos = await runCaptured([...base, "doctor", "extra"], { homeDir: envSetup.homeDir });
+      assert.equal(badPos.exitCode, 2);
+
+      // Healthy doctor with --strict when service reachable + valid state.json + live fresh lock + valid local ledger
+      const validPaths = getConfigPaths(envSetup.dataDir);
+      await fs.writeFile(validPaths.stateFile, JSON.stringify({ lastLocalSyncAt: "2026-12-06T00:00:00Z" }), { mode: 0o600 });
+      await fs.writeFile(
+        path.join(envSetup.dataDir, ".config.lock"),
+        JSON.stringify({ pid: process.pid, nonce: "livecfg", acquiredAt: "2026-12-05T23:59:50Z" }),
+        { mode: 0o600 },
+      );
+      await fs.mkdir(validPaths.localMonthsDir, { recursive: true, mode: 0o700 });
+      const validRow = normalizeFeedRow({
+        id: "ok1", seq: 1, t: "2026-11-15T10:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet", input: 10, output: 5, total_tokens: 15, cost_usd: 0.001,
+      }, { timeZone: "UTC" });
+      await fs.writeFile(
+        path.join(validPaths.localMonthsDir, "2026-11.json"),
+        JSON.stringify({ month: "2026-11", updatedAt: "2026-11-30T00:00:00Z", rows: { ok1: validRow } }),
+        { mode: 0o600 },
+      );
+
+      const healthyStrict = await runCaptured([...base, "--json", "doctor", "--strict"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, pluginVersion: "0.4.0" }) }),
+      });
+      assert.equal(healthyStrict.exitCode, 0);
+      assert.equal(JSON.parse(healthyStrict.stdout).summary.warn, 0);
+      await fs.unlink(path.join(envSetup.dataDir, ".config.lock"));
+
+      // Warn-only branches: uninitialized identity, IDENTITY_MISMATCH, missing token, live lock EPERM
+      await fs.rm(path.join(envSetup.magpieDir, "usage-computer.json"), { force: true });
+      await fs.rm(validPaths.stateFile, { force: true });
+      await fs.rm(validPaths.credentialsFile, { force: true });
+      await fs.writeFile(
+        path.join(envSetup.dataDir, ".sync.lock"),
+        JSON.stringify({ pid: process.pid, nonce: "eperm1", acquiredAt: Date.now() }),
+        { mode: 0o600 },
+      );
+      const warnsDoc = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+        killImpl: () => {
+          const err = new Error("eperm");
+          err.code = "EPERM";
+          throw err;
+        },
+      });
+      assert.equal(warnsDoc.exitCode, 0);
+      const warnsByName = Object.fromEntries(JSON.parse(warnsDoc.stdout).checks.map((c) => [c.name, c]));
+      assert.equal(warnsByName.credentials.code, "GITHUB_TOKEN_MISSING");
+      assert.equal(warnsByName.identity.code, "IDENTITY_UNINITIALIZED");
+      assert.equal(warnsByName.locks.status, "ok");
+      await fs.unlink(path.join(envSetup.dataDir, ".sync.lock"));
+
+      await fs.writeFile(
+        path.join(envSetup.magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "aaaaaaaaaaaaaaaa", name: "CLI Workstation" }),
+        { mode: 0o600 },
+      );
+      await saveGitHubToken(envSetup.dataDir, "github_pat_cli_test_secret_9876");
+      await fs.writeFile(validPaths.stateFile, JSON.stringify({ fallbackDeviceId: "9999999999999999" }), { mode: 0o600 });
+      const mismatchDoc = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(JSON.parse(mismatchDoc.stdout).checks.find((c) => c.name === "identity").code, "IDENTITY_MISMATCH");
+
+      // Absent dataDir (locks ENOENT branch) and degraded/throwing remote_cache checks
+      const missingDataDoctor = await runCaptured(
+        ["--data-dir", path.join(dir, "never-created"), "--magpie-config-dir", envSetup.magpieDir, "--json", "doctor"],
+        {
+          homeDir: envSetup.homeDir,
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+        },
+      );
+      assert.equal(
+        JSON.parse(missingDataDoctor.stdout).checks.find((c) => c.name === "locks").status,
+        "ok",
+      );
+
+      const degradedRemoteDoctor = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            remoteDevices: [
+              { deviceId: "deadremote1", status: "error", verified: true },
+              { deviceId: "unverified1", status: "ok", verified: false },
+            ],
+          }),
+        }),
+      });
+      assert.equal(
+        JSON.parse(degradedRemoteDoctor.stdout).checks.find((c) => c.name === "remote_cache").code,
+        "REMOTE_CACHE_DEGRADED",
+      );
+
+      const remoteThrowDoctor = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+        createSyncEngineImpl: () => ({
+          inspectState: async () => {
+            throw new Error("remote cache read failure");
+          },
+        }),
+      });
+      assert.equal(
+        JSON.parse(remoteThrowDoctor.stdout).checks.find((c) => c.name === "remote_cache").status,
+        "fail",
+      );
+
+      const unreadableLocksDoctor = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+        readdirImpl: async () => {
+          const err = new Error("eacces");
+          err.code = "EACCES";
+          throw err;
+        },
+      });
+      assert.equal(
+        JSON.parse(unreadableLocksDoctor.stdout).checks.find((c) => c.name === "locks").status,
+        "fail",
+      );
+
+      // Unreachable service triggers warn: 0 normally, 3 under --strict
+      const warnNormal = await runCaptured([...base, "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(warnNormal.exitCode, 0);
+      assert.ok(warnNormal.stdout.includes("[WARN] service_health"));
+
+      const warnStrict = await runCaptured([...base, "--json", "doctor", "--strict"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(warnStrict.exitCode, 3);
+
+      // Windows warning check (without mutating FS checks unfairly)
+      const winWarn = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        platform: "win32",
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      const winTrust = JSON.parse(winWarn.stdout).checks.find((c) => c.name === "platform_trust");
+      assert.equal(winTrust.status, "warn");
+      assert.equal(winTrust.code, "WINDOWS_POSIX_GUARANTEES_UNAVAILABLE");
+
+      // Untrusted dataDir (inside magpieConfigDir) skips dataDir-touching checks cleanly
+      const unsafeDoctor = await runCaptured(
+        ["--data-dir", path.join(envSetup.magpieDir, "sub"), "--magpie-config-dir", envSetup.magpieDir, "--json", "doctor"],
+        {
+          homeDir: envSetup.homeDir,
+          fetchImpl: async () => {
+            throw new Error("offline");
+          },
+        },
+      );
+      assert.equal(unsafeDoctor.exitCode, 3);
+      const unsafeChecks = JSON.parse(unsafeDoctor.stdout).checks;
+      assert.equal(unsafeChecks.some((c) => c.name === "platform_trust" && c.status === "fail"), true);
+      assert.equal(unsafeChecks.some((c) => c.name === "config_integrity"), false);
+      assert.equal(unsafeChecks.some((c) => c.name === "magpie_gateway"), true);
+
+      // Populate stuck locks + corrupt files + insecure credentials to verify failure reporting
+      const paths = getConfigPaths(envSetup.dataDir);
+      await fs.writeFile(paths.configFile, "{corrupt", { mode: 0o600 });
+      await fs.writeFile(paths.stateFile, "{corrupt", { mode: 0o600 });
+      await fs.chmod(paths.credentialsFile, 0o644);
+      await fs.rm(path.join(envSetup.magpieDir, "usage-computer.json"));
+      await fs.symlink(path.join(envSetup.magpieDir, "missing.json"), path.join(envSetup.magpieDir, "usage-computer.json"));
+      await fs.mkdir(paths.localMonthsDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(paths.localMonthsDir, "2026-12.json"), "{corrupt", { mode: 0o600 });
+      await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock"), JSON.stringify({ pid: 999999, nonce: "n1", acquiredAt: Date.now() }), { mode: 0o600 });
+      await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock.stale"), JSON.stringify({ pid: process.pid, nonce: "s1", acquiredAt: Date.now() - 120_000 }), { mode: 0o600 });
+      await fs.writeFile(path.join(envSetup.dataDir, ".sync.lock.reclaim.abc"), "x", { mode: 0o600 });
+      await fs.writeFile(path.join(envSetup.dataDir, ".config.lock.tmp.1.abc"), "x", { mode: 0o600 });
+      await fs.symlink(path.join(envSetup.dataDir, "missing-lock"), path.join(envSetup.dataDir, ".config.lock"));
+
+      const broken = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        env: { MAGPIE_ADDR: "ftp://invalid" },
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+        killImpl: () => {
+          const err = new Error("no proc");
+          err.code = "ESRCH";
+          throw err;
+        },
+      });
+      assert.equal(broken.exitCode, 3);
+      const byName = Object.fromEntries(JSON.parse(broken.stdout).checks.map((c) => [c.name, c]));
+      assert.equal(byName.config_integrity.status, "fail");
+      assert.equal(byName.state_integrity.status, "fail");
+      assert.equal(byName.credentials.status, "fail");
+      assert.equal(byName.identity.status, "fail");
+      assert.equal(byName.magpie_gateway.status, "fail");
+      assert.equal(byName.local_ledger.status, "fail");
+      assert.equal(byName.remote_cache.code, "SKIPPED");
+      assert.equal(byName.locks.status, "fail");
+    });
+  });
+});

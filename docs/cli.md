@@ -1,0 +1,233 @@
+# Headless CLI Reference
+
+**English** | [简体中文](cli.zh-CN.md)
+
+[← Back to README](../README.md) · [Configuration Guide →](configuration.md)
+
+The `magpie-multi-usage` CLI provides headless configuration, relay testing, syncing, usage reporting, device identity auditing, and read-only diagnostics without requiring the web UI. It shares the same isolated data directory (`<dataDir>`), cross-process locks, and strict Magpie boundaries as the plugin service and gateway hooks.
+
+## 1. Invocation
+
+Run through any of the following forms using Node 22+ or Bun:
+
+```bash
+# Installed globally or linked on PATH
+magpie-multi-usage <command> [options]
+
+# Or invoke the bundled executable directly
+node /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
+bun /path/to/magpie-multi-usage/bin/cli.mjs <command> [options]
+```
+
+Print built-in help or version information at any time:
+
+```bash
+magpie-multi-usage --help
+magpie-multi-usage <command> --help
+magpie-multi-usage --version
+```
+
+## 2. Global options, output contract, and exit codes
+
+### Global options
+
+| Flag | Alias | Type | Description |
+| --- | --- | --- | --- |
+| `--json` | | boolean | Emit one sanitized JSON document on stdout (`stderr` remains empty on JSON errors). |
+| `--data-dir <path>` | | string | Override the plugin `<dataDir>` (mirrors `MAGPIE_MULTI_USAGE_DATA_DIR` / `options.dataDir`). |
+| `--magpie-config-dir <path>` | | string | Override the read-only Magpie config directory (mirrors `MAGPIE_CONFIG_DIR`). |
+| `--no-color` | | boolean | Disable ANSI styling in terminal output (also honors `NO_COLOR`). |
+| `--version` | `-v` | boolean | Print package version (`--json`: `{"ok":true,"version":"..."}`) and exit `0`. |
+| `--help` | `-h` | boolean | Show top-level or subcommand help in plain text and exit `0`. |
+
+### Output separation
+
+- **Human mode**: normal output goes to `stdout`; command failures and diagnostics errors go to `stderr`.
+- **JSON mode (`--json`)**: writes a single valid JSON object to `stdout` (`{ "ok": false, "code", "message" }` on errors) and leaves `stderr` empty (`--help` always prints human help text).
+- All error messages and outputs run through `sanitizeCliOutput()` to redact GitHub PATs, `Authorization` / `X-Multi-Usage-Token` headers, and URL userinfo credentials.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (`--help`, `--version`, healthy `doctor` run, or clean `devices audit`). |
+| `1` | Runtime, filesystem security, network, sync, partial-write, or permission error (including `--require-write` check failure). |
+| `2` | Invalid command, option, positional arguments, conflicting flags, unsupported/secret config key, TTY stdin, or token input `> 4096` bytes. |
+| `3` | Findings present on `devices audit --fail-on-findings`, or `doctor` reported any `fail` check (or any `warn` check when `--strict` is set). |
+
+## 3. Commands
+
+### `status` (read-only)
+
+Inspect plugin configuration metadata, resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects):
+
+```bash
+magpie-multi-usage status
+magpie-multi-usage status --json
+```
+
+Read-only guarantee: does not create missing `<dataDir>` or `state.json` files (`deviceId: null`, `source: "uninitialized"` if neither `usage-computer.json` nor `fallbackDeviceId` exists).
+
+### `sync`
+
+Trigger local ingestion from Magpie, remote publishing, and/or remote pulling:
+
+```bash
+# Full refresh: ingest local + push (if enabled) + pull remote
+magpie-multi-usage sync
+
+# Common headless cron/systemd pattern: ingest + push + pull only when stale
+magpie-multi-usage sync --if-stale
+
+# Phase-specific modes (mutually exclusive)
+magpie-multi-usage sync --local-only
+magpie-multi-usage sync --push-only [--force]
+magpie-multi-usage sync --pull-only [--if-stale]
+```
+
+Notes:
+- `--local-only`, `--push-only`, and `--pull-only` are mutually exclusive (combining them exits `2`).
+- Invalid combinations (`--local-only` with `--if-stale` or `--force`, `--push-only` with `--if-stale`, `--pull-only` with `--force`) are rejected with exit `2`.
+- `--pull-only` performs zero local Magpie ingestion; with `--if-stale`, it skips without remote requests when still within `autoSyncIntervalMin`, in Manual mode (`0`), or unconfigured.
+
+### `test` (read-only)
+
+Verify dedicated private repository metadata, branch reachability, and token permissions without modifying `state.json`:
+
+```bash
+# Verify currently saved config + token
+magpie-multi-usage test
+
+# Test candidate values and fail unless the token has push permission
+printf '%s\n' "$TOKEN" | magpie-multi-usage test \
+  --repo owner/magpie-usage-stats \
+  --branch main \
+  --prefix devices \
+  --token-stdin \
+  --require-write
+```
+
+### `summary`
+
+Render aggregated token usage across local and cached remote devices:
+
+```bash
+magpie-multi-usage summary [today|7d|30d|all] [--device <id|all>] [--breakdown agents|models|providers] [--local-sync]
+```
+
+Examples:
+
+```bash
+# Read-only cached summary for last 30 days broken down by model
+magpie-multi-usage summary 30d --breakdown models --json
+
+# Pull latest local Magpie rows first, then display Today summary
+magpie-multi-usage summary today --local-sync
+```
+
+Notes:
+- Default range is `7d`; default device filter is `all`.
+- Without `--local-sync`, `summary` is strictly read-only and never creates missing `<dataDir>` or `state.json`.
+- With `--local-sync`, if local ingestion fails, the command exits `1` (emitting any available last-good cached summary in the JSON error payload).
+
+### `config`
+
+Inspect and update `<dataDir>/config.json` settings and `0600` `<dataDir>/credentials.json` credentials safely:
+
+```bash
+# Read non-sensitive configuration view (never exposes raw GitHub PATs)
+magpie-multi-usage config get
+magpie-multi-usage config get repo
+
+# Update non-sensitive settings (serialized via <dataDir>/.config.lock)
+magpie-multi-usage config set repo owner/magpie-usage-stats
+magpie-multi-usage config set deviceName "Build Server"
+magpie-multi-usage config set pushEnabled true
+magpie-multi-usage config set autoSyncIntervalMin 15
+
+# Store GitHub PAT strictly from piped non-TTY stdin
+printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
+
+# Remove stored credentials.json
+magpie-multi-usage config clear-token
+```
+
+Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
+
+Writable keys for `config set <key> <value>`:
+- **Strings**: `deviceName`, `lang` (`auto|en|zh`), `repo`, `branch`, `prefix`
+- **Booleans** (`true|1|false|0`): `pushEnabled`, `filterForwarded`
+- **Integers**: `port` (`1024–65535`), `pushIntervalSec` (`30–86400`), `autoSyncIntervalMin` (`0|3|15|30|60`)
+
+Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`.
+
+### `devices`
+
+Inspect local/cached devices and audit potential duplicate device identities:
+
+```bash
+# List local and cached remote devices (read-only)
+magpie-multi-usage devices list
+magpie-multi-usage devices list --json
+
+# Audit cached devices (or fetch directly from GitHub relay with --fetch)
+magpie-multi-usage devices audit
+magpie-multi-usage devices audit --fetch --fail-on-findings --json
+```
+
+`devices audit` reports:
+- `identity_mismatch`: when active Magpie identity (`usage-computer.json`) differs from persisted `fallbackDeviceId` or `pushedTargets[<target>].deviceId`.
+- `aggregate_day_match`: two devices share canonical daily totals on a calendar day.
+- `local_ledger_prefix_match`: local `local-months/<YYYY-MM>.json` `seq`-ordered rows prove an older fallback snapshot is an exact prefix of the local ledger day.
+- `partial_overlap`: overlapping dates between two devices without an exact match or local-ledger prefix proof.
+
+### `doctor` (read-only)
+
+Run offline storage, security, and loopback health diagnostics:
+
+```bash
+magpie-multi-usage doctor
+magpie-multi-usage doctor --strict --json
+```
+
+Checks performed:
+- `platform_trust` — verifies non-symlinked trusted ancestors and strict isolation outside Magpie config directories (warns on Windows where POSIX handle/ancestor guarantees are unavailable; when `fail`, skips `<dataDir>` reads and exits `3`).
+- `config_integrity`, `state_integrity` — strict JSON and handle verification.
+- `credentials` — verifies `0600` permissions on POSIX and warns if missing (`GITHUB_TOKEN_MISSING`).
+- `identity` — verifies `usage-computer.json` safely and detects `fallbackDeviceId` vs Magpie ID mismatches.
+- `magpie_gateway` — resolves loopback gateway address (`MAGPIE_ADDR` / `settings.json`).
+- `local_ledger` — validates local `local-months/*.json` files.
+- `remote_cache` — verifies cached remote device snapshots.
+- `service_health` — probes `http://127.0.0.1:<port>/api/health`.
+- `locks` — inspects `<dataDir>` for dead-owner locks, stale locks, unreadable locks, or orphaned `.tmp.*` / `.reclaim.*` artifacts.
+
+## 4. Common headless workflows
+
+### Initial setup on a headless Linux host
+
+```bash
+magpie-multi-usage config set repo owner/magpie-usage-stats
+magpie-multi-usage config set deviceName "headless-node-1"
+printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
+magpie-multi-usage test --require-write
+magpie-multi-usage sync
+```
+
+### Periodic sync timer / cron
+
+```bash
+magpie-multi-usage sync --if-stale
+```
+
+### CI / health monitoring
+
+```bash
+magpie-multi-usage doctor --strict --json
+```
+
+## 5. Security & isolation boundaries
+
+- **Zero writes to Magpie config**: refuses `--data-dir` or `MAGPIE_MULTI_USAGE_DATA_DIR` inside either the active `--magpie-config-dir` (`MAGPIE_CONFIG_DIR`) or default `~/.config/magpie` (`DATA_DIR_INSIDE_MAGPIE`), failing before opening plugin files.
+- **No symlinked paths or FIFOs**: ancestor directories and verified reads reject symlinks, hardlinked files (`nlink !== 1`), non-regular files (such as FIFOs via non-blocking opens), and group/world-writable paths on POSIX.
+- **No PATs in argv or stdout errors**: secrets are accepted only from non-TTY stdin (`<= 4096` bytes), `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, or `0600` `credentials.json`, and are redacted across output and errors.
+- **Atomic cross-process config updates**: `config set`, `config set-token`, and `config clear-token` share `<dataDir>/.config.lock` with `POST /api/config` and roll back credential changes if writing `config.json` fails.

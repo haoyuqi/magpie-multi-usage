@@ -2,7 +2,7 @@
 
 **English** | [简体中文](configuration.zh-CN.md)
 
-[← Back to README](../README.md)
+[← Back to README](../README.md) · [CLI Reference →](cli.md)
 
 `magpie-multi-usage` works out of the box for local usage with zero configuration. To aggregate usage across multiple machines (workstations, laptops, and headless `magpie serve` nodes), configure a dedicated private GitHub repository as a sync relay.
 
@@ -34,7 +34,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 ### Where to add the token
 
 - **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → click the **Settings** (gear) icon in the top-right toolbar (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
-- **Headless `magpie serve` nodes**: pass the token via the `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` environment variable, or place it in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
+- **Headless `magpie serve` nodes**: configure settings via the [Headless CLI](cli.md) (`magpie-multi-usage config set ...` and `config set-token --stdin`), pass `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, or place the token in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
 
 > [!CAUTION]
 > Never put a GitHub PAT in Magpie's `plugins.json` (`magpie.options`). The plugin strips secret keys from `config.json` and only reads PATs from `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` or `0600`-mode `<dataDir>/credentials.json`.
@@ -109,12 +109,12 @@ Options configured via `magpie plugin options` act as defaults; values saved in 
 
 ## 5. Headless `magpie serve` setup
 
-On servers without a desktop UI:
+On servers without a desktop UI, you can either manage settings directly with the [Headless CLI](cli.md) or configure `magpie plugin options` + credentials manually:
 
-1. Configure non-sensitive options via `magpie plugin options` (for example, `repo`, `deviceName`, `pushEnabled`, `autoSyncIntervalMin`, `pushIntervalSec`).
+1. Configure non-sensitive options via `magpie-multi-usage config set <key> <value>` or `magpie plugin options` (for example, `repo`, `deviceName`, `pushEnabled`, `autoSyncIntervalMin`, `pushIntervalSec`).
 2. Supply the Fine-grained PAT using one of two secure methods:
    - **Environment variable (recommended for systemd/Docker)**: set `MAGPIE_MULTI_USAGE_GITHUB_TOKEN=github_pat_...` in the service environment.
-   - **Credentials file**: create `<dataDir>/credentials.json` with mode `0600` (owner read/write only):
+   - **CLI / credentials file**: pipe the PAT via `printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin` (or create `<dataDir>/credentials.json` with mode `0600`):
      ```bash
      mkdir -p ~/.local/share/magpie-multi-usage
      chmod 700 ~/.local/share/magpie-multi-usage

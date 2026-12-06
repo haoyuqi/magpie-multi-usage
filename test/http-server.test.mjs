@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
-import { loadConfig } from "../src/config.mjs";
+import { loadConfig, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import { startHttpServer, DEFAULT_PORT, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 
@@ -1475,6 +1475,70 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         ]);
       } finally {
         await handle.close();
+      }
+    });
+  });
+
+  it("returns 500 CONFIG_PARTIAL_WRITE and 400 validation errors cleanly on POST /api/config", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await saveConfig(dataDir, { repo: "owner/initial" });
+      await saveGitHubToken(dataDir, "github_pat_before_rollback_1");
+
+      const partialErr = new Error("Simulated config failure after token update.");
+      partialErr.code = "CONFIG_PARTIAL_WRITE";
+      // Verify ConfigError("CONFIG_PARTIAL_WRITE") maps to HTTP 500 rather than 400.
+      const { ConfigError } = await import("../src/config.mjs");
+      const partialHandle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        updateConfigAndTokenImpl: async () => {
+          throw new ConfigError("CONFIG_PARTIAL_WRITE", partialErr.message);
+        },
+      });
+      try {
+        const res = await rawHttpRequest({
+          port: partialHandle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: {
+            Host: `127.0.0.1:${partialHandle.port}`,
+            [TOKEN_HEADER]: partialHandle.token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ repo: "owner/next" }),
+        });
+        assert.equal(res.status, 500);
+        assert.equal(JSON.parse(res.text).code, "CONFIG_PARTIAL_WRITE");
+      } finally {
+        await partialHandle.close();
+      }
+
+      const invalidHandle = await startHttpServer({
+        port: 0,
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+      });
+      try {
+        const res400 = await rawHttpRequest({
+          port: invalidHandle.port,
+          method: "POST",
+          requestPath: "/api/config",
+          headers: {
+            Host: `127.0.0.1:${invalidHandle.port}`,
+            [TOKEN_HEADER]: invalidHandle.token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ port: 80 }),
+        });
+        assert.equal(res400.status, 400);
+        assert.equal(JSON.parse(res400.text).code, "INVALID_PORT");
+      } finally {
+        await invalidHandle.close();
       }
     });
   });

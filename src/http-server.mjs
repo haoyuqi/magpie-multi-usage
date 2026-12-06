@@ -4,15 +4,12 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  clearGitHubToken,
   ConfigError,
   DEFAULT_CONFIG,
   getPublicConfigView,
-  loadConfig,
-  sanitizeConfig,
-  saveConfig,
-  saveGitHubToken,
-  validateGitHubToken,
+  resolveDataDir,
+  resolveMagpieConfigDir,
+  updateConfigAndToken,
 } from "./config.mjs";
 import { resolveDeviceIdentity } from "./magpie-client.mjs";
 import { createSyncEngine } from "./sync-engine.mjs";
@@ -163,6 +160,7 @@ export async function startHttpServer({
   env = process.env,
   engine = null,
   uiDir = UI_DIR,
+  updateConfigAndTokenImpl = updateConfigAndToken,
   bgInitialDelayMs = 200,
   bgMaxDelayMs = 2000,
   maxBgRetries = 60,
@@ -309,21 +307,12 @@ export async function startHttpServer({
 
     if (method === "POST" && pathname === "/api/config") {
       try {
-        // Validate both config fields and optional token upfront before writing either file.
-        const currentCfg = await loadConfig(effectiveDataDir, { defaults });
-        sanitizeConfig(body, currentCfg);
-        const wantsClear = body.clearToken === true;
-        const hasNewToken = typeof body.githubToken === "string" && body.githubToken.trim() !== "";
-        if (!wantsClear && hasNewToken) {
-          validateGitHubToken(body.githubToken);
-        }
-
-        if (wantsClear) {
-          await clearGitHubToken(effectiveDataDir);
-        } else if (hasNewToken) {
-          await saveGitHubToken(effectiveDataDir, body.githubToken);
-        }
-        await saveConfig(effectiveDataDir, body, { defaults });
+        await updateConfigAndTokenImpl(effectiveDataDir, {
+          patch: body,
+          githubToken: typeof body.githubToken === "string" ? body.githubToken : undefined,
+          clearToken: body.clearToken === true,
+          defaults,
+        });
 
         const identity = await resolveDeviceIdentity({
           dataDir: effectiveDataDir,
@@ -337,7 +326,7 @@ export async function startHttpServer({
         });
         sendJson(res, 200, view, corsHeaders);
       } catch (err) {
-        const status = err instanceof ConfigError ? 400 : 500;
+        const status = err instanceof ConfigError && err.code !== "CONFIG_PARTIAL_WRITE" ? 400 : 500;
         sendJson(res, status, { error: err.message, code: err.code || "CONFIG_ERROR" }, corsHeaders);
       }
       return;

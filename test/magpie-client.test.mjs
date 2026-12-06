@@ -129,6 +129,54 @@ describe("magpie-client", () => {
         deviceNameOverride: "Custom Label",
       });
       assert.equal(overridden.displayName, "Custom Label");
+
+      if (process.platform !== "win32") {
+        const symDir = path.join(dir, "sym-magpie");
+        await fs.mkdir(symDir, { recursive: true });
+        await fs.symlink(path.join(magpieDir, "usage-computer.json"), path.join(symDir, "usage-computer.json"));
+        await assert.rejects(
+          () => resolveDeviceIdentity({ dataDir, magpieConfigDir: symDir, persistFallback: false }),
+          { code: "INSECURE_PATH" },
+        );
+      }
+
+      const emptyDir = path.join(dir, "read-only-data");
+      const emptyMagpie = path.join(dir, "empty-magpie");
+      await fs.mkdir(emptyMagpie, { recursive: true });
+      const uninit = await resolveDeviceIdentity({
+        dataDir: emptyDir,
+        magpieConfigDir: emptyMagpie,
+        persistFallback: false,
+        hostname: "my-box.local",
+      });
+      assert.equal(uninit.deviceId, null);
+      assert.equal(uninit.source, "uninitialized");
+      assert.equal(uninit.displayName, "my-box");
+      await assert.rejects(() => fs.stat(emptyDir), { code: "ENOENT" });
+
+      await fs.mkdir(emptyDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        getConfigPaths(emptyDir).stateFile,
+        JSON.stringify({ fallbackDeviceId: "deadbeef12345678" }),
+        { mode: 0o600 },
+      );
+      const reusedFallback = await resolveDeviceIdentity({
+        dataDir: emptyDir,
+        magpieConfigDir: emptyMagpie,
+        persistFallback: false,
+      });
+      assert.equal(reusedFallback.deviceId, "deadbeef12345678");
+      assert.equal(reusedFallback.source, "fallback");
+
+      await fs.writeFile(getConfigPaths(emptyDir).stateFile, "{corrupt", { mode: 0o600 });
+      await assert.rejects(
+        () => resolveDeviceIdentity({
+          dataDir: emptyDir,
+          magpieConfigDir: emptyMagpie,
+          persistFallback: false,
+        }),
+        { code: "STATE_READ_ERROR" },
+      );
     });
   });
 
