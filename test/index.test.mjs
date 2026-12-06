@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
 import { DATA_DIR_ENV, MAGPIE_CONFIG_DIR_ENV } from "../src/config.mjs";
 import { DEFAULT_PORT } from "../src/http-server.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 const originalListen = http.Server.prototype.listen;
 
@@ -17,7 +17,7 @@ function throwBindError(code) {
 }
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-index-"));
+  const dir = await makeTempDir("magpie-multi-usage-index-");
   try {
     return await fn(dir);
   } finally {

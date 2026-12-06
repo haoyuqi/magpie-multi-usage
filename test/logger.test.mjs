@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
@@ -23,11 +22,12 @@ import {
   resolveEffectiveLogConfig,
   resolveValidatedLogTarget,
 } from "../src/logger.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 const execFileAsync = promisify(execFile);
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-log-"));
+  const dir = await makeTempDir("magpie-multi-usage-log-");
   try {
     return await fn(dir);
   } finally {

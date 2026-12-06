@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { getConfigPaths } from "../src/config.mjs";
@@ -14,9 +13,10 @@ import {
   resolveGatewayBaseUrl,
   syncLocalLedger,
 } from "../src/magpie-client.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-client-"));
+  const dir = await makeTempDir("magpie-multi-usage-client-");
   try {
     return await fn(dir);
   } finally {

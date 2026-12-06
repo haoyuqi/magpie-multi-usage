@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -40,9 +39,10 @@ import {
   updateConfigAndToken,
   validateGitHubToken,
 } from "../src/config.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-cfg-"));
+  const dir = await makeTempDir("magpie-multi-usage-cfg-");
   try {
     return await fn(dir);
   } finally {

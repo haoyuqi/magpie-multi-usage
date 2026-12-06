@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
@@ -15,9 +14,10 @@ import {
   resolvePinnedPublishIdentity,
 } from "../src/sync-engine.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
+import { makeTempDir } from "./helpers/temp-dir.mjs";
 
 async function withTempDir(fn) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "magpie-multi-usage-sync-"));
+  const dir = await makeTempDir("magpie-multi-usage-sync-");
   try {
     return await fn(dir);
   } finally {
@@ -2558,7 +2558,7 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
         relayState.truncateTrees = false;
 
         // Partial failure + best-effort removeDirSafe error handling:
-        // peerB has a symlink trap on disk while removed remotely, AND peerA manifest returns corrupt JSON -> peerB logically pruned without throwing, peerA preserved stale.
+        // peerC has a directory link on disk while removed remotely, and peerA returns a corrupt manifest.
         const peerC = "dddddddddddddddd";
         seedRemoteDevice(fakeGitHub, "owner/relay", { deviceId: peerC, displayName: "Peer C", rows: [] });
         relayState.trees.set("tree-c", new Map(relayState.files));
@@ -2567,7 +2567,7 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
         await viewerEngine.pullRemote();
 
         await fs.rm(path.join(targetCacheDir, peerC), { recursive: true, force: true });
-        await fs.symlink(dir, path.join(targetCacheDir, peerC));
+        await fs.symlink(dir, path.join(targetCacheDir, peerC), "junction");
         fakeGitHub.deletePrefix("owner/relay", `devices/${peerC}`);
         relayState.brokenPaths.set(`devices/${peerA}/manifest.json`, "corrupt");
 
