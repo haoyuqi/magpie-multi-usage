@@ -578,6 +578,72 @@ describe("atomic-fs", () => {
           () => verifyTrustedAncestors(privateLeaf, { platform: "linux", getuid: null }),
           { code: "INSECURE_PATH" },
         );
+
+        // Structured INSECURE_PATH reason and mode diagnostics
+        await assert.rejects(
+          () => verifyTrustedAncestors("/fake/world/child", {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040750 };
+              if (p === "/fake/world") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040777 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          (err) => err.code === "INSECURE_PATH"
+            && err.reason === "WORLD_WRITABLE_ANCESTOR"
+            && err.mode === "0777"
+            && err.failedPath === "/fake/world",
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors("/fake/group/child", {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040750 };
+              if (p === "/fake/group") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040775 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          (err) => err.code === "INSECURE_PATH"
+            && err.reason === "GROUP_WRITABLE_ANCESTOR"
+            && err.mode === "0775"
+            && err.failedPath === "/fake/group",
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors("/fake/other/child", {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 2000, mode: 0o040755 };
+              return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          (err) => err.code === "INSECURE_PATH"
+            && err.reason === "UNEXPECTED_OWNER"
+            && err.failedPath === "/fake",
+        );
+
+        await assert.rejects(
+          () => verifyTrustedAncestors("/fake/file/child", {
+            platform: "linux",
+            getuid: () => 1000,
+            lstatImpl: async (p) => {
+              if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
+              return { isSymbolicLink: () => false, isDirectory: () => false, uid: 1000, mode: 0o100600 };
+            },
+            realpathImpl: async (p) => p,
+          }),
+          (err) => err.code === "INSECURE_PATH" && err.reason === "NOT_A_DIRECTORY",
+        );
       }
 
       await assert.rejects(
@@ -609,72 +675,6 @@ describe("atomic-fs", () => {
         realpathImpl: async (p) => p.toUpperCase(),
       });
       assert.equal(winOk.exists, true);
-
-      // Structured INSECURE_PATH reason and mode diagnostics
-      await assert.rejects(
-        () => verifyTrustedAncestors("/fake/world/child", {
-          platform: "linux",
-          getuid: () => 1000,
-          lstatImpl: async (p) => {
-            if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
-            if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040750 };
-            if (p === "/fake/world") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040777 };
-            return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
-          },
-          realpathImpl: async (p) => p,
-        }),
-        (err) => err.code === "INSECURE_PATH"
-          && err.reason === "WORLD_WRITABLE_ANCESTOR"
-          && err.mode === "0777"
-          && err.failedPath === "/fake/world",
-      );
-
-      await assert.rejects(
-        () => verifyTrustedAncestors("/fake/group/child", {
-          platform: "linux",
-          getuid: () => 1000,
-          lstatImpl: async (p) => {
-            if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
-            if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040750 };
-            if (p === "/fake/group") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040775 };
-            return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
-          },
-          realpathImpl: async (p) => p,
-        }),
-        (err) => err.code === "INSECURE_PATH"
-          && err.reason === "GROUP_WRITABLE_ANCESTOR"
-          && err.mode === "0775"
-          && err.failedPath === "/fake/group",
-      );
-
-      await assert.rejects(
-        () => verifyTrustedAncestors("/fake/other/child", {
-          platform: "linux",
-          getuid: () => 1000,
-          lstatImpl: async (p) => {
-            if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
-            if (p === "/fake") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 2000, mode: 0o040755 };
-            return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o040700 };
-          },
-          realpathImpl: async (p) => p,
-        }),
-        (err) => err.code === "INSECURE_PATH"
-          && err.reason === "UNEXPECTED_OWNER"
-          && err.failedPath === "/fake",
-      );
-
-      await assert.rejects(
-        () => verifyTrustedAncestors("/fake/file/child", {
-          platform: "linux",
-          getuid: () => 1000,
-          lstatImpl: async (p) => {
-            if (p === "/") return { isSymbolicLink: () => false, isDirectory: () => true, uid: 0, mode: 0o040755 };
-            return { isSymbolicLink: () => false, isDirectory: () => false, uid: 1000, mode: 0o100600 };
-          },
-          realpathImpl: async (p) => p,
-        }),
-        (err) => err.code === "INSECURE_PATH" && err.reason === "NOT_A_DIRECTORY",
-      );
     });
   });
 
