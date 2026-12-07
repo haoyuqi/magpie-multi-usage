@@ -28,7 +28,7 @@ import {
   updateConfigAndToken,
   validateGitHubToken,
 } from "./config.mjs";
-import { createGitHubRelayStore } from "./github-store.mjs";
+import { createGitHubRelayStore, isGitCommitSha } from "./github-store.mjs";
 import {
   clearLogFiles,
   createLogger,
@@ -342,7 +342,14 @@ async function probeServiceHealth(port, fetchImpl, timeoutMs = HEALTH_PROBE_TIME
     if (!res.ok || !body?.ok) {
       return { running: false, port, url, error: `HTTP ${res.status}` };
     }
-    return { running: true, port, url, version: body.pluginVersion ?? null };
+    // `/api/health` serves `{ ok, version }`; keep the legacy `pluginVersion`
+    // fallback so mixed-version hosts still report a version.
+    const reportedVersion = typeof body.version === "string" && body.version.trim() !== ""
+      ? body.version
+      : typeof body.pluginVersion === "string" && body.pluginVersion.trim() !== ""
+        ? body.pluginVersion
+        : null;
+    return { running: true, port, url, version: reportedVersion };
   } catch (err) {
     return {
       running: false,
@@ -401,7 +408,12 @@ async function checkLocalLedgerPrefixMatch({ dataDir, month, day, oldDay, newDay
   }
 
   const dayRows = Object.values(rowsMap)
-    .filter((row) => row && row.day === day && (!filterForwarded || row.via === ""));
+    .filter((row) => (
+      row
+      && row.day === day
+      && row.month === month
+      && (!filterForwarded || row.via === "")
+    ));
   if (dayRows.length === 0 || !dayRows.every((row) => Number.isInteger(row.seq) && row.seq >= 0)) {
     return false;
   }
@@ -422,19 +434,21 @@ async function checkLocalLedgerPrefixMatch({ dataDir, month, day, oldDay, newDay
     return false;
   }
 
-  const expectedOld = canonicalJson(computeComparableDayMetrics(oldDay));
-  for (let k = 1; k <= dayRows.length; k += 1) {
-    const prefixSnap = buildMonthlySnapshot({
-      deviceId: "trim",
-      month,
-      rows: dayRows.slice(0, k),
-      filterForwarded: false,
-    }).snapshot.days[day];
-    if (prefixSnap && canonicalJson(computeComparableDayMetrics(prefixSnap)) === expectedOld) {
-      return true;
-    }
+  // Every remaining row contributes exactly `calls: 1`, so the older snapshot
+  // can only equal the aggregate of one prefix length: its recorded call count.
+  // Build that single prefix instead of re-aggregating every possible prefix.
+  const expectedOld = computeComparableDayMetrics(oldDay);
+  const prefixLength = expectedOld.calls;
+  if (!Number.isInteger(prefixLength) || prefixLength < 1 || prefixLength > dayRows.length) {
+    return false;
   }
-  return false;
+  const prefixSnap = buildMonthlySnapshot({
+    deviceId: "trim",
+    month,
+    rows: dayRows.slice(0, prefixLength),
+    filterForwarded: false,
+  }).snapshot.days[day];
+  return Boolean(prefixSnap) && canonicalJson(computeComparableDayMetrics(prefixSnap)) === canonicalJson(expectedOld);
 }
 
 async function inspectLockArtifacts(
@@ -664,7 +678,7 @@ export async function runCli(argv, deps = {}) {
         `  Repository:     ${pubConfig.repo || "(not configured)"}`,
         `  GitHub token:   ${pubConfig.tokenConfigured ? `${pubConfig.tokenHint} (${pubConfig.tokenSource})` : "not configured"}`,
         `  Logging:        ${loggingLabel}`,
-        `  Service:        ${service.running ? `running on port ${service.port}` : `not running (${service.error})`}`,
+        `  Service:        ${service.running ? `running on port ${service.port}${service.version ? ` (v${service.version})` : ""}` : `not running (${service.error})`}`,
         `  Identity split: ${identityMismatch ? "YES (fallback vs magpie mismatch)" : "no"}`,
       ];
       emitResult(flags, true, payload, humanLines.join("\n"));
@@ -1093,18 +1107,30 @@ export async function runCli(argv, deps = {}) {
           } else {
             remoteListing = await store.listDeviceIds();
           }
+          const pinnedRef = isGitCommitSha(remoteListing.headCommitSha) ? remoteListing.headCommitSha : undefined;
           for (const remoteId of remoteListing.deviceIds) {
             if (remoteId === selfId || deviceSnapshots.some((d) => d.deviceId === remoteId)) {
               continue;
             }
-            const manifestRes = await store.fetchDeviceManifest(remoteId);
+            // Read the manifest and each month from the listing's pinned commit
+            // and verify month hashes exactly as the sync engine does.
+            const manifestRes = await store.fetchDeviceManifest(remoteId, {
+              verified: remoteListing.target,
+              ref: pinnedRef,
+            });
             if (manifestRes?.status !== "ok" || !manifestRes.manifest) {
               continue;
             }
             const months = [];
             for (const m of Object.keys(manifestRes.manifest.months || {})) {
+              const expectedSha256 = manifestRes.manifest.months[m]?.sha256;
+              if (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
+                continue;
+              }
               const fetchedMonth = await store.fetchDeviceMonth(remoteId, m, {
                 verified: remoteListing.target,
+                ref: pinnedRef,
+                expectedSha256,
               });
               if (fetchedMonth?.status === "ok" && fetchedMonth.snapshot) {
                 months.push(fetchedMonth.snapshot);
@@ -1444,7 +1470,9 @@ export async function runCli(argv, deps = {}) {
       name: "service_health",
       status: health.running ? "ok" : "warn",
       code: health.running ? "OK" : "SERVICE_UNREACHABLE",
-      message: health.running ? `Service healthy on port ${health.port}.` : health.error,
+      message: health.running
+        ? `Service healthy on port ${health.port}${health.version ? ` (v${health.version})` : ""}.`
+        : health.error,
     });
 
     if (platformTrustOk) {

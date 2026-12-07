@@ -111,6 +111,94 @@ describe("sync-engine", () => {
     });
   });
 
+  it("pins pull reads to the listed commit and preserves last-good when no commit is pinnable", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const peer = "aaaaaaaaaaaaaaaa";
+      const snapshot = buildMonthlySnapshot({
+        deviceId: peer,
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "p1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 40,
+          out: 20,
+          cost: 0.005,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({
+        deviceId: peer,
+        displayName: "Pinned peer",
+        snapshots: [snapshot],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      });
+      const commitSha = "a".repeat(40);
+      let listing = { authoritative: true, emptyRepo: false, deviceIds: [] };
+      const calls = [];
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-12-06T00:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async () => ({ ...listing, target }),
+          fetchDeviceManifest: async (deviceId, options) => {
+            calls.push({ kind: "manifest", deviceId, options });
+            return { status: "ok", manifest, etag: '"pinned"' };
+          },
+          fetchDeviceMonth: async (deviceId, month, options) => {
+            calls.push({ kind: "month", deviceId, month, options });
+            return { status: "ok", snapshot };
+          },
+        })),
+      });
+
+      const firstPull = await engine.pullRemote();
+      assert.equal(firstPull.ok, true);
+      const unpinnedState = JSON.parse(await fs.readFile(path.join(dataDir, "state.json"), "utf8"));
+      assert.equal(Object.values(unpinnedState.remoteTargets)[0].authoritative, undefined);
+
+      listing = { ...listing, headCommitSha: commitSha, deviceIds: [peer] };
+      const pinnedPull = await engine.pullRemote();
+      assert.equal(pinnedPull.ok, true);
+      const manifestCall = calls.find((call) => call.kind === "manifest");
+      const monthCall = calls.find((call) => call.kind === "month");
+      assert.equal(manifestCall.options.ref, commitSha);
+      assert.equal(manifestCall.options.verified.repo, "owner/stub-repo");
+      assert.equal(monthCall.options.ref, commitSha);
+      assert.equal(monthCall.options.verified.repo, "owner/stub-repo");
+      assert.equal(monthCall.options.expectedSha256, manifest.months["2026-10"].sha256);
+
+      // An authoritative-shaped listing without a usable commit SHA must not
+      // prune previously verified devices.
+      listing = { authoritative: true, emptyRepo: false, headCommitSha: undefined, deviceIds: [] };
+      const unpinnedPull = await engine.pullRemote();
+      assert.equal(unpinnedPull.ok, true);
+      assert.deepEqual(unpinnedPull.prunedDevices, []);
+      const retainedSummary = await engine.getSummary({ range: "all" });
+      assert.equal(retainedSummary.devices.some((device) => device.deviceId === peer), true);
+
+      // A branch name is not a commit SHA; reads fall back to the branch ref.
+      calls.length = 0;
+      listing = { authoritative: false, emptyRepo: false, headCommitSha: "work", deviceIds: [peer] };
+      const branchPull = await engine.pullRemote();
+      assert.equal(branchPull.ok, true);
+      const branchManifestCall = calls.find((call) => call.kind === "manifest");
+      assert.equal(branchManifestCall.options.ref, undefined);
+      assert.deepEqual(branchPull.prunedDevices, []);
+    });
+  });
+
   it("preserves scheduled publishing after dashboard pulls and refreshes a newly selected relay", async () => {
     await withTempDir(async (dataDir) => {
       let clock = Date.parse("2026-11-28T00:00:00Z");
