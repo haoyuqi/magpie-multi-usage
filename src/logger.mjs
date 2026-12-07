@@ -70,6 +70,7 @@ const RESERVED_PLUGIN_ENTRIES = Object.freeze([
   "state.json",
   ".config.lock",
   ".sync.lock",
+  ".pull.lock",
   ".push.lock",
   "local-row-index.json",
   "local-months",

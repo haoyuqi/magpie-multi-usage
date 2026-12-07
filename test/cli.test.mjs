@@ -17,6 +17,7 @@ import {
 import { CliError, parseCliArgs, runCli, sanitizeCliOutput } from "../src/cli.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 import { makeTempDir } from "./helpers/temp-dir.mjs";
+import { buildConfigScopeKey } from "../src/sync-engine.mjs";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -562,7 +563,8 @@ describe("CLI subcommands: sync and summary", () => {
 
       // pull-only --if-stale skipped when fresh
       const freshTs = "2026-12-05T23:59:00Z";
-      await fs.writeFile(stateFile, JSON.stringify({ lastPullAt: freshTs, lastPullAttemptAt: freshTs }), { mode: 0o600 });
+      const scope = buildConfigScopeKey(await loadConfig(envSetup.dataDir));
+      await fs.writeFile(stateFile, JSON.stringify({ pullActivityByScope: { [scope]: freshTs } }), { mode: 0o600 });
       calls.length = 0;
       const pullSkipped = await runCaptured([...base, "sync", "--pull-only", "--if-stale"], {
         homeDir: envSetup.homeDir,
@@ -580,8 +582,17 @@ describe("CLI subcommands: sync and summary", () => {
         createSyncEngineImpl: makeStubEngine,
       });
       assert.equal(pullDue.exitCode, 0);
-      assert.deepEqual(calls[0], ["pullRemote", { automatic: true }]);
+      assert.deepEqual(calls[0], ["pullRemote", { automatic: true, ifStale: true }]);
 
+      fakeResponses.pull = { ok: true, skipped: true, reason: "fresh" };
+      const pullRefreshedWhileWaiting = await runCaptured([...base, "sync", "--pull-only", "--if-stale"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: makeStubEngine,
+      });
+      assert.equal(pullRefreshedWhileWaiting.exitCode, 0);
+      assert.match(pullRefreshedWhileWaiting.stdout, /Pull skipped \(fresh\)/);
+
+      fakeResponses.pull = { ok: true, updatedDevices: 1 };
       const pullOk = await runCaptured([...base, "sync", "--pull-only"], {
         homeDir: envSetup.homeDir,
         createSyncEngineImpl: makeStubEngine,

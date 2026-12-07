@@ -400,16 +400,16 @@ function parseLockMetadata(rawText) {
     const acquiredAt = typeof parsed.acquiredAt === "number"
       ? parsed.acquiredAt
       : Date.parse(parsed.acquiredAt);
+    const legacy = !Object.hasOwn(parsed, "nonce") && typeof parsed.acquiredAt === "string";
     if (
       !Number.isInteger(parsed.pid)
       || parsed.pid <= 0
-      || typeof parsed.nonce !== "string"
-      || !parsed.nonce
+      || (!legacy && (typeof parsed.nonce !== "string" || !parsed.nonce))
       || !Number.isFinite(acquiredAt)
     ) {
       return null;
     }
-    return { pid: parsed.pid, nonce: parsed.nonce, acquiredAt };
+    return { pid: parsed.pid, nonce: legacy ? null : parsed.nonce, acquiredAt };
   } catch {
     return null;
   }
@@ -428,7 +428,7 @@ async function readLockHandleNonBlocking(lockPath, { platform, openImpl = fs.ope
     if (st.nlink === 2) {
       const raw = await handle.readFile("utf8");
       const meta = parseLockMetadata(raw);
-      if (!meta) {
+      if (!meta?.nonce) {
         return { valid: false, st, meta: null };
       }
       const matchedTmp = `${lockPath}.tmp.${meta.pid}.${meta.nonce}`;
@@ -459,7 +459,7 @@ async function tryReclaimDeadRealLock(lockPath, { now, staleMs, platform, killIm
     return;
   }
 
-  const reclaimPath = `${lockPath}.reclaim.${meta.nonce}`;
+  const reclaimPath = `${lockPath}.reclaim.${meta.nonce ?? "legacy"}`;
   let reclaimHandle;
   try {
     reclaimHandle = await fs.open(reclaimPath, "wx", 0o600);
@@ -482,6 +482,8 @@ async function tryReclaimDeadRealLock(lockPath, { now, staleMs, platform, killIm
       && recheck.st.dev === st.dev
       && recheck.st.ino === st.ino
       && recheck.meta?.nonce === meta.nonce
+      && recheck.meta.pid === meta.pid
+      && recheck.meta.acquiredAt === meta.acquiredAt
     ) {
       if (leftoverTmp) {
         await fs.unlink(leftoverTmp).catch(ignoreError);

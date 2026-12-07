@@ -663,6 +663,22 @@ describe("atomic-fs", () => {
     });
   });
 
+  it("reclaims stale v0.4.0 locks only when their holder is confirmed dead", async () => {
+    await withTempDir(async (dir) => {
+      const lockPath = path.join(dir, ".sync.lock");
+      const payload = JSON.stringify({ pid: 12345, acquiredAt: "2026-11-28T00:00:00.000Z" });
+      await fs.writeFile(lockPath, payload, { mode: 0o600 });
+      const options = { timeoutMs: 20, pollMs: 5, staleMs: 1 };
+      const reportDead = () => {
+        throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+      };
+      await assert.rejects(() => withFileLock(lockPath, assert.fail, { ...options, kill: () => {} }), { code: "LOCK_TIMEOUT" });
+      assert.equal(await fs.readFile(lockPath, "utf8"), payload);
+      assert.equal(await withFileLock(lockPath, () => "acquired", { ...options, timeoutMs: 1000, kill: reportDead }), "acquired");
+      assert.deepEqual(await fs.readdir(dir), []);
+    });
+  });
+
   it("reclaims confirmed-dead real lock files with nlink=2 recovery, skips corrupt locks, and supports EXDEV fallback", async () => {
     await withTempDir(async (dir) => {
       let nowMs = 1_000_000;

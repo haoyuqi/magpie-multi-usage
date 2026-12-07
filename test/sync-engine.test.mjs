@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import {
+  buildConfigScopeKey,
   createSyncEngine,
   getAutoPullDecision,
   getSharedSyncEngine,
@@ -57,6 +58,104 @@ function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revis
 }
 
 describe("sync-engine", () => {
+  it("serializes independent pulls before listing so an older pull cannot prune a restored device", async () => {
+    await withTempDir(async (dataDir) => {
+      const peer = "2222222222222222";
+      const target = { repo: "owner/relay", repoId: 1, branch: "main", prefix: "devices" };
+      const firstListed = Promise.withResolvers();
+      const releaseFirst = Promise.withResolvers();
+      const secondReady = Promise.withResolvers();
+      const order = [];
+      const makeEngine = (older) => createSyncEngine({
+        dataDir,
+        magpieConfigDir: path.join(dataDir, "magpie"),
+        env: { MAGPIE_MULTI_USAGE_GITHUB_TOKEN: "fixture_token" },
+        storeFactory: () => ({
+          async listAuthoritativeDeviceIds() {
+            order.push(older ? "older" : "newer");
+            if (older) {
+              firstListed.resolve();
+              await releaseFirst.promise;
+            }
+            return { target, authoritative: true, deviceIds: older ? [] : [peer] };
+          },
+          async fetchDeviceManifest() {
+            return { status: "ok", manifest: buildDeviceManifest({ deviceId: peer }), etag: '"fixture"' };
+          },
+        }),
+      });
+      await saveConfig(dataDir, { repo: target.repo });
+      const older = makeEngine(true);
+      const newer = makeEngine(false);
+      const first = older.pullRemote();
+      await firstListed.promise;
+      const originalLink = fs.link;
+      fs.link = async (source, destination) => {
+        if (destination === getConfigPaths(dataDir).pullLockFile) {
+          secondReady.resolve();
+        }
+        return originalLink(source, destination);
+      };
+      const second = newer.pullRemote();
+      try {
+        await Promise.race([secondReady.promise, second]);
+        assert.deepEqual(order, ["older"]);
+      } finally {
+        fs.link = originalLink;
+        releaseFirst.resolve();
+        await Promise.all([first, second]);
+      }
+      assert.deepEqual(order, ["older", "newer"]);
+      const { remoteDevices } = await newer.inspectState();
+      assert.equal(remoteDevices.find(({ deviceId }) => deviceId === peer)?.verified, true);
+    });
+  });
+
+  it("preserves scheduled publishing after dashboard pulls and refreshes a newly selected relay", async () => {
+    await withTempDir(async (dataDir) => {
+      let clock = Date.parse("2026-11-28T00:00:00Z");
+      const pulls = [];
+      const publishChecks = [];
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: path.join(dataDir, "magpie"),
+        env: { MAGPIE_MULTI_USAGE_GITHUB_TOKEN: "fixture_token" },
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        now: () => clock,
+        fetchImpl: async () => Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false }),
+        storeFactory: ({ repo, prefix }) => ({
+          async listDeviceIds() {
+            pulls.push(repo);
+            return { target: { repo, repoId: repo, branch: "main", prefix }, deviceIds: [] };
+          },
+          async verifyPrivateRepo() {
+            publishChecks.push(repo);
+            throw new Error("Fixture upload failure");
+          },
+        }),
+      });
+      const refresh = () => engine.refresh({ push: false, pull: false, pullIfStale: true });
+      await saveConfig(dataDir, { repo: "owner/first" });
+      await engine.runScheduledSync();
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        clock += 180_000;
+        assert.equal((await refresh()).pull.skipped, false);
+        await engine.runScheduledSync();
+      }
+      assert.deepEqual(pulls, Array(3).fill("owner/first"));
+      assert.deepEqual(publishChecks, Array(3).fill("owner/first"));
+      await saveConfig(dataDir, { repo: "owner/second" });
+      assert.equal((await refresh()).pull.skipped, false);
+      assert.equal((await refresh()).pull.reason, "fresh");
+      assert.equal(pulls.at(-1), "owner/second");
+      const automatic = engine.pullRemote({ automatic: true, ifStale: true });
+      const explicit = engine.pullRemote();
+      assert.equal((await automatic).reason, "fresh");
+      assert.equal((await explicit).skipped, false);
+      assert.deepEqual(pulls.slice(3), ["owner/second", "owner/second"]);
+    });
+  });
+
   it("keeps the periodic pull cadence under gateway traffic and serializes explicit sync after it", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");
@@ -2153,10 +2252,12 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       { due: true, reason: "never_pulled" },
     );
     const t0 = Date.parse("2026-11-28T03:00:00.000Z");
+    const scope = buildConfigScopeKey({ repo: "owner/repo" });
+    const freshState = { pullActivityByScope: { [scope]: new Date(t0).toISOString() } };
     assert.deepEqual(
       getAutoPullDecision({
         config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
-        state: { lastPullAt: new Date(t0).toISOString() },
+        state: freshState,
         nowMs: t0 + 60_000,
       }),
       { due: false, reason: "fresh" },
@@ -2164,7 +2265,7 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
     assert.deepEqual(
       getAutoPullDecision({
         config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
-        state: { lastPullAttemptAt: new Date(t0).toISOString() },
+        state: freshState,
         nowMs: t0 + 179_999,
       }),
       { due: false, reason: "fresh" },
@@ -2172,7 +2273,7 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
     assert.deepEqual(
       getAutoPullDecision({
         config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
-        state: { lastPullAt: new Date(t0).toISOString() },
+        state: freshState,
         nowMs: t0 + 180_000,
       }),
       { due: true, reason: "stale" },
@@ -2180,7 +2281,7 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
     assert.deepEqual(
       getAutoPullDecision({
         config: { repo: "owner/repo", autoSyncIntervalMin: 3 },
-        state: { lastPullAt: new Date(t0).toISOString() },
+        state: freshState,
         nowMs: t0 - 1_000,
       }),
       { due: true, reason: "stale" },
