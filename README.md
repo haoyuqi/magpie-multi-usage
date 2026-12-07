@@ -61,7 +61,7 @@ magpie-multi-usage sync --if-stale
 magpie-multi-usage doctor --strict
 ```
 
-Diagnostic logging (`<dataDir>/logs/plugin.jsonl`) is **off** by default and can be toggled in **Settings → General → Logging** or via `magpie-multi-usage config set logLevel info` and inspected with `magpie-multi-usage logs`. See the **[Headless CLI Reference](docs/cli.md)** for full commands, flags, exit codes, and `--json` contracts.
+Diagnostic logging (`<dataDir>/logs/plugin.jsonl`) is **off** by default and can be toggled in **Settings → General → Logging** or via `magpie-multi-usage config set logLevel info` and inspected with `magpie-multi-usage logs`. `logs --follow` reads incrementally without replaying older history, and Settings keeps the dialog open with a reason when log retention is deferred. See the **[Headless CLI Reference](docs/cli.md)** for full commands, flags, exit codes, and `--json` contracts.
 
 Each `config set` command saves only the setting you specify. Other settings can still inherit their values from Magpie plugin options.
 

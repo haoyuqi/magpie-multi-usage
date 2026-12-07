@@ -788,7 +788,13 @@ describe("structured logger module", () => {
         } finally {
           await fs.chmod(logPaths.logsDir, 0o700);
         }
-        await logger.reloadConfig();
+        // With config.json mtime unchanged, the cached target failure retries after the poll throttle.
+        const writtenBeforeTargetRecovery = logger.getStats().writtenCount;
+        clockMs += 3000;
+        logger.info("server.ready", { port: 18792 });
+        await logger.flush();
+        assert.equal(logger.getStats().logDisabledReason, null);
+        assert.ok(logger.getStats().writtenCount > writtenBeforeTargetRecovery);
       }
 
       // Contended .owner mismatch occurring while enforceLogRetention waits on .log.lock is detected inside lock.
@@ -825,6 +831,145 @@ describe("structured logger module", () => {
       }
       assert.ok(logger.getStats().droppedCount > beforeDropped);
       await logger.flush();
+    });
+  });
+
+  it("retries log reads across rotation, appends, and truncation without duplicate or omitted entries", async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const magpieDir = path.join(homeDir, ".config", "magpie");
+      const dataDir = path.join(dir, "data");
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      const logPaths = getConfigPaths(dataDir);
+      await fs.mkdir(logPaths.logsDir, { recursive: true, mode: 0o700 });
+      const lineFor = (port) => `${JSON.stringify({
+        ts: "2026-12-06T00:00:00.000Z",
+        level: "info",
+        pid: process.pid,
+        component: "server",
+        event: "server.ready",
+        msg: "x",
+        meta: { port },
+      })}\n`;
+      const options = { dataDir, magpieConfigDir: magpieDir, env: {}, homeDir };
+
+      // Rotation between reading the active file and its archive retries to one consistent snapshot.
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(1) + lineFor(2), { mode: 0o600 });
+      await fs.writeFile(`${logPaths.defaultLogFile}.1`, lineFor(3), { mode: 0o600 });
+      let rotated = false;
+      const rotatedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (rotated || attempt !== 1 || filePath !== logPaths.defaultLogFile) {
+            return;
+          }
+          rotated = true;
+          await fs.rename(`${logPaths.defaultLogFile}.1`, `${logPaths.defaultLogFile}.2`);
+          await fs.rename(logPaths.defaultLogFile, `${logPaths.defaultLogFile}.1`);
+          await fs.writeFile(logPaths.defaultLogFile, lineFor(4), { mode: 0o600 });
+        },
+      });
+      assert.equal(rotated, true);
+      assert.equal(rotatedRead.unstable, undefined);
+      assert.deepEqual(
+        rotatedRead.entries.map((entry) => entry.meta.port).sort((a, b) => a - b),
+        [1, 2, 3, 4],
+      );
+
+      // A same-inode append during the read is stable and is picked up by the next read.
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(5), { mode: 0o600 });
+      for (const name of [".1", ".2"]) {
+        await fs.unlink(`${logPaths.defaultLogFile}${name}`).catch(() => {});
+      }
+      const appendedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (attempt === 1 && filePath === logPaths.defaultLogFile) {
+            await fs.appendFile(logPaths.defaultLogFile, lineFor(6), "utf8");
+          }
+        },
+      });
+      assert.equal(appendedRead.unstable, undefined);
+      assert.deepEqual(appendedRead.entries.map((entry) => entry.meta.port), [5]);
+
+      // An in-place shrink/truncate is unstable; the bounded retry returns the empty post-truncate snapshot.
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(7) + lineFor(8), { mode: 0o600 });
+      const shrunkRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (attempt === 1 && filePath === logPaths.defaultLogFile) {
+            await fs.writeFile(logPaths.defaultLogFile, "", { mode: 0o600 });
+          }
+        },
+      });
+      assert.equal(shrunkRead.unstable, undefined);
+      assert.deepEqual(shrunkRead.entries, []);
+
+      // Continuous rotation exhausts the retry budget and reports an explicit unstable empty read.
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(9), { mode: 0o600 });
+      let rotationAttempts = 0;
+      const exhaustedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath }) => {
+          if (filePath !== logPaths.defaultLogFile) {
+            return;
+          }
+          rotationAttempts += 1;
+          await fs.rename(logPaths.defaultLogFile, `${logPaths.defaultLogFile}.1`);
+          await fs.writeFile(logPaths.defaultLogFile, lineFor(10 + rotationAttempts), { mode: 0o600 });
+        },
+      });
+      assert.equal(rotationAttempts, 3);
+      assert.equal(exhaustedRead.unstable, true);
+      assert.deepEqual(exhaustedRead.entries, []);
+      assert.equal(exhaustedRead.truncated, true);
+
+      // An archive pruned between candidate enumeration and its read retries cleanly.
+      await fs.rm(`${logPaths.defaultLogFile}.1`, { force: true });
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(20), { mode: 0o600 });
+      await fs.writeFile(`${logPaths.defaultLogFile}.1`, lineFor(21), { mode: 0o600 });
+      const prunedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (attempt === 1 && filePath === logPaths.defaultLogFile) {
+            await fs.unlink(`${logPaths.defaultLogFile}.1`);
+          }
+        },
+      });
+      assert.equal(prunedRead.unstable, undefined);
+      assert.deepEqual(prunedRead.entries.map((entry) => entry.meta.port), [20]);
+
+      // An active file that appears after enumeration invalidates the snapshot and retries.
+      await fs.rm(logPaths.defaultLogFile, { force: true });
+      await fs.writeFile(`${logPaths.defaultLogFile}.1`, lineFor(30), { mode: 0o600 });
+      const appearedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (attempt === 1 && filePath === `${logPaths.defaultLogFile}.1`) {
+            await fs.writeFile(logPaths.defaultLogFile, lineFor(31), { mode: 0o600 });
+          }
+        },
+      });
+      assert.equal(appearedRead.unstable, undefined);
+      assert.deepEqual(appearedRead.entries.map((entry) => entry.meta.port).sort((a, b) => a - b), [30, 31]);
+
+      // An archive changed or removed after it was read invalidates the snapshot and retries.
+      await fs.writeFile(logPaths.defaultLogFile, lineFor(40), { mode: 0o600 });
+      await fs.writeFile(`${logPaths.defaultLogFile}.1`, lineFor(41), { mode: 0o600 });
+      const archiveChangedRead = await readLogEntries({
+        ...options,
+        afterFileRead: async ({ filePath, attempt }) => {
+          if (attempt === 1 && filePath === `${logPaths.defaultLogFile}.1`) {
+            await fs.appendFile(`${logPaths.defaultLogFile}.1`, lineFor(42), "utf8");
+          }
+        },
+      });
+      assert.equal(archiveChangedRead.unstable, undefined);
+      assert.deepEqual(
+        archiveChangedRead.entries.map((entry) => entry.meta.port).sort((a, b) => a - b),
+        [40, 41, 42],
+      );
     });
   });
 });

@@ -64,6 +64,8 @@ Expand **Logging** at the bottom of **Settings → General** to capture redacted
 | **Retained files** | `logMaxFiles` | `3` | Total log files retained including the active file and `.1..N` archives (`1`, `3`, `5`, or `10`). Disabled live when effective logging is off. |
 | **Log file path** | *(read-only)* | `<dataDir>/logs/plugin.jsonl` | Active validated log target (displays **Disabled** if an override path is unsafe or conflicting), with **View recent logs** and **Clear logs** actions. |
 
+**Clear logs** invalidates any running preview request and disables **View recent logs** until the clear finishes. If rotation keeps the preview from obtaining a consistent read, Settings asks you to retry. If settings are saved but log retention is deferred, the dialog stays open and shows the reason.
+
 ### Sync Repository
 
 | UI Field | Config Key | Default | Description |

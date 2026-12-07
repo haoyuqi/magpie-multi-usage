@@ -236,6 +236,8 @@ magpie-multi-usage logs --clear
 - `--limit <1-500>` 默认为 `200`；`--level` 支持 `error`、`warn`、`info`、`debug`（传入 `off` 返回退出码 `2`）。
 - `--clear` 不能与 `--follow`、`--raw`、`--limit` 或 `--level` 同时使用（退出码 `2`）。
 - 只读的 `logs` 查询不会新建缺失的日志目录，也不会写入 `cli.command` 日志条目。
+- `--follow` 使用与每次轮询相同的 500 条有界窗口建立位置，并且只显示该窗口中请求的 `--limit` 尾部，因此较小的 `--limit` 不会重放更早的历史。已被保留窗口淘汰、被轮转或 `--clear` 移除的事件可能不再报告；follow 不承诺超出该边界的完整覆盖。
+- 读取期间若发生活动文件轮转、替换或截断，会在既定的扫描/响应预算内重试。若所有有界尝试仍不稳定，`logs --json` 返回空的 `entries`、`truncated: true` 与 `unstable: true`；follow 会保留上一次位置并等待下一次稳定轮询，而不是重放历史。若初始种子读取本身不稳定，则第一次稳定轮询会成为种子，并只显示请求的尾部。
 - [自定义日志路径](configuration.zh-CN.md#环境变量)中已有活动日志或带数字编号的归档时，须有匹配的归属标记。若无法验证归属，`logs` 会报告 `LOG_TARGET_OWNER_CONFLICT` 并保留原文件。
 
 ## 4. 常见无头场景工作流

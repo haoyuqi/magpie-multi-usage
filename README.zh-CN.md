@@ -61,7 +61,7 @@ magpie-multi-usage sync --if-stale
 magpie-multi-usage doctor --strict
 ```
 
-结构化诊断日志（`<dataDir>/logs/plugin.jsonl`）默认关闭，可在 **设置 → 常规 → 日志记录** 开启，或执行 `magpie-multi-usage config set logLevel info` 后通过 `magpie-multi-usage logs` 查看。完整命令、参数、`--json` 输出格式与退出码请参阅 **[无头命令行（CLI）指南](docs/cli.zh-CN.md)**。
+结构化诊断日志（`<dataDir>/logs/plugin.jsonl`）默认关闭，可在 **设置 → 常规 → 日志记录** 开启，或执行 `magpie-multi-usage config set logLevel info` 后通过 `magpie-multi-usage logs` 查看。`logs --follow` 以增量方式读取且不会重放旧历史；日志保留策略延迟应用时，设置对话框会保持打开并显示原因。完整命令、参数、`--json` 输出格式与退出码请参阅 **[无头命令行（CLI）指南](docs/cli.zh-CN.md)**。
 
 每次执行 `config set` 只保存指定项，其余配置仍可继承 Magpie 插件选项。
 

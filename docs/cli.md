@@ -236,6 +236,8 @@ Notes:
 - `--limit <1-500>` defaults to `200`; `--level` accepts `error`, `warn`, `info`, or `debug` (passing `off` exits `2`).
 - `--clear` cannot be combined with `--follow`, `--raw`, `--limit`, or `--level` (exits `2`).
 - Read-only `logs` invocations never create missing log directories or emit `cli.command` entries.
+- `--follow` seeds its position from the same bounded 500-entry window used by every poll and prints only the requested `--limit` tail of that window, so a narrower `--limit` never replays older history. Events already outside the retained window, or removed by rotation or `--clear`, may not be reported; follow does not claim a stronger guarantee.
+- A read that overlaps rotation, replacement, or truncation retries within fixed scan/response budgets. If every bounded attempt remains unstable, `logs --json` reports empty `entries`, `truncated: true`, and `unstable: true`; follow keeps its previous position and waits for the next stable poll instead of replaying history. If the initial seed itself stays unstable, the first stable poll becomes the seed and prints only the requested tail.
 - For a [custom log path](configuration.md#environment-variables), an existing active file or numbered archive requires a matching owner marker. If ownership cannot be verified, `logs` reports `LOG_TARGET_OWNER_CONFLICT` and leaves the files intact.
 
 ## 4. Common headless workflows
