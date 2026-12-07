@@ -1665,10 +1665,25 @@ describe("real dashboard page controller (offline)", () => {
     };
     let expireLogs = false;
     let bootDone = false;
+    let refreshCount = 0;
+    let deferRetention = false;
+    let holdNextLogsRead = false;
+    let resolveHeldLogs = null;
+    let holdNextConfigSave = false;
+    let resolveHeldSave = null;
 
     const fetchImpl = async (input, init = {}) => {
       const url = String(input);
       if (url.startsWith("./api/config")) {
+        if (init.method === "POST" && holdNextConfigSave) {
+          holdNextConfigSave = false;
+          return new Promise((resolve) => {
+            resolveHeldSave = resolve;
+          });
+        }
+        if (init.method === "POST" && deferRetention) {
+          return response({ ...storedConfig, retentionApplied: false, retentionDeferredReason: "LOCK_TIMEOUT" });
+        }
         return response(storedConfig);
       }
       if (url.startsWith("./api/summary")) {
@@ -1676,6 +1691,7 @@ describe("real dashboard page controller (offline)", () => {
       }
       if (url.startsWith("./api/refresh")) {
         bootDone = true;
+        refreshCount += 1;
         return response({ summary: makeSummary("7d"), local: { ok: true }, push: { ok: true, skipped: true }, pull: { ok: true, skipped: true } });
       }
       if (url.startsWith("./api/logs/clear")) {
@@ -1687,6 +1703,12 @@ describe("real dashboard page controller (offline)", () => {
       if (url.startsWith("./api/logs")) {
         if (expireLogs) {
           return errorResponse(401, { error: "Session expired after restart.", code: "SESSION_EXPIRED" });
+        }
+        if (holdNextLogsRead) {
+          holdNextLogsRead = false;
+          return new Promise((resolve) => {
+            resolveHeldLogs = resolve;
+          });
         }
         return response({
           ok: true,
@@ -1745,6 +1767,60 @@ describe("real dashboard page controller (offline)", () => {
           message: "clear logs feedback did not render",
         });
         assert.equal(previewEl.textContent, "No log entries yet.");
+
+        // A View held open before Clear must not repopulate stale data after Clear succeeds.
+        holdNextLogsRead = true;
+        fireEvent(viewLogsBtn, "click");
+        await settleUntil(() => resolveHeldLogs !== null, {
+          message: "held View request was not started",
+        });
+        fireEvent(clearLogsBtn, "click");
+        await settleUntil(() => !clearLogsBtn.disabled && feedbackEl.textContent.includes("Logs cleared."), {
+          message: "clear logs did not finish during held View",
+        });
+        resolveHeldLogs(response({
+          ok: true,
+          entries: [
+            { ts: "2026-12-06T00:00:00.000Z", level: "info", component: "server", event: "server.ready", msg: "stale", meta: { port: 18792 } },
+          ],
+        }));
+        resolveHeldLogs = null;
+        await settleUntil(() => !viewLogsBtn.disabled && viewLogsBtn.textContent === "View recent logs", {
+          message: "held View request did not settle",
+        });
+        assert.equal(previewEl.textContent, "No log entries yet.");
+
+        // Deferred retention is surfaced and keeps Settings open.
+        deferRetention = true;
+        fireEvent(document.getElementById("save-cfg-btn"), "click");
+        await settleUntil(() => feedbackEl.textContent.includes("LOCK_TIMEOUT"), {
+          message: "deferred retention feedback did not render",
+        });
+        assert.ok(feedbackEl.textContent.includes("log retention was deferred"));
+        assert.equal(document.getElementById("settings-drawer").classList.contains("hidden"), false);
+
+        // A save that resolves after the drawer closed and reopened must not leak feedback or close the new session.
+        const saveBtn = document.getElementById("save-cfg-btn");
+        holdNextConfigSave = true;
+        fireEvent(saveBtn, "click");
+        await settleUntil(() => resolveHeldSave !== null, {
+          message: "held save request did not start",
+        });
+        fireEvent(document.getElementById("drawer-close"), "click");
+        assert.equal(document.getElementById("settings-drawer").classList.contains("hidden"), true);
+        fireEvent(document.getElementById("settings-btn"), "click");
+        await settleUntil(() => !document.getElementById("settings-form").hasAttribute("inert"), {
+          message: "settings drawer did not reopen",
+        });
+        assert.equal(saveBtn.disabled, true, "reopening must not allow a concurrent save");
+        const refreshesBeforeHeldSave = refreshCount;
+        resolveHeldSave(response(storedConfig));
+        resolveHeldSave = null;
+        await settleUntil(() => refreshCount === refreshesBeforeHeldSave + 1 && !saveBtn.disabled, {
+          message: "stale save did not reach its refresh",
+        });
+        assert.equal(feedbackEl.textContent, "");
+        assert.equal(document.getElementById("settings-drawer").classList.contains("hidden"), false);
 
         // 401 SESSION_EXPIRED on View/Clear logs preserves drawer & never reloads.
         expireLogs = true;

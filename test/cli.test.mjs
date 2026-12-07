@@ -14,7 +14,7 @@ import {
   saveConfig,
   saveGitHubToken,
 } from "../src/config.mjs";
-import { CliError, parseCliArgs, runCli, sanitizeCliOutput } from "../src/cli.mjs";
+import { CliError, findFollowDeltaStart, parseCliArgs, runCli, sanitizeCliOutput } from "../src/cli.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 import { makeTempDir } from "./helpers/temp-dir.mjs";
 import { buildConfigScopeKey } from "../src/sync-engine.mjs";
@@ -143,6 +143,16 @@ describe("CLI utilities and argument parsing", () => {
     assert.throws(() => parseCliArgs(["--strict"]), (err) => (
       err instanceof CliError && err.exitCode === 2 && err.code === "INVALID_OPTION"
     ));
+  });
+
+  it("anchors follow deltas across equal, truncated, and missing overlaps", () => {
+    assert.equal(findFollowDeltaStart([], ["a"]), 0);
+    assert.equal(findFollowDeltaStart(["a", "b"], ["a", "b", "c"]), 2);
+    assert.equal(findFollowDeltaStart(["x", "a", "b"], ["a", "b", "c"]), 2);
+    assert.equal(findFollowDeltaStart(["a", "b", "c"], ["x", "b", "c", "d"]), 3);
+    assert.equal(findFollowDeltaStart(["a", "b"], ["c", "a", "b"]), 3);
+    assert.equal(findFollowDeltaStart(["a", "b", "c"], ["z", "a", "b", "c", "x", "b"]), 4);
+    assert.equal(findFollowDeltaStart(["a"], ["b"]), 0);
   });
 
   it("prints help and real package.json version cleanly across text and JSON modes", async () => {
@@ -1821,6 +1831,52 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       });
       assert.equal(followNoSignal.exitCode, 0);
 
+      // Seed more entries than the requested --limit; the first wide poll must not replay history.
+      const followLogFile = getConfigPaths(envSetup.dataDir).defaultLogFile;
+      const seededLines = Array.from({ length: 300 }, (_, i) => `${JSON.stringify({
+        ts: "2026-12-06T00:00:00.000Z",
+        level: "info",
+        pid: process.pid,
+        component: "server",
+        event: "server.ready",
+        msg: "x",
+        meta: { port: i + 1 },
+      })}\n`).join("");
+      await fs.appendFile(followLogFile, seededLines, "utf8");
+      const narrowFollow = await runCaptured([...base, "logs", "--follow", "--json", "--limit", "5"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 1,
+        sleep: async () => {},
+      });
+      assert.equal(narrowFollow.exitCode, 0);
+      assert.equal(narrowFollow.stdout.trim().split("\n").length, 5);
+      assert.equal(JSON.parse(narrowFollow.stdout.trim().split("\n").at(-1)).meta.port, 300);
+
+      // Rotation between ticks keeps the anchor and emits only the new entry.
+      const rotatedFollow = await runCaptured([...base, "logs", "--follow", "--json", "--limit", "5"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 1,
+        sleep: async () => {
+          await fs.rm(`${followLogFile}.1`, { force: true });
+          await fs.rename(followLogFile, `${followLogFile}.1`);
+          await fs.writeFile(followLogFile, `${JSON.stringify({
+            ts: "2026-12-06T00:00:01.000Z",
+            level: "info",
+            pid: process.pid,
+            component: "server",
+            event: "server.ready",
+            msg: "x",
+            meta: { port: 4242 },
+          })}\n`, { mode: 0o600 });
+        },
+      });
+      assert.equal(rotatedFollow.exitCode, 0);
+      const rotatedLines = rotatedFollow.stdout.trim().split("\n");
+      assert.equal(rotatedLines.length, 6);
+      assert.equal(JSON.parse(rotatedLines.at(-1)).meta.port, 4242);
+
       // Overlap mismatch in --follow when logs are cleared & rewritten between ticks
       let mismatchTick = 0;
       const followMismatch = await runCaptured([...base, "logs", "--follow", "--json"], {
@@ -1859,6 +1915,86 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       });
       assert.equal(disabledHuman.exitCode, 0);
       assert.ok(disabledHuman.stdout.includes("Logging disabled (INVALID_LOG_FILE_ENV)."));
+    });
+  });
+
+  it("keeps the follow anchor across unstable polls and seeds after an unstable initial read", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withMagpieId: "1111111111111111" });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+      const entry = (port) => ({
+        ts: "2026-12-06T00:00:00.000Z",
+        level: "info",
+        pid: process.pid,
+        component: "server",
+        event: "server.ready",
+        msg: "x",
+        meta: { port },
+      });
+      const stable = (entries) => ({
+        ok: true,
+        entries,
+        truncated: false,
+        skippedInvalid: 0,
+        logFilePath: getConfigPaths(envSetup.dataDir).defaultLogFile,
+        logDisabledReason: null,
+      });
+      const unstable = {
+        ok: true,
+        entries: [],
+        truncated: true,
+        skippedInvalid: 0,
+        logFilePath: getConfigPaths(envSetup.dataDir).defaultLogFile,
+        logDisabledReason: null,
+        unstable: true,
+      };
+
+      const unstableRead = await runCaptured([...base, "logs"], {
+        readLogEntries: async () => unstable,
+      });
+      assert.match(unstableRead.stdout, /Log files changed during the read/);
+      const unstableRaw = await runCaptured([...base, "logs", "--raw"], {
+        readLogEntries: async () => unstable,
+      });
+      assert.equal(unstableRaw.stdout, "");
+
+      // An unstable poll after a stable seed must not reset the anchor or replay history.
+      const stableSeedReads = [stable([entry(1), entry(2), entry(3)]), unstable, stable([entry(1), entry(2), entry(3), entry(4)])];
+      let stableSeedCall = 0;
+      const stableSeedFollow = await runCaptured([...base, "logs", "--follow", "--json", "--limit", "2"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 2,
+        sleep: async () => {},
+        readLogEntries: async () => {
+          const result = stableSeedReads[Math.min(stableSeedCall, stableSeedReads.length - 1)];
+          stableSeedCall += 1;
+          return result;
+        },
+      });
+      assert.equal(stableSeedFollow.exitCode, 0);
+      assert.equal(stableSeedCall, 3);
+      const stableSeedPorts = stableSeedFollow.stdout.trim().split("\n").map((line) => JSON.parse(line).meta.port);
+      assert.deepEqual(stableSeedPorts, [2, 3, 4]);
+
+      // If the initial bounded seed stays unstable, the first stable poll becomes the seed.
+      const unstableSeedReads = [unstable, stable([entry(1), entry(2), entry(3)]), stable([entry(1), entry(2), entry(3), entry(4)])];
+      let unstableSeedCall = 0;
+      const unstableSeedFollow = await runCaptured([...base, "logs", "--follow", "--json", "--limit", "2"], {
+        homeDir: envSetup.homeDir,
+        followPollMs: 1,
+        maxFollowTicks: 2,
+        sleep: async () => {},
+        readLogEntries: async () => {
+          const result = unstableSeedReads[Math.min(unstableSeedCall, unstableSeedReads.length - 1)];
+          unstableSeedCall += 1;
+          return result;
+        },
+      });
+      assert.equal(unstableSeedFollow.exitCode, 0);
+      assert.equal(unstableSeedCall, 3);
+      const unstableSeedPorts = unstableSeedFollow.stdout.trim().split("\n").map((line) => JSON.parse(line).meta.port);
+      assert.deepEqual(unstableSeedPorts, [2, 3, 4]);
     });
   });
 });

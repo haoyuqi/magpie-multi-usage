@@ -68,6 +68,9 @@ const state = {
   clearTokenRequested: false,
   settingsReturnFocus: null,
   settingsLoad: null,
+  settingsGen: 0,
+  logPreviewGen: 0,
+  logClearInFlight: false,
   sessionReloading: false,
   requestGen: 0,
 };
@@ -979,6 +982,10 @@ function isSettingsDrawerOpen() {
   return Boolean(drawer && !drawer.classList.contains("hidden"));
 }
 
+function isCurrentSettingsSession(generation) {
+  return generation === state.settingsGen && isSettingsDrawerOpen();
+}
+
 function restoreSettingsFocus() {
   const target = state.settingsReturnFocus;
   state.settingsReturnFocus = null;
@@ -1002,6 +1009,7 @@ async function openSettingsDrawer() {
   if (isSettingsDrawerOpen()) {
     return;
   }
+  state.settingsGen += 1;
   state.settingsReturnFocus = document.activeElement || null;
   const form = document.getElementById("settings-form");
   form.setAttribute("inert", "");
@@ -1045,6 +1053,7 @@ function closeSettingsDrawer() {
   document.getElementById("drawer-backdrop").classList.add("hidden");
   document.getElementById("settings-drawer").classList.add("hidden");
   if (wasOpen) {
+    state.settingsGen += 1;
     restoreSettingsFocus();
   }
 }
@@ -1226,32 +1235,53 @@ function readFormPayload() {
 async function handleViewLogs() {
   const btn = document.getElementById("view-logs-btn");
   const preview = document.getElementById("log-preview");
-  if (btn.disabled) {
+  if (btn.disabled || state.logClearInFlight) {
     return;
   }
+  const generation = ++state.logPreviewGen;
+  const settingsGeneration = state.settingsGen;
   btn.disabled = true;
   btn.textContent = t(state.lang, "loadingLogs");
   try {
     const res = await apiFetch("./api/logs?limit=200", { allowSessionReload: false });
+    if (generation !== state.logPreviewGen || !isCurrentSettingsSession(settingsGeneration)) {
+      return;
+    }
+    if (res?.unstable) {
+      setFeedback(t(state.lang, "logReadUnstable"), "err");
+      return;
+    }
     const entries = Array.isArray(res?.entries) ? res.entries : [];
     preview.classList.remove("hidden");
     preview.textContent = entries.length > 0
       ? entries.map((entry) => formatLogPreviewLine(entry)).join("\n")
       : t(state.lang, "noLogsYet");
   } catch (err) {
-    setFeedback(`${t(state.lang, "logLoadFailed")}: ${err.message}`, "err");
+    if (generation === state.logPreviewGen && isCurrentSettingsSession(settingsGeneration)) {
+      setFeedback(`${t(state.lang, "logLoadFailed")}: ${err.message}`, "err");
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = t(state.lang, "viewLogs");
+    if (generation === state.logPreviewGen) {
+      btn.textContent = t(state.lang, "viewLogs");
+      if (!state.logClearInFlight) {
+        btn.disabled = false;
+      }
+    }
   }
 }
 
 async function handleClearLogs() {
   const btn = document.getElementById("clear-logs-btn");
   const preview = document.getElementById("log-preview");
-  if (btn.disabled) {
+  const viewBtn = document.getElementById("view-logs-btn");
+  if (btn.disabled || state.logClearInFlight) {
     return;
   }
+  const generation = ++state.logPreviewGen;
+  const settingsGeneration = state.settingsGen;
+  state.logClearInFlight = true;
+  viewBtn.disabled = true;
+  viewBtn.textContent = t(state.lang, "viewLogs");
   btn.disabled = true;
   btn.textContent = t(state.lang, "clearingLogs");
   try {
@@ -1260,12 +1290,18 @@ async function handleClearLogs() {
       allowSessionReload: false,
       body: {},
     });
-    preview.classList.remove("hidden");
-    preview.textContent = t(state.lang, "noLogsYet");
-    setFeedback(t(state.lang, "logsCleared"), "ok");
+    if (generation === state.logPreviewGen && isCurrentSettingsSession(settingsGeneration)) {
+      preview.classList.remove("hidden");
+      preview.textContent = t(state.lang, "noLogsYet");
+      setFeedback(t(state.lang, "logsCleared"), "ok");
+    }
   } catch (err) {
-    setFeedback(`${t(state.lang, "logClearFailed")}: ${err.message}`, "err");
+    if (generation === state.logPreviewGen && isCurrentSettingsSession(settingsGeneration)) {
+      setFeedback(`${t(state.lang, "logClearFailed")}: ${err.message}`, "err");
+    }
   } finally {
+    state.logClearInFlight = false;
+    viewBtn.disabled = false;
     btn.disabled = false;
     btn.textContent = t(state.lang, "clearLogs");
   }
@@ -1306,6 +1342,8 @@ async function handleSaveSettings(event) {
   btn.disabled = true;
   btn.textContent = t(state.lang, "saving");
   setFeedback("");
+  const settingsGeneration = state.settingsGen;
+  const settingsAlive = () => isCurrentSettingsSession(settingsGeneration);
   let refreshGen = null;
   let refreshRange = null;
   let refreshDevice = null;
@@ -1316,7 +1354,9 @@ async function handleSaveSettings(event) {
       allowSessionReload: false,
       body: payload,
     });
-    populateSettingsForm(saved);
+    if (settingsAlive()) {
+      populateSettingsForm(saved);
+    }
 
     refreshRange = state.range;
     refreshDevice = state.device;
@@ -1356,8 +1396,15 @@ async function handleSaveSettings(event) {
         : (refreshed.summary?.sync?.lastPushError
           || refreshed.summary?.sync?.lastPullError
           || t(state.lang, "statusError"));
-      setFeedback(message, "err");
-    } else {
+      if (settingsAlive()) {
+        setFeedback(message, "err");
+      }
+    } else if (saved.retentionApplied === false) {
+      if (settingsAlive()) {
+        const reason = saved.retentionDeferredReason || "unknown";
+        setFeedback(t(state.lang, "logRetentionDeferred").replace("{reason}", reason), "err");
+      }
+    } else if (settingsAlive()) {
       setFeedback(t(state.lang, "savedSuccess"), "ok");
       closeSettingsDrawer();
     }
@@ -1365,7 +1412,9 @@ async function handleSaveSettings(event) {
     if (refreshGen !== null) {
       handleSummaryFailure(refreshGen, refreshRange, refreshDevice, err.message);
     }
-    setFeedback(err.message, "err");
+    if (settingsAlive()) {
+      setFeedback(err.message, "err");
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = t(state.lang, "saveAndSync");

@@ -163,6 +163,47 @@ export function sanitizeCliOutput(text, secrets = []) {
   return out;
 }
 
+export function findFollowDeltaStart(seenKeys, nextKeys) {
+  let overlap = Math.min(seenKeys.length, nextKeys.length);
+  while (overlap > 0) {
+    let match = true;
+    for (let j = 0; j < overlap; j += 1) {
+      if (seenKeys[seenKeys.length - overlap + j] !== nextKeys[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return overlap;
+    }
+    overlap -= 1;
+  }
+  if (seenKeys.length === 0) {
+    return 0;
+  }
+  // If a truncated seed is an older slice of the wider poll window, anchor on
+  // its last entry and emit only what follows it.
+  const lastKey = seenKeys[seenKeys.length - 1];
+  let bestAnchor = -1;
+  let bestRun = 0;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    if (nextKeys[i] !== lastKey) {
+      continue;
+    }
+    let run = 1;
+    while (run <= i
+      && run < seenKeys.length
+      && seenKeys[seenKeys.length - 1 - run] === nextKeys[i - run]) {
+      run += 1;
+    }
+    if (run >= bestRun) {
+      bestRun = run;
+      bestAnchor = i;
+    }
+  }
+  return bestAnchor >= 0 ? bestAnchor + 1 : 0;
+}
+
 /**
  * Parse argv strictly without throwing raw user values in parser diagnostics.
  */
@@ -528,6 +569,7 @@ export async function runCli(argv, deps = {}) {
   const maxFollowTicks = deps.maxFollowTicks ?? Infinity;
   const followSignal = deps.signal || null;
   const sleepImpl = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const readLogEntriesImpl = deps.readLogEntries || readLogEntries;
   const secrets = [];
   const cmdStartMs = now();
 
@@ -1251,13 +1293,13 @@ export async function runCli(argv, deps = {}) {
         }
       };
 
-      const initial = await readLogEntries({
+      const initial = await readLogEntriesImpl({
         dataDir: resolvedDataDir,
         magpieConfigDir: resolvedMagpieConfigDir,
         env,
         homeDir,
         platform,
-        limit,
+        limit: flags.follow ? MAX_LOG_READ_LIMIT : limit,
         level,
       });
       if (!flags.follow) {
@@ -1265,14 +1307,22 @@ export async function runCli(argv, deps = {}) {
           emitResult(flags, true, initial, "");
         } else if (initial.entries.length > 0) {
           writeLogBatch(initial.entries);
+        } else if (initial.unstable && !flags.raw) {
+          stdout.write("Log files changed during the read. Try again.\n");
         } else if (!flags.raw) {
           stdout.write(`${initial.logDisabledReason ? `Logging disabled (${initial.logDisabledReason}).` : "No log entries found."}\n`);
         }
         return 0;
       }
 
-      writeLogBatch(initial.entries);
+      // Follow seeds its anchor from the same bounded window every poll uses,
+      // then prints only the requested tail. This avoids replaying history when
+      // --limit is narrower than the poll window.
+      writeLogBatch(initial.entries.slice(-limit));
       let seenKeys = initial.entries.map((entry) => JSON.stringify(entry));
+      // If the bounded seed read stayed unstable, the first stable poll becomes
+      // the seed and prints only the requested tail instead of the whole window.
+      let seedPending = Boolean(initial.unstable);
       let stopRequested = Boolean(followSignal?.aborted);
       const onStop = () => {
         stopRequested = true;
@@ -1298,7 +1348,7 @@ export async function runCli(argv, deps = {}) {
           if (stopRequested) {
             break;
           }
-          const pollRes = await readLogEntries({
+          const pollRes = await readLogEntriesImpl({
             dataDir: resolvedDataDir,
             magpieConfigDir: resolvedMagpieConfigDir,
             env,
@@ -1307,22 +1357,19 @@ export async function runCli(argv, deps = {}) {
             limit: MAX_LOG_READ_LIMIT,
             level,
           });
-          const nextKeys = pollRes.entries.map((entry) => JSON.stringify(entry));
-          let overlap = Math.min(seenKeys.length, nextKeys.length);
-          while (overlap > 0) {
-            let match = true;
-            for (let j = 0; j < overlap; j += 1) {
-              if (seenKeys[seenKeys.length - overlap + j] !== nextKeys[j]) {
-                match = false;
-                break;
-              }
-            }
-            if (match) {
-              break;
-            }
-            overlap -= 1;
+          if (pollRes.unstable) {
+            // Keep the prior anchor so a later stable poll does not replay history.
+            continue;
           }
-          const delta = pollRes.entries.slice(overlap);
+          const nextKeys = pollRes.entries.map((entry) => JSON.stringify(entry));
+          if (seedPending) {
+            writeLogBatch(pollRes.entries.slice(-limit));
+            seenKeys = nextKeys;
+            seedPending = false;
+            continue;
+          }
+          const start = findFollowDeltaStart(seenKeys, nextKeys);
+          const delta = pollRes.entries.slice(start);
           if (delta.length > 0) {
             writeLogBatch(delta);
           }

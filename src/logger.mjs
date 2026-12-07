@@ -31,6 +31,7 @@ export const MAX_LOG_SCAN_BYTES = 512 * 1024;
 export const MAX_LOG_RESPONSE_BYTES = 256 * 1024;
 export const DEFAULT_LOG_READ_LIMIT = 200;
 export const MAX_LOG_READ_LIMIT = 500;
+const LOG_READ_MAX_ATTEMPTS = 3;
 export const LOG_LOCK_TIMEOUT_MS = 500;
 export const LOG_LOCK_STALE_MS = 10_000;
 export const CONFIG_POLL_THROTTLE_MS = 2000;
@@ -982,7 +983,7 @@ async function listVerifiedArchiveIndices(target, platform) {
       const opened = await openVerifiedFileHandle(fullPath, { platform, requirePrivateMode: true, mode: "r" });
       const size = opened.stat.size;
       await safeCloseHandle(opened.handle);
-      indices.push({ idx, fullPath, size });
+      indices.push({ idx, fullPath, size, dev: opened.stat.dev, ino: opened.stat.ino });
     } catch (err) {
       if (err?.code === "INSECURE_PATH") {
         throw err;
@@ -1175,8 +1176,9 @@ async function readTailSlice(filePath, maxBytes, platform) {
   const opened = await openVerifiedFileHandle(filePath, { platform, requirePrivateMode: true, mode: "r" });
   try {
     const fileSize = opened.stat.size;
+    const identity = { dev: opened.stat.dev, ino: opened.stat.ino, size: fileSize };
     if (fileSize === 0 || maxBytes <= 0) {
-      return { lines: [], bytesRead: 0, partialHead: false };
+      return { lines: [], bytesRead: 0, partialHead: false, identity };
     }
     const readLen = Math.min(fileSize, maxBytes);
     const startOffset = fileSize - readLen;
@@ -1201,6 +1203,7 @@ async function readTailSlice(filePath, maxBytes, platform) {
       lines: split,
       bytesRead: total,
       partialHead: startOffset > 0,
+      identity,
     };
   } finally {
     await safeCloseHandle(opened.handle);
@@ -1211,7 +1214,18 @@ async function readTailSlice(filePath, maxBytes, platform) {
  * Read, filter, reconstruct, and bound log entries read-only across active +
  * rotated archive files without mutating disk or creating missing logDirs.
  */
-export async function readLogEntries({
+export async function readLogEntries(options = {}) {
+  let result;
+  for (let attempt = 1; attempt <= LOG_READ_MAX_ATTEMPTS; attempt += 1) {
+    result = await readLogEntriesOnce({ ...options, attempt });
+    if (!result.unstable) {
+      break;
+    }
+  }
+  return result;
+}
+
+async function readLogEntriesOnce({
   dataDir,
   magpieConfigDir,
   getKnownHostDirs,
@@ -1221,6 +1235,8 @@ export async function readLogEntries({
   limit = DEFAULT_LOG_READ_LIMIT,
   level = null,
   extraSecrets = [],
+  attempt = 1,
+  afterFileRead = null,
 } = {}) {
   const clampedLimit = Number.isInteger(limit)
     ? Math.min(MAX_LOG_READ_LIMIT, Math.max(1, limit))
@@ -1262,13 +1278,26 @@ export async function readLogEntries({
   }
 
   const candidateFiles = [];
+  const candidateMeta = new Map();
   const activeStat = await verifyExistingFileOrMissing(target.logFilePath);
   if (activeStat) {
     candidateFiles.push(target.logFilePath);
+    candidateMeta.set(target.logFilePath, {
+      dev: activeStat.dev,
+      ino: activeStat.ino,
+      size: activeStat.size,
+      isActive: true,
+    });
   }
   const archives = await listVerifiedArchiveIndices(target, platform);
   for (const arch of archives) {
     candidateFiles.push(arch.fullPath);
+    candidateMeta.set(arch.fullPath, {
+      dev: arch.dev,
+      ino: arch.ino,
+      size: arch.size,
+      isActive: false,
+    });
   }
 
   let remainingScan = MAX_LOG_SCAN_BYTES;
@@ -1276,6 +1305,7 @@ export async function readLogEntries({
   let skippedInvalid = 0;
   let truncated = false;
   const collectedReversed = [];
+  const readIdentities = new Map();
 
   for (const filePath of candidateFiles) {
     if (remainingScan <= 0) {
@@ -1287,10 +1317,30 @@ export async function readLogEntries({
       slice = await readTailSlice(filePath, remainingScan, platform);
     } catch (err) {
       if (err?.code === "ENOENT") {
-        continue;
+        return unstableReadResult(target.logFilePath);
       }
       throw err;
     }
+    if (typeof afterFileRead === "function") {
+      await afterFileRead({ filePath, attempt, slice });
+    }
+    const expected = candidateMeta.get(filePath);
+    const opened = slice.identity;
+    const identityChanged = !opened
+      || !expected
+      || opened.dev !== expected.dev
+      || opened.ino !== expected.ino
+      || (expected.isActive ? opened.size < expected.size : opened.size !== expected.size);
+    if (identityChanged) {
+      return unstableReadResult(target.logFilePath);
+    }
+    readIdentities.set(filePath, {
+      dev: opened.dev,
+      ino: opened.ino,
+      size: opened.size,
+      isActive: expected.isActive,
+    });
+
     remainingScan -= slice.bytesRead;
     if (slice.partialHead) {
       truncated = true;
@@ -1322,6 +1372,10 @@ export async function readLogEntries({
     }
   }
 
+  if (await logReadSnapshotChanged(target, candidateMeta.has(target.logFilePath), readIdentities)) {
+    return unstableReadResult(target.logFilePath);
+  }
+
   collectedReversed.reverse();
   return {
     ok: true,
@@ -1331,6 +1385,50 @@ export async function readLogEntries({
     logFilePath: target.logFilePath,
     logDisabledReason: null,
   };
+}
+
+function unstableReadResult(logFilePath) {
+  return {
+    ok: true,
+    entries: [],
+    truncated: true,
+    skippedInvalid: 0,
+    logFilePath,
+    logDisabledReason: null,
+    unstable: true,
+  };
+}
+
+async function logReadSnapshotChanged(target, hadActiveFile, readIdentities) {
+  const activeStat = await verifyExistingFileOrMissing(target.logFilePath);
+  if (!hadActiveFile && activeStat) {
+    return true;
+  }
+  for (const [filePath, expected] of readIdentities) {
+    if (filePath === target.logFilePath) {
+      const current = activeStat;
+      if (!current
+        || current.dev !== expected.dev
+        || current.ino !== expected.ino
+        || current.size < expected.size) {
+        return true;
+      }
+      continue;
+    }
+    let current;
+    try {
+      current = await verifyExistingFileOrMissing(filePath);
+    } catch {
+      return true;
+    }
+    if (!current
+      || current.dev !== expected.dev
+      || current.ino !== expected.ino
+      || current.size !== expected.size) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1438,7 +1536,7 @@ export function createLogger({
       }
     }
 
-    if (!force && lastConfigMtimeMs !== null && mtime === lastConfigMtimeMs) {
+    if (!force && lastConfigMtimeMs !== null && mtime === lastConfigMtimeMs && !cachedEffective.logDisabledReason) {
       return cachedEffective;
     }
 

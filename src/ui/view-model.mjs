@@ -152,8 +152,10 @@ export const MESSAGES = Object.freeze({
     clearingLogs: "Clearing...",
     logsCleared: "Logs cleared.",
     noLogsYet: "No log entries yet.",
+    logReadUnstable: "Log files changed during the read. Try viewing them again.",
     logLoadFailed: "Failed to load logs",
     logClearFailed: "Failed to clear logs",
+    logRetentionDeferred: "Settings saved, but log retention was deferred ({reason}). Fix log access and save again.",
   }),
   zh: Object.freeze({
     title: "多端用量",
@@ -303,8 +305,10 @@ export const MESSAGES = Object.freeze({
     clearingLogs: "清空中...",
     logsCleared: "日志已清空。",
     noLogsYet: "暂无日志记录。",
+    logReadUnstable: "读取时日志文件发生变化，请重试。",
     logLoadFailed: "读取日志失败",
     logClearFailed: "清空日志失败",
+    logRetentionDeferred: "设置已保存，但日志保留策略未能应用（{reason}）。请修复日志访问权限后再次保存。",
   }),
 });
 
