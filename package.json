@@ -30,6 +30,10 @@
     "hooks.mjs",
     "page",
     "src",
+    "docs/cli.md",
+    "docs/cli.zh-CN.md",
+    "docs/configuration.md",
+    "docs/configuration.zh-CN.md",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"

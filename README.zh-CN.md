@@ -83,8 +83,8 @@ devices/
 
 - [配置指南](docs/configuration.zh-CN.md) — GitHub PAT 配置、设置页面、选项与环境变量、`<dataDir>` 目录说明及[故障排查](docs/configuration.zh-CN.md#6-故障排查)
 - [无头命令行（CLI）指南](docs/cli.zh-CN.md) — 子命令参数、退出码、无头工作流与 `logs` 用法
-- [架构与代码索引](docs/code-map.md) — 模块职责、HTTP API 路由与运行时文件布局
-- [工程与安全规范](docs/code-standards.md) — 数据一致性、安全边界与测试要求
+- [架构与代码索引](https://github.com/haoyuqi/magpie-multi-usage/blob/main/docs/code-map.md) — 模块职责、HTTP API 路由与运行时文件布局
+- [工程与安全规范](https://github.com/haoyuqi/magpie-multi-usage/blob/main/docs/code-standards.md) — 数据一致性、安全边界与测试要求
 
 所有自动化测试完全离线运行，基于临时目录与本地夹具：
 
