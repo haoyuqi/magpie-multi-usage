@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
-import { createGitHubRelayStore, GitHubStoreError } from "../src/github-store.mjs";
+import { createGitHubRelayStore, GitHubStoreError, isGitCommitSha } from "../src/github-store.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 import { createScriptedGitHub, encodeContentsEnvelope, repoMetadata } from "./helpers/scripted-github.mjs";
 
@@ -127,6 +127,136 @@ describe("github-store", () => {
       assert.equal(monthRes.status, "ok");
       assert.equal(monthRes.snapshot.days["2026-10-20"].input, 100);
       assert.equal(fake.operations.some((op) => op.path.includes("/git/blobs/")), true);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("pins manifest and month reads to an explicit commit across a branch advance", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: { "owner/pinned-stats": { private: true } },
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const repo = "owner/pinned-stats";
+      const deviceId = "aaaaaaaaaaaaaaaa";
+      const state = fake.repoStates.get(repo);
+      const v1 = buildMonthlySnapshot({
+        deviceId,
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "r1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 50,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifestV1 = buildDeviceManifest({
+        deviceId,
+        displayName: "Pinned v1",
+        snapshots: [v1],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      });
+      fake.seedFile(repo, `devices/${deviceId}/2026-10.json`, v1);
+      fake.seedFile(repo, `devices/${deviceId}/manifest.json`, manifestV1);
+      const h1 = "a".repeat(40);
+      state.trees.set("tree-h1", new Map(state.files));
+      state.commits.set(h1, { sha: h1, tree: { sha: "tree-h1" }, parents: [] });
+      state.headSha = h1;
+      state.baseTreeSha = "tree-h1-scratch";
+      state.trees.set("tree-h1-scratch", new Map(state.files));
+
+      // Branch advances to v2 with a changed month and a second month.
+      const v2 = buildMonthlySnapshot({
+        deviceId,
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "r1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 999,
+          out: 50,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        updatedAt: "2026-11-29T00:00:00.000Z",
+      }).snapshot;
+      const v2November = buildMonthlySnapshot({
+        deviceId,
+        month: "2026-11",
+        rows: [normalizeFeedRow({
+          id: "r2",
+          t: "2026-11-02T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 7,
+          out: 3,
+          cost: 0.001,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        updatedAt: "2026-11-29T00:00:00.000Z",
+      }).snapshot;
+      const manifestV2 = buildDeviceManifest({
+        deviceId,
+        displayName: "Pinned v2",
+        snapshots: [v2, v2November],
+        updatedAt: "2026-11-29T00:00:00.000Z",
+      });
+      fake.seedFile(repo, `devices/${deviceId}/2026-10.json`, v2);
+      fake.seedFile(repo, `devices/${deviceId}/2026-11.json`, v2November);
+      fake.seedFile(repo, `devices/${deviceId}/manifest.json`, manifestV2);
+      const h2 = "b".repeat(40);
+      state.trees.set("tree-h2", new Map(state.files));
+      state.commits.set(h2, { sha: h2, tree: { sha: "tree-h2" }, parents: [{ sha: h1 }] });
+      state.headSha = h2;
+      state.baseTreeSha = "tree-h2";
+
+      const store = createGitHubRelayStore({ repo, token: TOKEN, apiBaseUrl });
+
+      const pinnedForecast = await store.fetchDeviceManifest(deviceId, { ref: h1 });
+      assert.equal(pinnedForecast.status, "ok");
+      assert.equal(pinnedForecast.manifest.displayName, "Pinned v1");
+      assert.deepEqual(Object.keys(pinnedForecast.manifest.months), ["2026-10"]);
+
+      const pinnedMonth = await store.fetchDeviceMonth(deviceId, "2026-10", {
+        ref: h1,
+        expectedSha256: manifestV1.months["2026-10"].sha256,
+      });
+      assert.equal(pinnedMonth.status, "ok");
+      assert.equal(pinnedMonth.snapshot.days["2026-10-20"].input, 100);
+
+      const branchMonth = await store.fetchDeviceMonth(deviceId, "2026-10", {
+        expectedSha256: manifestV2.months["2026-10"].sha256,
+      });
+      assert.equal(branchMonth.status, "ok");
+      assert.equal(branchMonth.snapshot.days["2026-10-20"].input, 999);
+
+      assert.equal(
+        fake.operations.some((op) => op.path.endsWith(`/${deviceId}/manifest.json`) && op.query === `?ref=${h1}`),
+        true,
+      );
+      assert.equal(
+        fake.operations.some((op) => op.path.endsWith(`/${deviceId}/2026-10.json`) && op.query === `?ref=${h1}`),
+        true,
+      );
+
+      const missingRef = await store.fetchDeviceManifest(deviceId, { ref: "f".repeat(40) });
+      assert.equal(missingRef.status, "missing");
+
+      assert.equal(isGitCommitSha(h1), true);
+      assert.equal(isGitCommitSha("c".repeat(64)), true);
+      assert.equal(isGitCommitSha("short"), false);
+      assert.equal(isGitCommitSha(null), false);
     } finally {
       await fake.close();
     }

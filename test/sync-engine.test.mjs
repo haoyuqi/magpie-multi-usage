@@ -111,6 +111,94 @@ describe("sync-engine", () => {
     });
   });
 
+  it("pins pull reads to the listed commit and preserves last-good when no commit is pinnable", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await seedRelayConfig(dataDir);
+
+      const peer = "aaaaaaaaaaaaaaaa";
+      const snapshot = buildMonthlySnapshot({
+        deviceId: peer,
+        month: "2026-10",
+        rows: [normalizeFeedRow({
+          id: "p1",
+          t: "2026-10-20T10:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 40,
+          out: 20,
+          cost: 0.005,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      }).snapshot;
+      const manifest = buildDeviceManifest({
+        deviceId: peer,
+        displayName: "Pinned peer",
+        snapshots: [snapshot],
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      });
+      const commitSha = "a".repeat(40);
+      let listing = { authoritative: true, emptyRepo: false, deviceIds: [] };
+      const calls = [];
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        env: {},
+        now: () => Date.parse("2026-12-06T00:00:00Z"),
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async () => ({ ...listing, target }),
+          fetchDeviceManifest: async (deviceId, options) => {
+            calls.push({ kind: "manifest", deviceId, options });
+            return { status: "ok", manifest, etag: '"pinned"' };
+          },
+          fetchDeviceMonth: async (deviceId, month, options) => {
+            calls.push({ kind: "month", deviceId, month, options });
+            return { status: "ok", snapshot };
+          },
+        })),
+      });
+
+      const firstPull = await engine.pullRemote();
+      assert.equal(firstPull.ok, true);
+      const unpinnedState = JSON.parse(await fs.readFile(path.join(dataDir, "state.json"), "utf8"));
+      assert.equal(Object.values(unpinnedState.remoteTargets)[0].authoritative, undefined);
+
+      listing = { ...listing, headCommitSha: commitSha, deviceIds: [peer] };
+      const pinnedPull = await engine.pullRemote();
+      assert.equal(pinnedPull.ok, true);
+      const manifestCall = calls.find((call) => call.kind === "manifest");
+      const monthCall = calls.find((call) => call.kind === "month");
+      assert.equal(manifestCall.options.ref, commitSha);
+      assert.equal(manifestCall.options.verified.repo, "owner/stub-repo");
+      assert.equal(monthCall.options.ref, commitSha);
+      assert.equal(monthCall.options.verified.repo, "owner/stub-repo");
+      assert.equal(monthCall.options.expectedSha256, manifest.months["2026-10"].sha256);
+
+      // An authoritative-shaped listing without a usable commit SHA must not
+      // prune previously verified devices.
+      listing = { authoritative: true, emptyRepo: false, headCommitSha: undefined, deviceIds: [] };
+      const unpinnedPull = await engine.pullRemote();
+      assert.equal(unpinnedPull.ok, true);
+      assert.deepEqual(unpinnedPull.prunedDevices, []);
+      const retainedSummary = await engine.getSummary({ range: "all" });
+      assert.equal(retainedSummary.devices.some((device) => device.deviceId === peer), true);
+
+      // A branch name is not a commit SHA; reads fall back to the branch ref.
+      calls.length = 0;
+      listing = { authoritative: false, emptyRepo: false, headCommitSha: "work", deviceIds: [peer] };
+      const branchPull = await engine.pullRemote();
+      assert.equal(branchPull.ok, true);
+      const branchManifestCall = calls.find((call) => call.kind === "manifest");
+      assert.equal(branchManifestCall.options.ref, undefined);
+      assert.deepEqual(branchPull.prunedDevices, []);
+    });
+  });
+
   it("preserves scheduled publishing after dashboard pulls and refreshes a newly selected relay", async () => {
     await withTempDir(async (dataDir) => {
       let clock = Date.parse("2026-11-28T00:00:00Z");
@@ -2400,6 +2488,91 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       assert.equal(cooledDown.pull.skipped, true);
       assert.equal(cooledDown.pull.reason, "fresh");
       assert.equal(listCalls, 2);
+    });
+  });
+
+  it("supports remote-only refresh without a duplicate ingest or no-op summary rebuild", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        "utf8",
+      );
+
+      let clock = Date.parse("2026-11-28T03:00:00.000Z");
+      let ingestCalls = 0;
+      let listCalls = 0;
+      let failList = false;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        env: {},
+        now: () => clock,
+        fetchImpl: async () => {
+          ingestCalls += 1;
+          return Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false });
+        },
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async () => {
+            listCalls += 1;
+            if (failList) {
+              const err = new Error("GitHub unavailable");
+              err.code = "REMOTE_LIST_FAILED";
+              throw err;
+            }
+            return { target, authoritative: true, deviceIds: [] };
+          },
+        })),
+      });
+      await saveConfig(dataDir, { repo: "owner/stub-repo", autoSyncIntervalMin: 3, pushEnabled: false });
+      await saveGitHubToken(dataDir, "github_pat_remote_only_1234");
+
+      // Boot's local refresh ingests once and builds the first summary.
+      const local = await engine.refresh({ push: false, pull: false, forcePush: false });
+      assert.equal(local.local.ok, true);
+      assert.ok(local.summary);
+      assert.equal(ingestCalls, 1);
+
+      // A due remote-only pull reuses that ingest and still rebuilds the summary.
+      const due = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(due.pull.ok, true);
+      assert.equal(due.pull.skipped, false);
+      assert.ok(due.summary);
+      assert.equal(ingestCalls, 1);
+      assert.equal(listCalls, 1);
+
+      // A fresh remote-only pull changes nothing, so it neither ingests nor rebuilds.
+      const fresh = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(fresh.pull.skipped, true);
+      assert.equal(fresh.pull.reason, "fresh");
+      assert.equal(fresh.summary, null);
+      assert.equal(ingestCalls, 1);
+      assert.equal(listCalls, 1);
+
+      // No pull at all also changes nothing.
+      const idle = await engine.refresh({ ingest: false, push: false, pull: false, forcePush: false });
+      assert.equal(idle.summary, null);
+      assert.equal(ingestCalls, 1);
+
+      // A remote-only refresh never publishes stale local data.
+      const skippedPush = await engine.refresh({ ingest: false, push: true, pull: false, forcePush: false });
+      assert.equal(skippedPush.push.skipped, true);
+      assert.equal(skippedPush.push.reason, "ingest_skipped");
+      assert.equal(skippedPush.summary, null);
+      assert.equal(ingestCalls, 1);
+
+      // A failed remote pull is not a no-op: its summary surfaces the failure.
+      clock += 200_000;
+      failList = true;
+      const failed = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(failed.pull.ok, false);
+      assert.equal(failed.pull.skipped, false);
+      assert.equal(failed.summary.sync.lastPullError, "GitHub unavailable");
+      assert.equal(ingestCalls, 1);
     });
   });
 

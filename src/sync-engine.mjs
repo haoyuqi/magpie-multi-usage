@@ -30,7 +30,7 @@ import {
   resolveGitHubApiBaseUrl,
   resolvePluginDataDir,
 } from "./config.mjs";
-import { createGitHubRelayStore } from "./github-store.mjs";
+import { createGitHubRelayStore, isGitCommitSha } from "./github-store.mjs";
 import { NOOP_LOGGER } from "./logger.mjs";
 import {
   DEVICE_ID_PATTERN,
@@ -687,7 +687,7 @@ export function createSyncEngine({
     }
   }
 
-  async function pullSingleRemoteDevice({ store, verifiedTarget, targetCacheDir, deviceId, previousMeta, token }) {
+  async function pullSingleRemoteDevice({ store, verifiedTarget, targetCacheDir, deviceId, previousMeta, token, ref }) {
     if (!DEVICE_ID_PATTERN.test(deviceId)) {
       return {
         deviceId,
@@ -709,6 +709,7 @@ export function createSyncEngine({
       const manifestRes = await store.fetchDeviceManifest(deviceId, {
         etag: hasValidCommittedCache ? previousMeta?.etag || null : null,
         verified: verifiedTarget,
+        ref,
       });
 
       if (manifestRes.status === "not_modified" && hasValidCommittedCache) {
@@ -769,6 +770,7 @@ export function createSyncEngine({
           const fetched = await store.fetchDeviceMonth(deviceId, monthKey, {
             expectedSha256: expectedHash,
             verified: verifiedTarget,
+            ref,
           });
           if (fetched.status !== "ok") {
             throw new Error(`Unexpected response fetching ${deviceId}/${monthKey}.json.`);
@@ -938,11 +940,13 @@ export function createSyncEngine({
       if (typeof store.listAuthoritativeDeviceIds === "function") {
         try {
           listed = await store.listAuthoritativeDeviceIds();
-          authoritative = Boolean(listed.authoritative);
+          authoritative = listed.authoritative === true;
         } catch (treeErr) {
           if (treeErr?.code !== "GITHUB_TREE_TRUNCATED") {
             throw treeErr;
           }
+          // Truncated trees cannot pin a commit or prove the full device set, so
+          // fall back to a non-authoritative listing that preserves last-good.
           listed = await store.listDeviceIds();
           authoritative = false;
         }
@@ -995,6 +999,12 @@ export function createSyncEngine({
       };
     }
 
+    // The authoritative listing already identified one commit. Pin every
+    // manifest/month read to it so devices, manifests, and months cannot span
+    // different commits, and only prune when such a commit was obtained.
+    const pinnedRef = isGitCommitSha(listed.headCommitSha) ? listed.headCommitSha : undefined;
+    const canPrune = authoritative && Boolean(pinnedRef);
+
     const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
     const effectiveIdentity = resolvePinnedPublishIdentity(identity, state.pushedTargets?.[targetKey]);
     const listedAllSet = new Set(listed.deviceIds);
@@ -1011,10 +1021,11 @@ export function createSyncEngine({
         deviceId,
         previousMeta: previousRemote[deviceId] || {},
         token,
+        ref: pinnedRef,
       }),
     );
 
-    const nextRemoteDevices = authoritative ? {} : { ...previousRemote };
+    const nextRemoteDevices = canPrune ? {} : { ...previousRemote };
     const perDeviceOutcome = {};
     let hadFailure = false;
     let devicesOk = 0;
@@ -1045,7 +1056,7 @@ export function createSyncEngine({
     }
 
     let prunedDevices = [];
-    if (authoritative) {
+    if (canPrune) {
       const existingDirs = await readCachedDeviceDirs(targetCacheDir);
       const knownCandidateIds = new Set([
         ...Object.keys(previousRemote).filter((id) => DEVICE_ID_PATTERN.test(id)),
@@ -1070,7 +1081,7 @@ export function createSyncEngine({
           repoId: verifiedTarget.repoId,
           branch: verifiedTarget.branch,
           prefix: verifiedTarget.prefix,
-          ...(authoritative || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
+          ...(canPrune || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
           devices: nextRemoteDevices,
         },
       },
@@ -1217,13 +1228,19 @@ export function createSyncEngine({
     await Promise.allSettled(operations);
   }
 
-  async function refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
-    const localResult = await ingestLocal();
-    const pushResult = push && localResult.ok
-      ? await engine.pushLocal({ force: forcePush, skipIngest: true })
-      : push && !localResult.ok
-        ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
-        : { ok: true, skipped: true };
+  async function refreshUsage({ ingest = true, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
+    const localResult = ingest ? await ingestLocal() : { ok: true };
+    let pushResult;
+    if (!push) {
+      pushResult = { ok: true, skipped: true };
+    } else if (!ingest) {
+      // A remote-only refresh must not publish local data that was not just ingested.
+      pushResult = { ok: true, skipped: true, reason: "ingest_skipped", writtenMonths: [] };
+    } else if (localResult.ok) {
+      pushResult = await engine.pushLocal({ force: forcePush, skipIngest: true });
+    } else {
+      pushResult = { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] };
+    }
     let pullResult;
     if (pull) {
       pullResult = await engine.pullRemote();
@@ -1232,7 +1249,11 @@ export function createSyncEngine({
     } else {
       pullResult = { ok: true, skipped: true };
     }
-    const summary = await engine.getSummary({ range, deviceFilter, todayDay });
+    // A skipped pull changes no summarized data, so a remote-only refresh can
+    // keep the already-rendered summary instead of rebuilding it.
+    const summary = ingest || !pullResult.skipped
+      ? await engine.getSummary({ range, deviceFilter, todayDay })
+      : null;
 
     return {
       local: {
@@ -1452,8 +1473,8 @@ export function createSyncEngine({
       return inspected.summary;
     },
 
-    refresh({ push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
-      const run = () => refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
+    refresh({ ingest = true, push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
+      const run = () => refreshUsage({ ingest, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
       if (!forcePush || (!push && !pull)) {
         return run();
       }

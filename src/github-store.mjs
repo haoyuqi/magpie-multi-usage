@@ -27,6 +27,15 @@ export class GitHubStoreError extends Error {
   }
 }
 
+const COMMIT_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * A full Git object SHA that can pin Contents API reads to one commit.
+ */
+export function isGitCommitSha(value) {
+  return typeof value === "string" && COMMIT_SHA_PATTERN.test(value);
+}
+
 function encodeRepoPath(relativePath) {
   return relativePath
     .split("/")
@@ -454,6 +463,15 @@ export function createGitHubRelayStore({
     return payload.tree;
   }
 
+  /**
+   * Pin Contents API reads to an explicit commit SHA (or any git ref) when the
+   * caller supplies one; otherwise keep the branch-relative default.
+   */
+  function contentsRefSuffix(target, ref) {
+    const resolvedRef = typeof ref === "string" && ref.trim() !== "" ? ref.trim() : target?.branch;
+    return typeof resolvedRef === "string" && resolvedRef !== "" ? `?ref=${encodeURIComponent(resolvedRef)}` : "";
+  }
+
   async function decodeContentsEnvelope(envelope, label) {
     if (typeof envelope?.content === "string" && envelope.content.trim() !== "") {
       return decodeBase64Json(envelope.content, label);
@@ -804,7 +822,7 @@ export function createGitHubRelayStore({
       };
     },
 
-    async fetchDeviceManifest(deviceId, { etag = null, verified } = {}) {
+    async fetchDeviceManifest(deviceId, { etag = null, verified, ref } = {}) {
       if (!DEVICE_ID_PATTERN.test(deviceId)) {
         throw new GitHubStoreError("INVALID_DEVICE_ID", `Invalid deviceId: ${String(deviceId)}`);
       }
@@ -812,7 +830,7 @@ export function createGitHubRelayStore({
       const manifestPath = `${normalizedPrefix}/${deviceId}/manifest.json`;
       const res = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(manifestPath)}?ref=${encodeURIComponent(target.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(manifestPath)}${contentsRefSuffix(target, ref)}`,
         { etag },
       );
 
@@ -850,7 +868,7 @@ export function createGitHubRelayStore({
       };
     },
 
-    async fetchDeviceMonth(deviceId, month, { etag = null, expectedSha256 = "", verified } = {}) {
+    async fetchDeviceMonth(deviceId, month, { etag = null, expectedSha256 = "", verified, ref } = {}) {
       if (!DEVICE_ID_PATTERN.test(deviceId)) {
         throw new GitHubStoreError("INVALID_DEVICE_ID", `Invalid deviceId: ${String(deviceId)}`);
       }
@@ -861,7 +879,7 @@ export function createGitHubRelayStore({
       const monthPath = `${normalizedPrefix}/${deviceId}/${month}.json`;
       const res = await request(
         "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(monthPath)}?ref=${encodeURIComponent(target.branch)}`,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${encodeRepoPath(monthPath)}${contentsRefSuffix(target, ref)}`,
         { etag },
       );
 

@@ -1112,7 +1112,7 @@ async function syncLocalOnBoot() {
   }
 }
 
-async function syncRemoteIfStale({ alwaysFetch = false } = {}) {
+async function syncRemoteIfStale({ alwaysFetch = false, skipIngest = false } = {}) {
   if (state.backgroundPulling) {
     return;
   }
@@ -1132,6 +1132,7 @@ async function syncRemoteIfStale({ alwaysFetch = false } = {}) {
         push: false,
         pull: false,
         pullIfStale: true,
+        ...(skipIngest ? { ingest: false } : {}),
       },
     });
     const saving = Boolean(document.getElementById("save-cfg-btn")?.disabled);
@@ -1520,7 +1521,8 @@ async function bootDashboard() {
   wireEvents();
   await Promise.all([loadConfigMeta(), loadSummary()]);
   await syncLocalOnBoot();
-  void syncRemoteIfStale();
+  // The boot local ingest already ran; the stale remote phase must not re-ingest.
+  void syncRemoteIfStale({ skipIngest: true });
 }
 
 bootDashboard();

@@ -70,7 +70,7 @@ magpie-multi-usage --version
 
 ### `status` (read-only)
 
-Inspect plugin configuration metadata, effective logging configuration (`logging` object), resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects):
+Inspect plugin configuration metadata, effective logging configuration (`logging` object), resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects). The `service` object reports `running`, `port`, and the plugin `version` served by the health endpoint (legacy `pluginVersion` responses are accepted):
 
 ```bash
 magpie-multi-usage status
@@ -191,8 +191,10 @@ magpie-multi-usage devices audit --fetch --fail-on-findings --json
 `devices audit` reports:
 - `identity_mismatch`: when active Magpie identity (`usage-computer.json`) differs from persisted `fallbackDeviceId` or `pushedTargets[<target>].deviceId`.
 - `aggregate_day_match`: two devices share canonical daily totals on a calendar day.
-- `local_ledger_prefix_match`: local `local-months/<YYYY-MM>.json` `seq`-ordered rows prove an older fallback snapshot is an exact prefix of the local ledger day.
+- `local_ledger_prefix_match`: local `local-months/<YYYY-MM>.json` `seq`-ordered rows prove an older fallback snapshot is an exact prefix of the local ledger day. The check applies `filterForwarded` before aggregating the single candidate prefix identified by the older snapshot's call count.
 - `partial_overlap`: overlapping dates between two devices without an exact match or local-ledger prefix proof.
+
+With `--fetch`, the CLI pins additional remote reads to the commit SHA when the authoritative listing supplies one. Each fetched month is verified against the SHA-256 in its manifest before comparison.
 
 ### `doctor` (read-only)
 
@@ -211,7 +213,7 @@ Checks performed:
 - `magpie_gateway` — resolves loopback gateway address (`MAGPIE_ADDR` / `settings.json`).
 - `local_ledger` — validates local `local-months/*.json` files.
 - `remote_cache` — verifies cached remote device snapshots.
-- `service_health` — probes `http://127.0.0.1:<port>/api/health`.
+- `service_health` — probes `http://127.0.0.1:<port>/api/health` and reports the served plugin version.
 - `locks` — inspects `<dataDir>` for dead-owner locks, stale locks, unreadable locks, or orphaned `.tmp.*` / `.reclaim.*` artifacts.
 - `logging` — validates effective log config, `MAGPIE_MULTI_USAGE_LOG_FILE` / `MAGPIE_MULTI_USAGE_LOG_LEVEL` overrides, owner binding, and stuck `<logFile>.lock*` artifacts in the log directory.
 

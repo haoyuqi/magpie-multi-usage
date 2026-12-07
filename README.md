@@ -83,8 +83,8 @@ devices/
 
 - [Configuration Guide](docs/configuration.md) — GitHub PAT setup, Settings UI, options, env vars, `<dataDir>` layout, and [Troubleshooting](docs/configuration.md#6-troubleshooting)
 - [Headless CLI Reference](docs/cli.md) — Subcommands, exit codes, headless workflows, and `logs` usage
-- [Code Map](docs/code-map.md) — Modules, HTTP API routes, and runtime file paths
-- [Code Standards](docs/code-standards.md) — Architecture, security boundaries, and testing rules
+- [Code Map](https://github.com/haoyuqi/magpie-multi-usage/blob/main/docs/code-map.md) — Modules, HTTP API routes, and runtime file paths
+- [Code Standards](https://github.com/haoyuqi/magpie-multi-usage/blob/main/docs/code-standards.md) — Architecture, security boundaries, and testing rules
 
 Run the offline test suite in isolated temp directories:
 

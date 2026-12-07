@@ -94,6 +94,21 @@ export function createFakeGitHubServer({
     return newCommitSha;
   }
 
+  function filesAtContentsRef(state, requestedRef) {
+    if (!requestedRef) {
+      return state.files;
+    }
+    const commit = state.commits.get(requestedRef);
+    if (commit) {
+      return state.trees.get(commit.tree?.sha) || null;
+    }
+    // The fake models one branch: any non-SHA ref serves its current head.
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(requestedRef)) {
+      return null;
+    }
+    return state.files;
+  }
+
   function listTreeLevel(state, requestedSha) {
     for (const [rootTreeSha, filesMap] of state.trees.entries()) {
       const folders = new Map([["", new Map()]]);
@@ -349,6 +364,12 @@ export function createFakeGitHubServer({
     // Contents API: GET /contents/:path
     if (req.method === "GET" && rest.startsWith("contents/")) {
       const repoPath = decodeURIComponent(rest.slice("contents/".length));
+      const contentsFiles = filesAtContentsRef(state, url.searchParams.get("ref"));
+      if (!contentsFiles) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: "No commit found for the ref" }));
+        return;
+      }
 
       if (state.brokenPaths.has(repoPath)) {
         const mode = state.brokenPaths.get(repoPath);
@@ -379,8 +400,8 @@ export function createFakeGitHubServer({
         return;
       }
 
-      if (state.files.has(repoPath)) {
-        const entry = state.files.get(repoPath);
+      if (contentsFiles.has(repoPath)) {
+        const entry = contentsFiles.get(repoPath);
         if (req.headers["if-none-match"] && req.headers["if-none-match"] === entry.etag) {
           res.statusCode = 304;
           res.end();
@@ -400,7 +421,7 @@ export function createFakeGitHubServer({
 
       const dirPrefix = `${repoPath}/`;
       const childDirs = new Set();
-      for (const key of state.files.keys()) {
+      for (const key of contentsFiles.keys()) {
         if (key.startsWith(dirPrefix)) {
           const seg = key.slice(dirPrefix.length).split("/")[0];
           if (seg) {
