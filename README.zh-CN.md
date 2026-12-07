@@ -68,6 +68,7 @@ magpie-multi-usage doctor --strict
 ## 隐私与数据模型
 
 - **严格目录隔离**：插件服务和钩子会校验插件存储与 Magpie 宿主目录及配置目录的隔离。GitHub PAT 仅存于 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 或 `0600` 权限的 `<dataDir>/credentials.json`，本地页面服务仅监听 `127.0.0.1`。详见[数据目录规则](docs/configuration.zh-CN.md#数据目录datadir)。
+- **只读网关钩子**：Magpie 会在每次网关响应时调用 `hooks.mjs`；钩子直接忽略响应内容本身，仅用于触发防抖后台用量同步。
 - **仓库仅存脱敏统计**：每个设备仅向自己的 `<prefix>/<device-id>/` 目录提交聚合计数（`calls`、`errors`、`excludedForwarded`、`input`、`output`、`cacheRead`、`cacheWrite`、`cost`）与维度标签（`model`、`agent`、`provider`）——绝不含提示词、响应、请求头、密钥或 IP：
 
 ```text
