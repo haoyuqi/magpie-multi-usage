@@ -195,7 +195,12 @@ jobs:
   publish-release:
     name: Create GitHub Release
     needs: [validate, checks, publish-npm, notes]
-    if: github.event_name == 'push'
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push'
+          && needs.validate.result == 'success'
+          && needs.checks.result == 'success'
+          && needs.publish-npm.result == 'success'
+          && needs.notes.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
