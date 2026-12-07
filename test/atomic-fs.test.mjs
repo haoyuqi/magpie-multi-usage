@@ -114,6 +114,47 @@ describe("atomic-fs", () => {
     });
   });
 
+  it("retries Windows rename contention while preserving the previous file", async () => {
+    await withTempDir(async (dir) => {
+      const target = path.join(dir, "settings.json");
+      await fs.writeFile(target, "previous");
+      const originalRename = fs.rename;
+      let attempts = 0;
+      let permitted = true;
+      let nonRetryableCode;
+      fs.rename = async (source, destination) => {
+        assert.equal(destination, target);
+        assert.equal(await fs.readFile(target, "utf8"), permitted ? "previous" : "updated");
+        attempts += 1;
+        if (!permitted || attempts <= 3) {
+          const codes = ["EPERM", "EBUSY", "EACCES"];
+          throw Object.assign(new Error("Fixture rename blocked"), { code: nonRetryableCode ?? codes[(attempts - 1) % codes.length] });
+        }
+        return originalRename(source, destination);
+      };
+      try {
+        await writeTextAtomic(target, "updated", { platform: "win32" });
+        assert.equal(attempts, 4);
+        permitted = false;
+        attempts = 0;
+        await assert.rejects(() => writeTextAtomic(target, "discard", { platform: "win32" }), { code: "EACCES" });
+        assert.equal(attempts, 6);
+        attempts = 0;
+        nonRetryableCode = "EINVAL";
+        await assert.rejects(() => writeTextAtomic(target, "discard", { platform: "win32" }), { code: "EINVAL" });
+        assert.equal(attempts, 1);
+        attempts = 0;
+        nonRetryableCode = "EPERM";
+        await assert.rejects(() => writeTextAtomic(target, "discard", { platform: "linux" }), { code: "EPERM" });
+        assert.equal(attempts, 1);
+        assert.equal(await fs.readFile(target, "utf8"), "updated");
+        assert.deepEqual(await fs.readdir(dir), ["settings.json"]);
+      } finally {
+        fs.rename = originalRename;
+      }
+    });
+  });
+
   it("cleans up the sibling temp file when a write fails mid-stream", async () => {
     await withTempDir(async (dir) => {
       const target = path.join(dir, "nested", "broken.json");

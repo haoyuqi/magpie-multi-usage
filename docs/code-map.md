@@ -61,6 +61,8 @@ CLI `config set` selects `updateConfigAndToken({ overridesOnly: true })` so `sav
 
 ## Runtime paths (plugin data directory)
 
+Atomic writes retry transient replacement errors on Windows. See [Code Standards](code-standards.md#data-integrity-and-error-handling).
+
 `getPluginSyncEngine()` resolves the plugin path via `resolvePluginDataDir()` and registers Magpie’s `settings.Dir()` on the shared engine. The service receives this directory as `input.directory` and validates storage before starting and before authenticated storage requests. The hook uses the Bun host’s process working directory and validates inside the background push. Ledger and remote generation operations verify their directory chains at the point of use. `resolveValidatedLogTarget()` checks log containment before creating directories and checks custom file ownership before reads or mutations.
 
 All plugin-owned files live inside `<dataDir>` strictly outside `~/.config/magpie` (resolved identically by `index.mjs` and `hooks.mjs` via `resolveDataDir` in [src/config.mjs](../src/config.mjs): `MAGPIE_MULTI_USAGE_DATA_DIR` -> `options.dataDir` -> `$XDG_DATA_HOME/magpie-multi-usage` or `~/.local/share/magpie-multi-usage` on POSIX, `%LOCALAPPDATA%\magpie-multi-usage` on Windows):
