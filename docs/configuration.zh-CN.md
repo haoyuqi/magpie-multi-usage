@@ -122,10 +122,11 @@ CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。�
 1. 环境变量：`MAGPIE_MULTI_USAGE_DATA_DIR`
 2. 插件选项：`options.dataDir`
 3. 操作系统默认目录：
-   - **Linux / macOS**：`$XDG_DATA_HOME/magpie-multi-usage`（未设置时默认为 `~/.local/share/magpie-multi-usage`）
+   - **macOS**：设置 `XDG_DATA_HOME` 时使用 `$XDG_DATA_HOME/magpie-multi-usage`；未设置时优先沿用已存在且通过安全校验的 `~/.local/share/magpie-multi-usage`，新安装或 `~/.local/share` 权限/软链接校验失败时自动启用 `~/Library/Application Support/magpie-multi-usage`（必要时回退至 `~/.magpie-multi-usage`）。
+   - **Linux**：设置 `XDG_DATA_HOME` 时使用 `$XDG_DATA_HOME/magpie-multi-usage`；未设置时优先使用 `~/.local/share/magpie-multi-usage`，当 `~/.local/share` 未通过祖先权限/软链接校验（例如 `umask 0002` 产生的 `0775` 或 `0777`）时自动回退至 `~/.magpie-multi-usage`。
    - **Windows**：`%LOCALAPPDATA%\magpie-multi-usage`（未设置时回退为 `%USERPROFILE%\AppData\Local\magpie-multi-usage`）
 
-插件服务和网关钩子在使用本地存储前，会检查 `<dataDir>` 与宿主提供的 Magpie 目录（如有）、生效的 `MAGPIE_CONFIG_DIR`、`$XDG_CONFIG_HOME/magpie` 和 `~/.config/magpie` 是否隔离。数据目录及其用量台账和缓存路径须与这些位置分开。使用默认位置时，服务和钩子会解析操作系统数据目录的真实路径。显式指定的 `<dataDir>` 必须是受信任的路径，且不含符号链接。
+插件服务、网关钩子和 CLI 共用同一套路径解析与隔离校验逻辑，在使用本地存储前会检查 `<dataDir>` 与宿主 Magpie 目录、生效的 `MAGPIE_CONFIG_DIR`、`$XDG_CONFIG_HOME/magpie` 和 `~/.config/magpie` 保持隔离。显式指定的 `MAGPIE_MULTI_USAGE_DATA_DIR`、`options.dataDir` 与 `XDG_DATA_HOME` 不会自动回退，必须通过可信路径与无符号链接校验。若因旧目录父级权限不安全而自动启用了回退目录，旧数据不会被自动导入，且自动推送会暂停，直到你在设置界面或 CLI 中确认保存配置。
 
 `<dataDir>` 内的核心文件：
 - `config.json`（`0600`）：非敏感配置设置

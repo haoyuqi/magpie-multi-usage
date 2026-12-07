@@ -54,6 +54,15 @@ export class ConfigError extends Error {
     super(message, options);
     this.name = "ConfigError";
     this.code = code;
+    if (options?.reason) {
+      this.reason = options.reason;
+    }
+    if (options?.failedPath) {
+      this.failedPath = options.failedPath;
+    }
+    if (options?.mode !== undefined) {
+      this.mode = options.mode;
+    }
   }
 }
 
@@ -172,6 +181,7 @@ export function getConfigPaths(dataDir) {
     configFile: path.join(root, "config.json"),
     credentialsFile: path.join(root, "credentials.json"),
     stateFile: path.join(root, "state.json"),
+    storageReadyFile: path.join(root, ".storage-ready"),
     configLockFile: path.join(root, ".config.lock"),
     syncLockFile: path.join(root, ".sync.lock"),
     pullLockFile: path.join(root, ".pull.lock"),
@@ -265,17 +275,21 @@ export async function assertIsolatedDataDir(
     homeDir = os.homedir(),
     platform = process.platform,
     ensureDir: requirePrivateLeaf = false,
+    verifyAncestorsImpl = verifyTrustedAncestors,
   } = {},
 ) {
   let trusted;
   try {
-    trusted = await verifyTrustedAncestors(path.resolve(dataDir), {
+    trusted = await verifyAncestorsImpl(path.resolve(dataDir), {
       platform,
       requirePrivateLeaf,
     });
   } catch (err) {
     throw new ConfigError(err?.code || "INSECURE_PATH", err?.message || "Unsafe data directory path.", {
       cause: err,
+      reason: err?.reason,
+      failedPath: err?.failedPath,
+      mode: err?.mode,
     });
   }
 
@@ -292,6 +306,219 @@ export async function assertIsolatedDataDir(
   }
 
   return trusted.canonicalPath;
+}
+
+async function probePathExists(targetPath) {
+  try {
+    await fs.lstat(targetPath);
+    return true;
+  } catch (err) {
+    return err?.code !== "ENOENT";
+  }
+}
+
+export async function readStorageReadyMarker(dataDir, { platform = process.platform } = {}) {
+  const { storageReadyFile } = getConfigPaths(dataDir);
+  const result = await readJsonVerified(storageReadyFile, { platform });
+  return result.status === "ok" && result.value ? result.value : null;
+}
+
+async function hasCommittedStorage(dataDir, { platform = process.platform } = {}) {
+  const paths = getConfigPaths(dataDir);
+  const marker = await readStorageReadyMarker(dataDir, { platform });
+  if (marker) {
+    return { committed: true, marker };
+  }
+  const probes = await Promise.all([
+    probePathExists(paths.configFile),
+    probePathExists(paths.stateFile),
+    probePathExists(paths.credentialsFile),
+    probePathExists(paths.localMonthsDir),
+  ]);
+  return { committed: probes.some(Boolean), marker: null };
+}
+
+function buildLegacyUnimportedInfo(legacyDir, legacyError, acknowledged) {
+  return {
+    path: legacyDir,
+    code: legacyError.code,
+    reason: legacyError.reason,
+    failedPath: legacyError.failedPath,
+    ...(legacyError.mode ? { mode: legacyError.mode } : {}),
+    acknowledged,
+  };
+}
+
+/**
+ * Unified read-only data directory resolver shared by index.mjs, hooks.mjs,
+ * and src/cli.mjs.
+ *
+ * - Explicit overrides (MAGPIE_MULTI_USAGE_DATA_DIR / options.dataDir), Windows,
+ *   and explicit XDG_DATA_HOME validate strictly without fallback.
+ * - Default POSIX resolution preserves any already-committed trusted directory
+ *   (preventing split-brain) and falls back to a trusted platform location
+ *   (macOS ~/Library/Application Support/magpie-multi-usage, then
+ *   ~/.magpie-multi-usage) when ~/.local/share fails ancestor verification.
+ * - Never writes to disk or mutates parent permissions.
+ */
+export async function resolveEffectiveDataDir({
+  optionDataDir = "",
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  magpieConfigDir,
+  knownHostDirs,
+  verifyAncestorsImpl = verifyTrustedAncestors,
+} = {}) {
+  const isoOpts = { magpieConfigDir, knownHostDirs, env, homeDir, platform, ensureDir: false, verifyAncestorsImpl };
+  const envDir = typeof env[DATA_DIR_ENV] === "string" ? env[DATA_DIR_ENV].trim() : "";
+  const explicit = envDir || (typeof optionDataDir === "string" ? optionDataDir.trim() : "");
+  if (explicit) {
+    const canonical = await assertIsolatedDataDir(path.resolve(explicit), isoOpts);
+    return {
+      dataDir: canonical,
+      source: "explicit",
+      fallbackUsed: false,
+      legacyUnimported: null,
+    };
+  }
+
+  if (platform === "win32") {
+    const raw = resolveDataDir({ env, homeDir, platform });
+    const canonical = await assertIsolatedDataDir(raw, isoOpts);
+    return {
+      dataDir: canonical,
+      source: "default",
+      fallbackUsed: false,
+      legacyUnimported: null,
+    };
+  }
+
+  const xdgData = typeof env.XDG_DATA_HOME === "string" ? env.XDG_DATA_HOME.trim() : "";
+  if (xdgData) {
+    const canonical = await assertIsolatedDataDir(path.resolve(xdgData, PLUGIN_ID), isoOpts);
+    return {
+      dataDir: canonical,
+      source: "xdg",
+      fallbackUsed: false,
+      legacyUnimported: null,
+    };
+  }
+
+  const legacyDir = path.resolve(homeDir, ".local", "share", PLUGIN_ID);
+  const homeFallbackDir = path.resolve(homeDir, `.${PLUGIN_ID}`);
+  const macAppSupportDir = path.resolve(homeDir, "Library", "Application Support", PLUGIN_ID);
+  const candidates = platform === "darwin"
+    ? [macAppSupportDir, legacyDir, homeFallbackDir]
+    : [legacyDir, homeFallbackDir];
+  const stickyOrder = platform === "darwin"
+    ? [macAppSupportDir, homeFallbackDir, legacyDir]
+    : [homeFallbackDir, legacyDir];
+
+  const probeResults = new Map();
+  for (const candidate of candidates) {
+    try {
+      const canonical = await assertIsolatedDataDir(candidate, isoOpts);
+      const storage = await hasCommittedStorage(canonical, { platform });
+      probeResults.set(candidate, { path: candidate, canonical, error: null, ...storage });
+    } catch (error) {
+      probeResults.set(candidate, { path: candidate, canonical: null, error, committed: false, marker: null });
+    }
+  }
+
+  let selected = null;
+  for (const candidate of stickyOrder) {
+    const entry = probeResults.get(candidate);
+    if (entry.canonical && entry.committed) {
+      selected = entry;
+      break;
+    }
+  }
+  if (!selected) {
+    for (const candidate of candidates) {
+      const entry = probeResults.get(candidate);
+      if (entry.canonical) {
+        selected = entry;
+        break;
+      }
+    }
+  }
+  if (!selected) {
+    throw probeResults.get(legacyDir).error;
+  }
+
+  const legacyEntry = probeResults.get(legacyDir);
+  const fallbackUsed = selected.path !== legacyDir;
+  let legacyUnimported = null;
+  if (fallbackUsed) {
+    const markerLegacy = selected.marker?.legacyUnimported;
+    const acknowledged = Boolean(selected.marker?.legacyAcknowledged);
+    if (markerLegacy) {
+      legacyUnimported = { ...markerLegacy, acknowledged };
+    } else if (legacyEntry.error && await probePathExists(legacyDir)) {
+      legacyUnimported = buildLegacyUnimportedInfo(legacyDir, legacyEntry.error, acknowledged);
+    }
+  }
+
+  return {
+    dataDir: selected.canonical,
+    source: fallbackUsed ? "fallback" : "default",
+    fallbackUsed,
+    legacyUnimported,
+  };
+}
+
+/**
+ * Commit the `.storage-ready` marker inside a newly activated trusted fallback
+ * directory so all entrypoints stay sticky on it even if legacy parent
+ * permissions change later.
+ */
+export async function commitFallbackStorageMarker(
+  dataDir,
+  {
+    legacyUnimported = null,
+    magpieConfigDir,
+    knownHostDirs,
+    env = process.env,
+    homeDir = os.homedir(),
+    platform = process.platform,
+  } = {},
+) {
+  const { root, storageReadyFile } = getConfigPaths(dataDir);
+  await assertIsolatedDataDir(root, { magpieConfigDir, knownHostDirs, env, homeDir, platform, ensureDir: false });
+  await ensureDir(root, 0o700);
+  await assertIsolatedDataDir(root, { magpieConfigDir, knownHostDirs, env, homeDir, platform, ensureDir: true });
+  return withConfigLock(root, async () => {
+    const existing = await readStorageReadyMarker(root, { platform });
+    if (existing) {
+      return existing;
+    }
+    const payload = {
+      version: 1,
+      committedAt: new Date().toISOString(),
+      ...(legacyUnimported ? { legacyUnimported, legacyAcknowledged: Boolean(legacyUnimported.acknowledged) } : {}),
+    };
+    await writeJsonAtomic(storageReadyFile, payload, { mode: 0o600 });
+    return payload;
+  });
+}
+
+/**
+ * Record that the user has acknowledged fallback storage (e.g., after saving
+ * settings or running an explicit manual sync), allowing automatic publishing
+ * to resume.
+ */
+export async function acknowledgeLegacyFallback(dataDir, { platform = process.platform } = {}) {
+  const { root, storageReadyFile } = getConfigPaths(dataDir);
+  const existing = await readStorageReadyMarker(root, { platform });
+  if (!existing?.legacyUnimported || existing.legacyAcknowledged) {
+    return false;
+  }
+  await withConfigLock(root, async () => {
+    const latest = await readStorageReadyMarker(root, { platform });
+    await writeJsonAtomic(storageReadyFile, { ...latest, legacyAcknowledged: true }, { mode: 0o600 });
+  });
+  return true;
 }
 
 export function normalizeRepo(value) {

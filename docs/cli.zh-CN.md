@@ -206,7 +206,8 @@ magpie-multi-usage doctor --strict --json
 ```
 
 检查项目：
-- `platform_trust` — 校验 `<dataDir>` 上游目录不含符号链接且位于 Magpie 配置目录之外（在 Windows 上缺少 POSIX 句柄/祖先权限保证时会给出 `warn`；若为 `fail`，将跳过对 `<dataDir>` 的文件读取并返回退出码 `3`）。
+- `platform_trust` — 校验 `<dataDir>` 上游目录不含符号链接且位于 Magpie 配置目录之外（在 Windows 上缺少 POSIX 句柄/祖先权限保证时会给出 `warn`；若为 `fail`，会附带结构化的 `reason`/`mode` 信息，跳过对 `<dataDir>` 的文件读取并返回退出码 `3`）。
+- `legacy_storage` — 当自动启用了可信回退 `<dataDir>` 且不可信父目录下仍存在未导入的旧 `~/.local/share/magpie-multi-usage` 目录时输出 `warn`。
 - `config_integrity`、`state_integrity` — 句柄校验与严格 JSON 解析。
 - `credentials` — POSIX 下验证 `credentials.json` 是否为 `0600` 权限，缺失时标记为 `warn`（`GITHUB_TOKEN_MISSING`）。
 - `identity` — 句柄只读校验 `usage-computer.json`，并检查是否存在 `IDENTITY_MISMATCH` 或尚未初始化。

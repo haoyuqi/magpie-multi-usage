@@ -15,9 +15,20 @@ async function safeCloseHandle(handle) {
   }
 }
 
-function createInsecurePathError(targetPath, cause) {
+function formatOctalMode(mode) {
+  return `0${(mode & 0o7777).toString(8).padStart(3, "0")}`;
+}
+
+function createInsecurePathError(targetPath, cause, details = null) {
   const err = new Error(`Unsafe or symlinked path rejected: ${targetPath}`, cause ? { cause } : undefined);
   err.code = "INSECURE_PATH";
+  err.failedPath = targetPath;
+  if (details?.reason) {
+    err.reason = details.reason;
+  }
+  if (details?.mode !== undefined) {
+    err.mode = details.mode;
+  }
   return err;
 }
 
@@ -60,35 +71,44 @@ export async function verifyTrustedAncestors(
       if (err?.code === "ENOENT") {
         break;
       }
-      throw createInsecurePathError(current, err);
+      throw createInsecurePathError(current, err, { reason: "STAT_ERROR" });
     }
 
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw createInsecurePathError(current);
+    if (st.isSymbolicLink()) {
+      throw createInsecurePathError(current, undefined, { reason: "SYMLINK" });
+    }
+    if (!st.isDirectory()) {
+      throw createInsecurePathError(current, undefined, { reason: "NOT_A_DIRECTORY" });
     }
 
     if (platform !== "win32") {
       if (typeof getuid !== "function") {
-        throw createInsecurePathError(current);
+        throw createInsecurePathError(current, undefined, { reason: "UID_UNAVAILABLE" });
       }
       const selfUid = getuid();
       const mode = st.mode & 0o7777;
+      const octalMode = formatOctalMode(mode);
       const isStickyRoot = st.uid === 0 && (mode & 0o1000) !== 0 && (mode & 0o022) !== 0;
       const isPrivateSelf = st.uid === selfUid && (mode & 0o077) === 0;
       const isTrustedOwner = (st.uid === 0 || st.uid === selfUid) && (mode & 0o022) === 0;
 
       if (prevStickyRoot && !isPrivateSelf) {
-        throw createInsecurePathError(current);
+        throw createInsecurePathError(current, undefined, { reason: "STICKY_CHILD_NOT_PRIVATE", mode: octalMode });
       }
       if (inPrivateSubtree) {
         if (st.uid !== selfUid) {
-          throw createInsecurePathError(current);
+          throw createInsecurePathError(current, undefined, { reason: "UNEXPECTED_OWNER", mode: octalMode });
         }
       } else if (!isTrustedOwner && !isStickyRoot) {
-        throw createInsecurePathError(current);
+        const reason = st.uid !== 0 && st.uid !== selfUid
+          ? "UNEXPECTED_OWNER"
+          : (mode & 0o002) !== 0
+            ? "WORLD_WRITABLE_ANCESTOR"
+            : "GROUP_WRITABLE_ANCESTOR";
+        throw createInsecurePathError(current, undefined, { reason, mode: octalMode });
       }
       if (requirePrivateLeaf && i === prefixes.length - 1 && !isPrivateSelf) {
-        throw createInsecurePathError(current);
+        throw createInsecurePathError(current, undefined, { reason: "LEAF_NOT_PRIVATE", mode: octalMode });
       }
       inPrivateSubtree = inPrivateSubtree || isPrivateSelf;
       prevStickyRoot = isStickyRoot;
@@ -102,7 +122,7 @@ export async function verifyTrustedAncestors(
     ? canonicalDeepest.toLowerCase() === deepestExisting.toLowerCase()
     : canonicalDeepest === deepestExisting;
   if (!matchesCanonical) {
-    throw createInsecurePathError(deepestExisting);
+    throw createInsecurePathError(deepestExisting, undefined, { reason: "CANONICAL_MISMATCH" });
   }
 
   const rel = path.relative(deepestExisting, resolved);

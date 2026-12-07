@@ -21,14 +21,16 @@ import {
   writeJsonAtomic,
 } from "./atomic-fs.mjs";
 import {
+  acknowledgeLegacyFallback,
   assertIsolatedDataDir,
   DEFAULT_GITHUB_API_BASE_URL,
   getConfigPaths,
   loadConfig,
   loadGitHubToken,
+  readStorageReadyMarker,
   resolveDataDir,
+  resolveEffectiveDataDir,
   resolveGitHubApiBaseUrl,
-  resolvePluginDataDir,
 } from "./config.mjs";
 import { createGitHubRelayStore, isGitCommitSha } from "./github-store.mjs";
 import { NOOP_LOGGER } from "./logger.mjs";
@@ -300,11 +302,28 @@ export function createSyncEngine({
   now = () => Date.now(),
   storeFactory = createGitHubRelayStore,
   logger = NOOP_LOGGER,
+  storageResolution = null,
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const paths = getConfigPaths(resolvedDataDir);
   let activeLogger = logger || NOOP_LOGGER;
   let knownHostDirs = null;
+  let activeStorageResolution = storageResolution;
+
+  async function getUnacknowledgedLegacyFallback() {
+    const marker = await readStorageReadyMarker(resolvedDataDir);
+    if (marker) {
+      if (marker.legacyUnimported && !marker.legacyAcknowledged) {
+        return { ...marker.legacyUnimported, acknowledged: false };
+      }
+      return null;
+    }
+    const candidate = activeStorageResolution?.legacyUnimported;
+    if (candidate && !candidate.acknowledged) {
+      return { ...candidate, acknowledged: false };
+    }
+    return null;
+  }
 
   let ingestInFlight = null;
   let pushInFlight = null;
@@ -470,6 +489,12 @@ export function createSyncEngine({
     const config = await loadConfig(resolvedDataDir, { defaults });
     if (automatic && config.autoSyncIntervalMin === 0) {
       return { ok: true, skipped: true, reason: "manual_sync", writtenMonths: [] };
+    }
+    if (automatic && !force && await getUnacknowledgedLegacyFallback()) {
+      return { ok: true, skipped: true, reason: "legacy_fallback_unacknowledged", writtenMonths: [] };
+    }
+    if (force) {
+      await acknowledgeLegacyFallback(resolvedDataDir);
     }
     if (!config.pushEnabled) {
       return { ok: true, skipped: true, reason: "push_disabled", writtenMonths: [] };
@@ -1283,6 +1308,14 @@ export function createSyncEngine({
       return knownHostDirs ?? [];
     },
 
+    get storageResolution() {
+      return activeStorageResolution;
+    },
+
+    setStorageResolution(nextResolution) {
+      activeStorageResolution = nextResolution || null;
+    },
+
     setLogger(nextLogger) {
       activeLogger = nextLogger || NOOP_LOGGER;
     },
@@ -1453,6 +1486,7 @@ export function createSyncEngine({
           lastPullAt: state.lastPullAt || null,
           lastPullAttemptAt: state.lastPullAttemptAt || null,
           lastPullError: state.lastPullError || null,
+          legacyUnimported: await getUnacknowledgedLegacyFallback(),
         },
       };
 
@@ -1514,11 +1548,44 @@ export function getSharedSyncEngine(options = {}) {
 }
 
 /** Prepare shared host context without reading or writing any plugin files. */
-export async function getPluginSyncEngine({ directory, optionDataDir, defaults } = {}) {
+export async function getPluginSyncEngine({
+  directory,
+  optionDataDir,
+  defaults,
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+} = {}) {
   const hostDir = typeof directory === "string" && directory.trim() ? path.resolve(directory.trim()) : undefined;
-  const dataDir = await resolvePluginDataDir({ optionDataDir });
-  const engine = getSharedSyncEngine({ dataDir, magpieConfigDir: hostDir, defaults });
+  const envDir = typeof env?.MAGPIE_MULTI_USAGE_DATA_DIR === "string" ? env.MAGPIE_MULTI_USAGE_DATA_DIR.trim() : "";
+  const explicitDir = envDir || (typeof optionDataDir === "string" ? optionDataDir.trim() : "");
+  let resolution;
+  if (explicitDir) {
+    resolution = {
+      dataDir: path.resolve(explicitDir),
+      source: "explicit",
+      fallbackUsed: false,
+      legacyUnimported: null,
+    };
+  } else {
+    resolution = await resolveEffectiveDataDir({
+      optionDataDir,
+      magpieConfigDir: hostDir,
+      env,
+      homeDir,
+      platform,
+    });
+  }
+  const engine = getSharedSyncEngine({
+    dataDir: resolution.dataDir,
+    magpieConfigDir: hostDir,
+    defaults,
+    env,
+    homeDir,
+    storageResolution: resolution,
+  });
   engine.registerPluginHostDir(hostDir);
+  engine.setStorageResolution(resolution);
   return engine;
 }
 

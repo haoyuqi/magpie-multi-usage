@@ -206,7 +206,8 @@ magpie-multi-usage doctor --strict --json
 ```
 
 Checks performed:
-- `platform_trust` — verifies non-symlinked trusted ancestors and strict isolation outside Magpie config directories (warns on Windows where POSIX handle/ancestor guarantees are unavailable; when `fail`, skips `<dataDir>` reads and exits `3`).
+- `platform_trust` — verifies non-symlinked trusted ancestors and strict isolation outside Magpie config directories (warns on Windows where POSIX handle/ancestor guarantees are unavailable; when `fail`, includes structured `reason`/`mode` details, skips `<dataDir>` reads, and exits `3`).
+- `legacy_storage` — emitted as `warn` when a trusted fallback `<dataDir>` is active while an unimported legacy `~/.local/share/magpie-multi-usage` directory exists under an untrusted parent.
 - `config_integrity`, `state_integrity` — strict JSON and handle verification.
 - `credentials` — verifies `0600` permissions on POSIX and warns if missing (`GITHUB_TOKEN_MISSING`).
 - `identity` — verifies `usage-computer.json` safely and detects `fallbackDeviceId` vs Magpie ID mismatches.

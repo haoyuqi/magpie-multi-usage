@@ -735,6 +735,35 @@ describe("ui view-model and safety invariants", () => {
         { kind: "push", status: "error", text: "本地推送失败: Ref conflict" },
       ],
     );
+
+    assert.deepEqual(
+      extractSyncBanners(
+        {
+          repoConfigured: false,
+          legacyUnimported: { path: "/legacy", reason: "WORLD_WRITABLE_ANCESTOR", acknowledged: false },
+        },
+        [],
+        "en",
+      ),
+      [
+        {
+          kind: "legacy",
+          status: "warn",
+          text: "Using fallback data directory; previous data was not auto-imported due to unsafe parent folder permissions. Auto-publish is paused until you save Settings.",
+        },
+      ],
+    );
+    assert.deepEqual(
+      extractSyncBanners(
+        {
+          repoConfigured: false,
+          legacyUnimported: { path: "/legacy", reason: "WORLD_WRITABLE_ANCESTOR", acknowledged: true },
+        },
+        [],
+        "zh",
+      ),
+      [],
+    );
   });
 
   it("computes effective log levels, retention hints, and preview lines cleanly in EN and ZH", () => {

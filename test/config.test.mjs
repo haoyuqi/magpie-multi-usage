@@ -3,8 +3,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  acknowledgeLegacyFallback,
   assertIsolatedDataDir,
   clearGitHubToken,
+  commitFallbackStorageMarker,
   ConfigError,
   DATA_DIR_ENV,
   DEFAULT_CONFIG,
@@ -29,7 +31,9 @@ import {
   normalizePrefix,
   normalizePushIntervalSec,
   normalizeRepo,
+  readStorageReadyMarker,
   resolveDataDir,
+  resolveEffectiveDataDir,
   resolveGitHubApiBaseUrl,
   resolveMagpieConfigDir,
   resolvePluginDataDir,
@@ -770,6 +774,177 @@ describe("assertIsolatedDataDir and updateConfigAndToken", () => {
       assert.equal(updated.config.logMaxSizeMb, 5);
       assert.equal(updated.config.logMaxFiles, 10);
       assert.deepEqual(updated.afterSaveResult, { retentionApplied: true });
+    });
+  });
+
+  it("resolves trusted fallback data directories on macOS and Linux, stays sticky, and keeps explicit overrides strict", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    await withTempDir(async (baseDir) => {
+      const homeDir = path.join(baseDir, "home");
+      const libDir = path.join(homeDir, "Library");
+      const appSupport = path.join(libDir, "Application Support");
+      const localShare = path.join(homeDir, ".local", "share");
+      const legacyDir = path.join(localShare, "magpie-multi-usage");
+      await fs.mkdir(appSupport, { recursive: true, mode: 0o700 });
+      await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
+
+      const makeRejectingVerifier = (rejectedPrefix, reason, mode) => async (targetPath) => {
+        if (targetPath === rejectedPrefix || targetPath.startsWith(`${rejectedPrefix}${path.sep}`)) {
+          const err = new Error(`Unsafe or symlinked path rejected: ${rejectedPrefix}`);
+          err.code = "INSECURE_PATH";
+          err.reason = reason;
+          err.failedPath = rejectedPrefix;
+          err.mode = mode;
+          throw err;
+        }
+        return { canonicalPath: targetPath, deepestExisting: targetPath, exists: true };
+      };
+
+      const rejectWorldShare = makeRejectingVerifier(localShare, "WORLD_WRITABLE_ANCESTOR", "0777");
+      const macRes = await resolveEffectiveDataDir({
+        env: {},
+        homeDir,
+        platform: "darwin",
+        verifyAncestorsImpl: rejectWorldShare,
+      });
+      assert.equal(macRes.source, "fallback");
+      assert.equal(macRes.fallbackUsed, true);
+      assert.equal(macRes.dataDir, path.join(appSupport, "magpie-multi-usage"));
+      assert.equal(macRes.legacyUnimported?.path, legacyDir);
+      assert.equal(macRes.legacyUnimported?.reason, "WORLD_WRITABLE_ANCESTOR");
+      assert.equal(macRes.legacyUnimported?.mode, "0777");
+      assert.equal(macRes.legacyUnimported?.acknowledged, false);
+
+      const committed = await commitFallbackStorageMarker(macRes.dataDir, {
+        legacyUnimported: macRes.legacyUnimported,
+        env: {},
+        homeDir,
+        platform: "darwin",
+      });
+      assert.equal(committed.version, 1);
+      assert.deepEqual(await commitFallbackStorageMarker(macRes.dataDir, { env: {}, homeDir, platform: "darwin" }), committed);
+
+      // Even after ~/.local/share becomes trusted again, committed fallback stays sticky
+      const stickyRes = await resolveEffectiveDataDir({ env: {}, homeDir, platform: "darwin" });
+      assert.equal(stickyRes.dataDir, macRes.dataDir);
+      assert.equal(stickyRes.legacyUnimported?.acknowledged, false);
+
+      assert.equal(await acknowledgeLegacyFallback(macRes.dataDir), true);
+      assert.equal(await acknowledgeLegacyFallback(macRes.dataDir), false);
+      const ackedMarker = await readStorageReadyMarker(macRes.dataDir);
+      assert.equal(ackedMarker.legacyAcknowledged, true);
+      const ackedRes = await resolveEffectiveDataDir({ env: {}, homeDir, platform: "darwin" });
+      assert.equal(ackedRes.legacyUnimported?.acknowledged, true);
+
+      // Linux: 0775 ~/.local/share (umask 0002) -> falls back to ~/.magpie-multi-usage
+      const rejectGroupShare = makeRejectingVerifier(localShare, "GROUP_WRITABLE_ANCESTOR", "0775");
+      const linuxRes = await resolveEffectiveDataDir({
+        env: {},
+        homeDir,
+        platform: "linux",
+        verifyAncestorsImpl: rejectGroupShare,
+      });
+      assert.equal(linuxRes.source, "fallback");
+      assert.equal(linuxRes.fallbackUsed, true);
+      assert.equal(linuxRes.dataDir, path.join(homeDir, ".magpie-multi-usage"));
+      assert.equal(linuxRes.legacyUnimported?.reason, "GROUP_WRITABLE_ANCESTOR");
+      assert.equal(linuxRes.legacyUnimported?.mode, "0775");
+
+      // Explicit XDG_DATA_HOME and explicit optionDataDir never fall back
+      await assert.rejects(
+        () => resolveEffectiveDataDir({
+          env: { XDG_DATA_HOME: localShare },
+          homeDir,
+          platform: "linux",
+          verifyAncestorsImpl: rejectGroupShare,
+        }),
+        (err) => err.code === "INSECURE_PATH" && err.reason === "GROUP_WRITABLE_ANCESTOR",
+      );
+      await assert.rejects(
+        () => resolveEffectiveDataDir({
+          optionDataDir: legacyDir,
+          env: {},
+          homeDir,
+          platform: "linux",
+          verifyAncestorsImpl: rejectGroupShare,
+        }),
+        { code: "INSECURE_PATH" },
+      );
+      const explicitOk = await resolveEffectiveDataDir({
+        optionDataDir: path.join(baseDir, "explicit-ok"),
+        env: {},
+        homeDir,
+        platform: "linux",
+      });
+      assert.equal(explicitOk.source, "explicit");
+      assert.equal(explicitOk.fallbackUsed, false);
+
+      const envExplicitOk = await resolveEffectiveDataDir({
+        env: { [DATA_DIR_ENV]: path.join(baseDir, "env-explicit-ok") },
+        homeDir,
+        platform: "linux",
+      });
+      assert.equal(envExplicitOk.source, "explicit");
+      assert.equal(envExplicitOk.fallbackUsed, false);
+
+      // Healthy existing ~/.local/share/magpie-multi-usage is preserved on macOS when no fallback is committed
+      const home2 = path.join(baseDir, "home2");
+      const healthyLegacy = path.join(home2, ".local", "share", "magpie-multi-usage");
+      await fs.mkdir(healthyLegacy, { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(healthyLegacy, "config.json"), "{}", { mode: 0o600 });
+      await fs.mkdir(path.join(home2, "Library", "Application Support"), { recursive: true, mode: 0o700 });
+      const preservedMac = await resolveEffectiveDataDir({ env: {}, homeDir: home2, platform: "darwin" });
+      assert.equal(preservedMac.dataDir, healthyLegacy);
+      assert.equal(preservedMac.fallbackUsed, false);
+      assert.equal(preservedMac.legacyUnimported, null);
+
+      // All candidates untrusted (homeDir itself rejected) fails closed
+      const rejectHome = makeRejectingVerifier(homeDir, "WORLD_WRITABLE_ANCESTOR", "0777");
+      await assert.rejects(
+        () => resolveEffectiveDataDir({
+          env: {},
+          homeDir,
+          platform: "linux",
+          verifyAncestorsImpl: rejectHome,
+        }),
+        (err) => err.code === "INSECURE_PATH" && err.reason === "WORLD_WRITABLE_ANCESTOR",
+      );
+
+      // Windows path remains direct
+      const winRes = await resolveEffectiveDataDir({
+        env: { LOCALAPPDATA: path.join(baseDir, "win-app") },
+        homeDir,
+        platform: "win32",
+      });
+      assert.equal(winRes.source, "default");
+      assert.equal(winRes.fallbackUsed, false);
+
+      // Valid explicit XDG_DATA_HOME uses xdg scope directly
+      const xdgBase = path.join(baseDir, "xdg-ok");
+      await fs.mkdir(xdgBase, { mode: 0o700 });
+      const xdgOk = await resolveEffectiveDataDir({
+        env: { XDG_DATA_HOME: xdgBase },
+        homeDir,
+        platform: "linux",
+      });
+      assert.equal(xdgOk.source, "xdg");
+      assert.equal(xdgOk.dataDir, path.join(xdgBase, "magpie-multi-usage"));
+
+      // Fresh macOS install (no legacy dir) commits fallback marker cleanly without legacyUnimported
+      const freshHome = path.join(baseDir, "fresh-mac");
+      await fs.mkdir(path.join(freshHome, "Library", "Application Support"), { recursive: true, mode: 0o700 });
+      const freshMac = await resolveEffectiveDataDir({ env: {}, homeDir: freshHome, platform: "darwin" });
+      assert.equal(freshMac.fallbackUsed, true);
+      assert.equal(freshMac.legacyUnimported, null);
+      const freshMarker = await commitFallbackStorageMarker(freshMac.dataDir, { env: {}, homeDir: freshHome, platform: "darwin" });
+      assert.equal(freshMarker.legacyUnimported, undefined);
+      assert.equal(await acknowledgeLegacyFallback(freshMac.dataDir), false);
+      assert.equal((await readStorageReadyMarker(freshMac.dataDir)).version, 1);
+      assert.equal(await readStorageReadyMarker(path.join(baseDir, "missing-dir")), null);
+      const defaultCommit = await commitFallbackStorageMarker(freshMac.dataDir);
+      assert.equal(defaultCommit.version, 1);
     });
   });
 });

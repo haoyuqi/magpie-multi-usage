@@ -16,13 +16,14 @@ import {
   verifyTrustedAncestors,
 } from "./atomic-fs.mjs";
 import {
+  acknowledgeLegacyFallback,
   ALLOWED_LOG_MAX_SIZE_MB,
-  assertIsolatedDataDir,
+  commitFallbackStorageMarker,
   getPublicConfigView,
   loadConfig,
   loadGitHubToken,
   maskToken,
-  resolveDataDir,
+  resolveEffectiveDataDir,
   resolveGitHubApiBaseUrl,
   resolveMagpieConfigDir,
   updateConfigAndToken,
@@ -336,11 +337,18 @@ function formatFailure(source, defaultCode, defaultMessage = "unknown error") {
 
 function pushFailCheck(checks, name, defaultCode, err, secrets) {
   const f = formatFailure(err, defaultCode);
+  const details = [
+    ...(err?.reason ? [`reason=${err.reason}`] : []),
+    ...(err?.mode ? [`mode=${err.mode}`] : []),
+  ];
+  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
   checks.push({
     name,
     status: "fail",
     code: f.code,
-    message: sanitizeCliOutput(f.message, secrets),
+    ...(err?.reason ? { reason: err.reason } : {}),
+    ...(err?.mode ? { mode: err.mode } : {}),
+    message: sanitizeCliOutput(`${f.message}${suffix}`, secrets),
   });
 }
 
@@ -620,35 +628,35 @@ export async function runCli(argv, deps = {}) {
       return 0;
     }
 
-    const resolvedDataDir = resolveDataDir({
-      optionDataDir: flags["data-dir"] || "",
-      env,
-      homeDir,
-      platform,
-    });
     const resolvedMagpieConfigDir = flags["magpie-config-dir"]
       ? path.resolve(flags["magpie-config-dir"])
       : resolveMagpieConfigDir({ env, homeDir });
 
+    let storageResolution = null;
+    let resolvedDataDir = null;
     if (command !== "doctor") {
-      await assertIsolatedDataDir(resolvedDataDir, {
+      storageResolution = await resolveEffectiveDataDir({
+        optionDataDir: flags["data-dir"] || "",
         magpieConfigDir: resolvedMagpieConfigDir,
         env,
         homeDir,
         platform,
-        ensureDir: false,
       });
+      resolvedDataDir = storageResolution.dataDir;
     }
 
-    const engine = createSyncEngineImpl({
-      dataDir: resolvedDataDir,
-      magpieConfigDir: resolvedMagpieConfigDir,
-      env,
-      homeDir,
-      now,
-      fetchImpl,
-      pluginVersion: version,
-    });
+    let engine = resolvedDataDir
+      ? createSyncEngineImpl({
+          dataDir: resolvedDataDir,
+          magpieConfigDir: resolvedMagpieConfigDir,
+          env,
+          homeDir,
+          now,
+          fetchImpl,
+          pluginVersion: version,
+          storageResolution,
+        })
+      : null;
 
     if (command === "status") {
       if (positionals.length > 0) {
@@ -697,6 +705,8 @@ export async function runCli(argv, deps = {}) {
       const payload = {
         ok: true,
         dataDir: resolvedDataDir,
+        storageSource: storageResolution.source,
+        fallbackUsed: storageResolution.fallbackUsed,
         magpieConfigDir: resolvedMagpieConfigDir,
         config: { ...pubConfig, ...logging },
         logging,
@@ -963,6 +973,20 @@ export async function runCli(argv, deps = {}) {
         return 0;
       }
 
+      const finalizeConfigMutation = async () => {
+        if (storageResolution.fallbackUsed) {
+          await commitFallbackStorageMarker(resolvedDataDir, {
+            legacyUnimported: storageResolution.legacyUnimported,
+            magpieConfigDir: resolvedMagpieConfigDir,
+            env,
+            homeDir,
+            platform,
+          });
+        }
+        await acknowledgeLegacyFallback(resolvedDataDir, { platform });
+        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
+      };
+
       if (sub === "set") {
         if (flags.stdin) {
           throw new CliError(2, "INVALID_OPTION", "Option --stdin is not valid for config set.");
@@ -1007,7 +1031,7 @@ export async function runCli(argv, deps = {}) {
             maxFiles: key === "logMaxFiles" ? saved.logMaxFiles : Infinity,
           }) : undefined,
         });
-        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
+        await finalizeConfigMutation();
         emitResult(
           flags,
           true,
@@ -1024,7 +1048,7 @@ export async function runCli(argv, deps = {}) {
         const token = await readTokenFromStdin({ stdin, isStdinTTY });
         secrets.push(token);
         await updateConfigAndToken(resolvedDataDir, { githubToken: token });
-        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
+        await finalizeConfigMutation();
         const hint = maskToken(token);
         emitResult(flags, true, { ok: true, tokenConfigured: true, tokenHint: hint }, `GitHub token saved (${hint}).`);
         return 0;
@@ -1038,7 +1062,7 @@ export async function runCli(argv, deps = {}) {
           throw new CliError(2, "INVALID_ARGUMENTS", "Usage: config clear-token");
         }
         const { tokenRemoved } = await updateConfigAndToken(resolvedDataDir, { clearToken: true });
-        await emitMutatingCommandLog(resolvedDataDir, resolvedMagpieConfigDir, "config", 0);
+        await finalizeConfigMutation();
         emitResult(
           flags,
           true,
@@ -1393,12 +1417,23 @@ export async function runCli(argv, deps = {}) {
     let platformTrustOk = false;
 
     try {
-      await assertIsolatedDataDir(resolvedDataDir, {
+      storageResolution = await resolveEffectiveDataDir({
+        optionDataDir: flags["data-dir"] || "",
         magpieConfigDir: resolvedMagpieConfigDir,
         env,
         homeDir,
         platform,
-        ensureDir: false,
+      });
+      resolvedDataDir = storageResolution.dataDir;
+      engine = createSyncEngineImpl({
+        dataDir: resolvedDataDir,
+        magpieConfigDir: resolvedMagpieConfigDir,
+        env,
+        homeDir,
+        now,
+        fetchImpl,
+        pluginVersion: version,
+        storageResolution,
       });
       platformTrustOk = true;
       checks.push({
@@ -1407,8 +1442,23 @@ export async function runCli(argv, deps = {}) {
         code: platform === "win32" ? "WINDOWS_POSIX_GUARANTEES_UNAVAILABLE" : "OK",
         message: platform === "win32"
           ? "POSIX ancestor/handle guarantees are unavailable on Windows."
-          : "Trusted non-symlinked dataDir ancestors verified.",
+          : storageResolution.fallbackUsed
+            ? `Trusted fallback dataDir verified (${resolvedDataDir}).`
+            : "Trusted non-symlinked dataDir ancestors verified.",
       });
+      if (storageResolution.legacyUnimported && !storageResolution.legacyUnimported.acknowledged) {
+        const legacy = storageResolution.legacyUnimported;
+        const modeHint = legacy.mode ? ` (mode ${legacy.mode})` : "";
+        checks.push({
+          name: "legacy_storage",
+          status: "warn",
+          code: legacy.reason || "LEGACY_DATA_UNIMPORTED",
+          message: sanitizeCliOutput(
+            `Legacy data at ${legacy.path} was not auto-imported because ${legacy.failedPath} failed trust checks${modeHint}. Tighten permissions (e.g. chmod go-w) or reconfigure settings in the active directory.`,
+            secrets,
+          ),
+        });
+      }
     } catch (err) {
       pushFailCheck(checks, "platform_trust", "INSECURE_PATH", err, secrets);
     }

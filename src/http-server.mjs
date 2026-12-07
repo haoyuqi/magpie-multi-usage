@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  acknowledgeLegacyFallback,
   ConfigError,
   DEFAULT_CONFIG,
   getPublicConfigView,
@@ -371,6 +372,7 @@ export async function startHttpServer({
           }),
         });
 
+        await acknowledgeLegacyFallback(effectiveDataDir);
         await logger.reloadConfig();
         const view = await buildPublicConfigView();
         logger.info("http.config_saved", {
