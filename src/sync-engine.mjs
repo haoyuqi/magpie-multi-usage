@@ -29,6 +29,7 @@ import {
   loadGitHubToken,
   readStorageReadyMarker,
   resolveDataDir,
+  resolveDefaultHomeDir,
   resolveEffectiveDataDir,
   resolveGitHubApiBaseUrl,
 } from "./config.mjs";
@@ -1553,8 +1554,8 @@ export async function getPluginSyncEngine({
   optionDataDir,
   defaults,
   env = process.env,
-  homeDir = os.homedir(),
   platform = process.platform,
+  homeDir = resolveDefaultHomeDir(env, platform),
 } = {}) {
   const hostDir = typeof directory === "string" && directory.trim() ? path.resolve(directory.trim()) : undefined;
   const envDir = typeof env?.MAGPIE_MULTI_USAGE_DATA_DIR === "string" ? env.MAGPIE_MULTI_USAGE_DATA_DIR.trim() : "";

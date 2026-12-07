@@ -361,10 +361,17 @@ function buildLegacyUnimportedInfo(legacyDir, legacyError, acknowledged) {
  *   ~/.magpie-multi-usage) when ~/.local/share fails ancestor verification.
  * - Never writes to disk or mutates parent permissions.
  */
+export function resolveDefaultHomeDir(env = process.env, platform = process.platform) {
+  if (platform !== "win32" && typeof env?.HOME === "string" && env.HOME.trim()) {
+    return env.HOME.trim();
+  }
+  return os.homedir();
+}
+
 export async function resolveEffectiveDataDir({
   optionDataDir = "",
   env = process.env,
-  homeDir = os.homedir(),
+  homeDir = resolveDefaultHomeDir(env, process.platform),
   platform = process.platform,
   magpieConfigDir,
   knownHostDirs,
@@ -480,8 +487,8 @@ export async function commitFallbackStorageMarker(
     magpieConfigDir,
     knownHostDirs,
     env = process.env,
-    homeDir = os.homedir(),
     platform = process.platform,
+    homeDir = resolveDefaultHomeDir(env, platform),
   } = {},
 ) {
   const { root, storageReadyFile } = getConfigPaths(dataDir);
