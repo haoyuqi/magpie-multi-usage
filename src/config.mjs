@@ -392,7 +392,8 @@ export async function resolveEffectiveDataDir({
 
   if (platform === "win32") {
     const raw = resolveDataDir({ env, homeDir, platform });
-    const canonical = await assertIsolatedDataDir(raw, isoOpts);
+    const base = await canonicalizeDeepestPath(path.dirname(raw));
+    const canonical = await assertIsolatedDataDir(path.join(base, PLUGIN_ID), isoOpts);
     return {
       dataDir: canonical,
       source: "default",
@@ -412,9 +413,10 @@ export async function resolveEffectiveDataDir({
     };
   }
 
-  const legacyDir = path.resolve(homeDir, ".local", "share", PLUGIN_ID);
-  const homeFallbackDir = path.resolve(homeDir, `.${PLUGIN_ID}`);
-  const macAppSupportDir = path.resolve(homeDir, "Library", "Application Support", PLUGIN_ID);
+  const baseHome = await canonicalizeDeepestPath(homeDir);
+  const legacyDir = path.resolve(baseHome, ".local", "share", PLUGIN_ID);
+  const homeFallbackDir = path.resolve(baseHome, `.${PLUGIN_ID}`);
+  const macAppSupportDir = path.resolve(baseHome, "Library", "Application Support", PLUGIN_ID);
   const candidates = platform === "darwin"
     ? [macAppSupportDir, legacyDir, homeFallbackDir]
     : [legacyDir, homeFallbackDir];
