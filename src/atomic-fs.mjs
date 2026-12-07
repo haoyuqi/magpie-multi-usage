@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 function ignoreError() {}
 
@@ -284,7 +285,7 @@ export async function removeDirSafe(rootDir, targetDir, options = {}) {
 /**
  * Atomically write UTF-8 text via a unique sibling temp file and rename.
  */
-export async function writeTextAtomic(filePath, content, { mode = 0o644 } = {}) {
+export async function writeTextAtomic(filePath, content, { mode = 0o644, platform = process.platform } = {}) {
   const dir = path.dirname(filePath);
   await ensureDir(dir, 0o700);
 
@@ -301,11 +302,22 @@ export async function writeTextAtomic(filePath, content, { mode = 0o644 } = {}) 
     await handle.close();
     handle = null;
 
-    if (process.platform !== "win32") {
+    if (platform !== "win32") {
       await fs.chmod(tmpPath, mode);
     }
 
-    await fs.rename(tmpPath, filePath);
+    for (let waitMs = 20; ; waitMs *= 2) {
+      try {
+        await fs.rename(tmpPath, filePath);
+        break;
+      } catch (error) {
+        const transient = error?.code === "EPERM" || error?.code === "EBUSY" || error?.code === "EACCES";
+        if (platform !== "win32" || !transient || waitMs > 320) {
+          throw error;
+        }
+        await delay(waitMs);
+      }
+    }
   } catch (err) {
     if (handle) {
       try {
