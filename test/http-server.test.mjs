@@ -1431,6 +1431,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         for (const payload of [
           {},
           { range: "today", device: "1111111111111111", push: false, pull: false, pullIfStale: true },
+          { push: false, pull: false, pullIfStale: true, ingest: false },
           { push: false, pull: true },
           { push: true, pull: false },
           { push: false, pull: false },
@@ -1445,11 +1446,12 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           assert.equal(res.status, 200);
         }
         assert.deepEqual(calls, [
-          { range: "7d", deviceFilter: "all", push: true, pull: true, pullIfStale: false, forcePush: true },
-          { range: "today", deviceFilter: "1111111111111111", push: false, pull: false, pullIfStale: true, forcePush: false },
-          { range: "7d", deviceFilter: "all", push: false, pull: true, pullIfStale: false, forcePush: true },
-          { range: "7d", deviceFilter: "all", push: true, pull: false, pullIfStale: false, forcePush: true },
-          { range: "7d", deviceFilter: "all", push: false, pull: false, pullIfStale: false, forcePush: false },
+          { range: "7d", deviceFilter: "all", ingest: true, push: true, pull: true, pullIfStale: false, forcePush: true },
+          { range: "today", deviceFilter: "1111111111111111", ingest: true, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { range: "7d", deviceFilter: "all", ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { range: "7d", deviceFilter: "all", ingest: true, push: false, pull: true, pullIfStale: false, forcePush: true },
+          { range: "7d", deviceFilter: "all", ingest: true, push: true, pull: false, pullIfStale: false, forcePush: true },
+          { range: "7d", deviceFilter: "all", ingest: true, push: false, pull: false, pullIfStale: false, forcePush: false },
         ]);
       } finally {
         await handle.close();

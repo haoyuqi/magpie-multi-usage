@@ -1228,13 +1228,19 @@ export function createSyncEngine({
     await Promise.allSettled(operations);
   }
 
-  async function refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
-    const localResult = await ingestLocal();
-    const pushResult = push && localResult.ok
-      ? await engine.pushLocal({ force: forcePush, skipIngest: true })
-      : push && !localResult.ok
-        ? { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] }
-        : { ok: true, skipped: true };
+  async function refreshUsage({ ingest = true, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
+    const localResult = ingest ? await ingestLocal() : { ok: true };
+    let pushResult;
+    if (!push) {
+      pushResult = { ok: true, skipped: true };
+    } else if (!ingest) {
+      // A remote-only refresh must not publish local data that was not just ingested.
+      pushResult = { ok: true, skipped: true, reason: "ingest_skipped", writtenMonths: [] };
+    } else if (localResult.ok) {
+      pushResult = await engine.pushLocal({ force: forcePush, skipIngest: true });
+    } else {
+      pushResult = { ok: false, skipped: false, reason: "local_ingest_failed", error: localResult.error, writtenMonths: [] };
+    }
     let pullResult;
     if (pull) {
       pullResult = await engine.pullRemote();
@@ -1243,7 +1249,11 @@ export function createSyncEngine({
     } else {
       pullResult = { ok: true, skipped: true };
     }
-    const summary = await engine.getSummary({ range, deviceFilter, todayDay });
+    // A skipped pull changes no summarized data, so a remote-only refresh can
+    // keep the already-rendered summary instead of rebuilding it.
+    const summary = ingest || !pullResult.skipped
+      ? await engine.getSummary({ range, deviceFilter, todayDay })
+      : null;
 
     return {
       local: {
@@ -1463,8 +1473,8 @@ export function createSyncEngine({
       return inspected.summary;
     },
 
-    refresh({ push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
-      const run = () => refreshUsage({ push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
+    refresh({ ingest = true, push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
+      const run = () => refreshUsage({ ingest, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
       if (!forcePush || (!push && !pull)) {
         return run();
       }
