@@ -1,5 +1,7 @@
 # Code Standards
 
+Include both languages of the CLI and configuration guides in the npm package so the installed READMEs can open their relative guide links.
+
 ## Runtime and dependencies
 
 - **Pure ESM, zero runtime dependencies**: Every module in `src/` and `test/` uses standard ES modules and Node/Bun built-ins only (`node:crypto`, `node:fs/promises`, `node:http`, `node:os`, `node:path`, `node:test`, `node:assert/strict`).
