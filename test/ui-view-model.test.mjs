@@ -126,6 +126,16 @@ describe("ui view-model and safety invariants", () => {
     const zhKeys = Object.keys(MESSAGES.zh).sort();
     assert.deepEqual(zhKeys, enKeys, "en and zh catalogs must define the exact same key set");
     assert.ok(enKeys.length >= 60, "expected the redesigned dashboard catalog to stay non-trivial");
+
+    for (const lang of ["en", "zh"]) {
+      assert.equal(t(lang, "topAgentsHeading"), "Agents");
+      assert.equal(t(lang, "topModelsHeading"), "Models");
+      assert.equal(t(lang, "topProvidersHeading"), "Providers");
+    }
+    assert.match(t("en", "fieldDeviceNameHelp"), /GitHub relay repo/i);
+    assert.match(t("en", "fieldDeviceNameHelp"), /hostname/i);
+    // Intentional zh assertion for localized device name repo storage hint.
+    assert.match(t("zh", "fieldDeviceNameHelp"), /GitHub 中继仓库/);
   });
 
   it("covers every i18n key referenced by the UI with an entry in both catalogs", async () => {
