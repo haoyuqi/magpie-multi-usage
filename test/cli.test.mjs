@@ -237,7 +237,7 @@ describe("CLI subcommands: status and test", () => {
       const healthServer = http.createServer((req, res) => {
         res.setHeader("Content-Type", "application/json");
         if (req.url === "/api/health") {
-          res.end(JSON.stringify({ ok: true, pluginVersion: "0.4.0" }));
+          res.end(JSON.stringify({ ok: true, version: "0.4.0" }));
           return;
         }
         res.statusCode = 404;
@@ -247,13 +247,38 @@ describe("CLI subcommands: status and test", () => {
       const { port } = healthServer.address();
       try {
         await saveConfig(dataDir, { port });
+        const healthyJson = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+          { homeDir },
+        );
+        assert.equal(healthyJson.exitCode, 0);
+        assert.equal(JSON.parse(healthyJson.stdout).service.version, "0.4.0");
+
+        const legacyVersionJson = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+          {
+            homeDir,
+            fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, pluginVersion: "0.3.9" }) }),
+          },
+        );
+        assert.equal(JSON.parse(legacyVersionJson.stdout).service.version, "0.3.9");
+
+        const unversionedJson = await runCaptured(
+          ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--json", "status"],
+          {
+            homeDir,
+            fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+          },
+        );
+        assert.equal(JSON.parse(unversionedJson.stdout).service.version, null);
+
         const human = await runCaptured(
           ["--data-dir", dataDir, "--magpie-config-dir", magpieDir, "--no-color", "status"],
           { homeDir, isTTY: true },
         );
         assert.equal(human.exitCode, 0);
         assert.ok(human.stdout.includes("Identity split: YES"));
-        assert.ok(human.stdout.includes(`running on port ${port}`));
+        assert.ok(human.stdout.includes(`running on port ${port} (v0.4.0)`));
 
         // Exercise status without --magpie-config-dir, without repo/token, and with pushedTargets split check.
         const defaultMagpie = path.join(homeDir, ".config", "magpie");
@@ -1029,6 +1054,8 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.equal(listPop.exitCode, 0);
       assert.ok(listPop.stdout.includes("Main Box"));
 
+      const auditPinnedRef = "a".repeat(40);
+      const auditCalls = [];
       const auditFetch = await runCaptured(
         [...base, "--json", "devices", "audit", "--fetch", "--fail-on-findings"],
         {
@@ -1037,18 +1064,32 @@ describe("CLI subcommands: config, devices, and doctor", () => {
           createStoreImpl: () => ({
             listDeviceIds: async () => ({
               deviceIds: ["1111111111111111", oldFallbackId, "missing-manifest", fetchedCloneId],
+              headCommitSha: auditPinnedRef,
               target: { repo: "owner/usage-relay", branch: "main", prefix: "devices" },
             }),
-            fetchDeviceManifest: async (id) => (
-              id === "missing-manifest"
+            fetchDeviceManifest: async (id, options) => {
+              if (id === "missing-manifest") {
+                auditCalls.push({ kind: "manifest", id, options, manifest: null });
+                return { status: "missing" };
+              }
+              const manifest = buildDeviceManifest({
+                deviceId: id,
+                displayName: "",
+                snapshots: [equalDec, { month: "2026-11", days: {} }],
+              });
+              if (id === fetchedCloneId) {
+                manifest.months["2026-09"] = { sha256: 42 };
+                manifest.months["2026-08"] = { sha256: "not-a-hash" };
+              }
+              auditCalls.push({ kind: "manifest", id, options, manifest });
+              return { status: "ok", manifest };
+            },
+            fetchDeviceMonth: async (id, month, options) => {
+              auditCalls.push({ kind: "month", id, month, options });
+              return month === "2026-11"
                 ? { status: "missing" }
-                : { status: "ok", manifest: buildDeviceManifest({ deviceId: id, displayName: "", snapshots: [equalDec, { month: "2026-11", days: {} }] }) }
-            ),
-            fetchDeviceMonth: async (_id, month) => (
-              month === "2026-11"
-                ? { status: "missing" }
-                : { status: "ok", snapshot: equalDec }
-            ),
+                : { status: "ok", snapshot: equalDec };
+            },
           }),
         },
       );
@@ -1059,6 +1100,17 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.ok(kinds.has("local_ledger_prefix_match"));
       assert.ok(kinds.has("aggregate_day_match"));
       assert.ok(kinds.has("partial_overlap"));
+
+      const auditManifestCall = auditCalls.find((call) => call.kind === "manifest" && call.id === fetchedCloneId);
+      const auditMonthCall = auditCalls.find((call) => call.kind === "month" && call.id === fetchedCloneId);
+      assert.equal(auditManifestCall.options.ref, auditPinnedRef);
+      assert.equal(auditManifestCall.options.verified.branch, "main");
+      assert.equal(auditMonthCall.options.ref, auditPinnedRef);
+      assert.equal(auditMonthCall.options.verified.branch, "main");
+      assert.equal(
+        auditMonthCall.options.expectedSha256,
+        auditManifestCall.manifest.months[auditMonthCall.month].sha256,
+      );
 
       // Pinned identity finding in devices audit + listAuthoritativeDeviceIds() & GITHUB_TREE_TRUNCATED fallback under --fetch
       const pinnedAudit = await runCaptured(
@@ -1323,6 +1375,103 @@ describe("CLI subcommands: config, devices, and doctor", () => {
           }),
         },
       );
+    });
+  });
+
+  it("matches local-ledger prefixes linearly while excluding forwarded rows", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withMagpieId: "1111111111111111" });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+      const paths = getConfigPaths(envSetup.dataDir);
+      await fs.mkdir(paths.localMonthsDir, { recursive: true, mode: 0o700 });
+
+      const oldDeviceId = "2222222222222222";
+      const month = "2026-12";
+      const day = "2026-12-01";
+      const dayStartMs = Date.parse(`${day}T00:00:00Z`);
+      const rows = [];
+      for (let index = 0; index < 900; index += 1) {
+        rows.push(normalizeFeedRow({
+          id: `linear_${index}`,
+          seq: index + 1,
+          t: new Date(dayStartMs + index * 30_000).toISOString(),
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet",
+          input: 10,
+          output: 5,
+          total_tokens: 15,
+          cost_usd: 0.001,
+          status: index % 11 === 0 ? 500 : 200,
+          via: index % 3 === 0 ? "peer-node" : "",
+        }, { timeZone: "UTC" }));
+      }
+      const rowsMap = Object.fromEntries(rows.map((row) => [row.id, row]));
+      await fs.writeFile(
+        path.join(paths.localMonthsDir, `${month}.json`),
+        JSON.stringify({ month, updatedAt: "2026-12-06T00:00:00Z", rows: rowsMap }),
+        { mode: 0o600 },
+      );
+
+      const forwardedRows = rows.filter((row) => row.via === "");
+      const oldSnapshot = buildMonthlySnapshot({
+        deviceId: oldDeviceId,
+        month,
+        rows: forwardedRows.slice(0, 250),
+        updatedAt: "2026-12-06T00:00:00Z",
+      }).snapshot;
+      const newSnapshot = buildMonthlySnapshot({
+        deviceId: "1111111111111111",
+        month,
+        rows,
+        updatedAt: "2026-12-06T00:00:00Z",
+      }).snapshot;
+
+      const audit = await runCaptured([...base, "--json", "devices", "audit"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+            identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+            state: { fallbackDeviceId: oldDeviceId },
+            activeTargetKey: null,
+            localSnapshots: [newSnapshot],
+            remoteDevices: [{ deviceId: oldDeviceId, displayName: "Old", months: [oldSnapshot] }],
+            summary: { devices: [] },
+          }),
+        }),
+      });
+      assert.equal(audit.exitCode, 0);
+      const findings = JSON.parse(audit.stdout).findings.filter((finding) => finding.day === day);
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].kind, "local_ledger_prefix_match");
+
+      // An older snapshot with more calls than the filtered local day cannot be
+      // a prefix; the single-candidate check must fall through to partial_overlap.
+      const overlongOldSnapshot = buildMonthlySnapshot({
+        deviceId: oldDeviceId,
+        month,
+        rows: [...forwardedRows, ...forwardedRows.map((row, index) => ({ ...row, id: `dup_${index}` }))],
+        updatedAt: "2026-12-06T00:00:00Z",
+      }).snapshot;
+      const overlongAudit = await runCaptured([...base, "--json", "devices", "audit"], {
+        homeDir: envSetup.homeDir,
+        createSyncEngineImpl: () => ({
+          inspectState: async () => ({
+            config: { repo: "", branch: "main", prefix: "devices", filterForwarded: true },
+            identity: { deviceId: "1111111111111111", displayName: "Main Box", source: "magpie" },
+            state: { fallbackDeviceId: oldDeviceId },
+            activeTargetKey: null,
+            localSnapshots: [newSnapshot],
+            remoteDevices: [{ deviceId: oldDeviceId, displayName: "Old", months: [overlongOldSnapshot] }],
+            summary: { devices: [] },
+          }),
+        }),
+      });
+      assert.equal(overlongAudit.exitCode, 0);
+      const overlongFindings = JSON.parse(overlongAudit.stdout).findings.filter((finding) => finding.day === day);
+      assert.equal(overlongFindings.length, 1);
+      assert.equal(overlongFindings[0].kind, "partial_overlap");
     });
   });
 

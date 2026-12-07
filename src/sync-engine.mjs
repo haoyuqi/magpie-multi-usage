@@ -30,7 +30,7 @@ import {
   resolveGitHubApiBaseUrl,
   resolvePluginDataDir,
 } from "./config.mjs";
-import { createGitHubRelayStore } from "./github-store.mjs";
+import { createGitHubRelayStore, isGitCommitSha } from "./github-store.mjs";
 import { NOOP_LOGGER } from "./logger.mjs";
 import {
   DEVICE_ID_PATTERN,
@@ -687,7 +687,7 @@ export function createSyncEngine({
     }
   }
 
-  async function pullSingleRemoteDevice({ store, verifiedTarget, targetCacheDir, deviceId, previousMeta, token }) {
+  async function pullSingleRemoteDevice({ store, verifiedTarget, targetCacheDir, deviceId, previousMeta, token, ref }) {
     if (!DEVICE_ID_PATTERN.test(deviceId)) {
       return {
         deviceId,
@@ -709,6 +709,7 @@ export function createSyncEngine({
       const manifestRes = await store.fetchDeviceManifest(deviceId, {
         etag: hasValidCommittedCache ? previousMeta?.etag || null : null,
         verified: verifiedTarget,
+        ref,
       });
 
       if (manifestRes.status === "not_modified" && hasValidCommittedCache) {
@@ -769,6 +770,7 @@ export function createSyncEngine({
           const fetched = await store.fetchDeviceMonth(deviceId, monthKey, {
             expectedSha256: expectedHash,
             verified: verifiedTarget,
+            ref,
           });
           if (fetched.status !== "ok") {
             throw new Error(`Unexpected response fetching ${deviceId}/${monthKey}.json.`);
@@ -938,11 +940,13 @@ export function createSyncEngine({
       if (typeof store.listAuthoritativeDeviceIds === "function") {
         try {
           listed = await store.listAuthoritativeDeviceIds();
-          authoritative = Boolean(listed.authoritative);
+          authoritative = listed.authoritative === true;
         } catch (treeErr) {
           if (treeErr?.code !== "GITHUB_TREE_TRUNCATED") {
             throw treeErr;
           }
+          // Truncated trees cannot pin a commit or prove the full device set, so
+          // fall back to a non-authoritative listing that preserves last-good.
           listed = await store.listDeviceIds();
           authoritative = false;
         }
@@ -995,6 +999,12 @@ export function createSyncEngine({
       };
     }
 
+    // The authoritative listing already identified one commit. Pin every
+    // manifest/month read to it so devices, manifests, and months cannot span
+    // different commits, and only prune when such a commit was obtained.
+    const pinnedRef = isGitCommitSha(listed.headCommitSha) ? listed.headCommitSha : undefined;
+    const canPrune = authoritative && Boolean(pinnedRef);
+
     const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
     const effectiveIdentity = resolvePinnedPublishIdentity(identity, state.pushedTargets?.[targetKey]);
     const listedAllSet = new Set(listed.deviceIds);
@@ -1011,10 +1021,11 @@ export function createSyncEngine({
         deviceId,
         previousMeta: previousRemote[deviceId] || {},
         token,
+        ref: pinnedRef,
       }),
     );
 
-    const nextRemoteDevices = authoritative ? {} : { ...previousRemote };
+    const nextRemoteDevices = canPrune ? {} : { ...previousRemote };
     const perDeviceOutcome = {};
     let hadFailure = false;
     let devicesOk = 0;
@@ -1045,7 +1056,7 @@ export function createSyncEngine({
     }
 
     let prunedDevices = [];
-    if (authoritative) {
+    if (canPrune) {
       const existingDirs = await readCachedDeviceDirs(targetCacheDir);
       const knownCandidateIds = new Set([
         ...Object.keys(previousRemote).filter((id) => DEVICE_ID_PATTERN.test(id)),
@@ -1070,7 +1081,7 @@ export function createSyncEngine({
           repoId: verifiedTarget.repoId,
           branch: verifiedTarget.branch,
           prefix: verifiedTarget.prefix,
-          ...(authoritative || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
+          ...(canPrune || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
           devices: nextRemoteDevices,
         },
       },
