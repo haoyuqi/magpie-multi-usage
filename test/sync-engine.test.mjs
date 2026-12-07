@@ -2403,6 +2403,91 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
     });
   });
 
+  it("supports remote-only refresh without a duplicate ingest or no-op summary rebuild", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        "utf8",
+      );
+
+      let clock = Date.parse("2026-11-28T03:00:00.000Z");
+      let ingestCalls = 0;
+      let listCalls = 0;
+      let failList = false;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:3425",
+        env: {},
+        now: () => clock,
+        fetchImpl: async () => {
+          ingestCalls += 1;
+          return Response.json({ rows: [], deleted: [], next_cursor: "empty", has_more: false });
+        },
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async () => {
+            listCalls += 1;
+            if (failList) {
+              const err = new Error("GitHub unavailable");
+              err.code = "REMOTE_LIST_FAILED";
+              throw err;
+            }
+            return { target, authoritative: true, deviceIds: [] };
+          },
+        })),
+      });
+      await saveConfig(dataDir, { repo: "owner/stub-repo", autoSyncIntervalMin: 3, pushEnabled: false });
+      await saveGitHubToken(dataDir, "github_pat_remote_only_1234");
+
+      // Boot's local refresh ingests once and builds the first summary.
+      const local = await engine.refresh({ push: false, pull: false, forcePush: false });
+      assert.equal(local.local.ok, true);
+      assert.ok(local.summary);
+      assert.equal(ingestCalls, 1);
+
+      // A due remote-only pull reuses that ingest and still rebuilds the summary.
+      const due = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(due.pull.ok, true);
+      assert.equal(due.pull.skipped, false);
+      assert.ok(due.summary);
+      assert.equal(ingestCalls, 1);
+      assert.equal(listCalls, 1);
+
+      // A fresh remote-only pull changes nothing, so it neither ingests nor rebuilds.
+      const fresh = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(fresh.pull.skipped, true);
+      assert.equal(fresh.pull.reason, "fresh");
+      assert.equal(fresh.summary, null);
+      assert.equal(ingestCalls, 1);
+      assert.equal(listCalls, 1);
+
+      // No pull at all also changes nothing.
+      const idle = await engine.refresh({ ingest: false, push: false, pull: false, forcePush: false });
+      assert.equal(idle.summary, null);
+      assert.equal(ingestCalls, 1);
+
+      // A remote-only refresh never publishes stale local data.
+      const skippedPush = await engine.refresh({ ingest: false, push: true, pull: false, forcePush: false });
+      assert.equal(skippedPush.push.skipped, true);
+      assert.equal(skippedPush.push.reason, "ingest_skipped");
+      assert.equal(skippedPush.summary, null);
+      assert.equal(ingestCalls, 1);
+
+      // A failed remote pull is not a no-op: its summary surfaces the failure.
+      clock += 200_000;
+      failList = true;
+      const failed = await engine.refresh({ ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false });
+      assert.equal(failed.pull.ok, false);
+      assert.equal(failed.pull.skipped, false);
+      assert.equal(failed.summary.sync.lastPullError, "GitHub unavailable");
+      assert.equal(ingestCalls, 1);
+    });
+  });
+
   it("supports read-only inspectState() and non-mutating testConnection({ recordState: false })", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");

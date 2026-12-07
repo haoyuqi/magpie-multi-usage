@@ -1360,6 +1360,7 @@ describe("real dashboard page controller (offline)", () => {
         push: false,
         pull: false,
         pullIfStale: true,
+        ingest: false,
       });
       assert.equal(document.getElementById("refresh-btn").disabled, false);
 
@@ -1546,6 +1547,88 @@ describe("real dashboard page controller (offline)", () => {
         await settleUntil(() => true);
         assert.equal(refreshCalls.length, 1, "Manual mode must skip boot pullIfStale");
         assert.deepEqual(refreshCalls[0], { range: "7d", device: "all", push: false, pull: false });
+      });
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it("keeps cached and local data intact when the boot remote-only phase is a no-op", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document);
+    const storedConfig = {
+      repo: "alice/private-usage",
+      branch: "main",
+      prefix: "devices",
+      deviceId: "1111111111111111",
+      deviceName: "Local",
+      lang: "en",
+      pushEnabled: true,
+      filterForwarded: true,
+      autoSyncIntervalMin: 3,
+      pushIntervalSec: 300,
+      tokenConfigured: true,
+      tokenSource: "file",
+      tokenHint: "gith...1234",
+    };
+    const localSummary = makeSummary("7d");
+    localSummary.devices = [makeDevice("1111111111111111", "Local", true, 3000)];
+    localSummary.sync = { ...localSummary.sync, repoConfigured: true, autoSyncIntervalMin: 3 };
+    const summaryCalls = [];
+    const refreshCalls = [];
+    const fetchImpl = async (input, init = {}) => {
+      const url = String(input);
+      if (url.startsWith("./api/config")) {
+        return response(storedConfig);
+      }
+      if (url.startsWith("./api/summary")) {
+        summaryCalls.push(new URLSearchParams(url.split("?")[1] || "").get("range") || "7d");
+        return response(localSummary);
+      }
+      if (url.startsWith("./api/refresh")) {
+        const body = init.body ? JSON.parse(init.body) : {};
+        refreshCalls.push(body);
+        if (body.ingest === false) {
+          return response({
+            summary: null,
+            local: { ok: true },
+            push: { ok: true, skipped: true },
+            pull: { ok: true, skipped: true, reason: "fresh" },
+          });
+        }
+        return response({
+          summary: localSummary,
+          local: { ok: true },
+          push: { ok: true, skipped: true },
+          pull: { ok: true, skipped: true },
+        });
+      }
+      throw new Error(`unexpected offline fetch: ${url}`);
+    };
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    const bars = () => {
+      const node = findByClass(document.getElementById("trend-container"), "bars");
+      return node ? node.children : [];
+    };
+    const deviceTabs = () => document.getElementById("device-tabs").children;
+    try {
+      await withFreshAppImport(async (moduleUrl) => {
+        await import(moduleUrl);
+        await settleUntil(
+          () => refreshCalls.length === 2 && document.getElementById("refresh-btn").disabled === false,
+          { message: "configured boot did not settle" },
+        );
+        assert.equal(summaryCalls.length, 1, "boot must render one cached summary");
+        assert.equal(refreshCalls[0].ingest, undefined);
+        assert.equal(refreshCalls[1].ingest, false);
+        assert.equal(bars().length, 7, "local rows must stay rendered after the no-op remote phase");
+        assert.equal(deviceTabs().length, 2, "no-op remote phase must not add or drop device tabs");
+        assert.match(document.getElementById("device-tabs").textContent, /Local/);
+        assert.doesNotMatch(document.getElementById("device-tabs").textContent, /Remote/);
+        await settleUntil(() => true);
+        assert.equal(summaryCalls.length, 1, "no-op remote phase must not reload the summary");
+        assert.equal(bars().length, 7);
       });
     } finally {
       restoreGlobals();

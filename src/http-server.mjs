@@ -330,9 +330,11 @@ export async function startHttpServer({
       const push = body.push !== false;
       const pull = body.pull !== false;
       const pullIfStale = body.pullIfStale === true;
+      const ingest = body.ingest !== false;
       const result = await syncEngine.refresh({
         range,
         deviceFilter,
+        ingest,
         push,
         pull,
         pullIfStale,

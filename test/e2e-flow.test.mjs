@@ -413,6 +413,25 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         assert.equal(refreshBody.pull.reason, "not_configured");
         assert.equal(refreshBody.summary.totals.calls, 1);
 
+        // 2b. Boot's stale remote phase is remote-only: it must not ingest again,
+        // and a no-op pull returns no summary for the UI to re-render.
+        const gatewayHitsBeforeRemoteOnly = gatewayHits;
+        const remoteOnly = await httpCall({
+          port: server.port,
+          method: "POST",
+          reqPath: "/api/refresh",
+          headers: authHeaders,
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true, ingest: false }),
+        });
+        assert.equal(remoteOnly.status, 200);
+        const remoteOnlyBody = JSON.parse(remoteOnly.text);
+        assert.equal(remoteOnlyBody.local.ok, true);
+        assert.equal(remoteOnlyBody.push.skipped, true);
+        assert.equal(remoteOnlyBody.pull.skipped, true);
+        assert.equal(remoteOnlyBody.pull.reason, "not_configured");
+        assert.equal(remoteOnlyBody.summary, null);
+        assert.equal(gatewayHits, gatewayHitsBeforeRemoteOnly, "remote-only boot phase must not re-ingest");
+
         // 3. Local-only summary reflects ingested usage with the local device healthy.
         const summary = await httpCall({
           port: server.port,
@@ -633,10 +652,11 @@ describe("end-to-end HTTP + sync + relay flow", () => {
           method: "POST",
           reqPath: "/api/refresh",
           headers: authHeaders,
-          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true, ingest: false }),
         })).text);
         assert.equal(pull1.pull.ok, true);
         assert.equal(pull1.pull.skipped, false);
+        assert.ok(pull1.summary);
         assert.equal(pull1.summary.totals.totalTokens, 500);
         assert.equal(pull1.summary.sync.autoSyncIntervalMin, 3);
         assert.equal(pull1.summary.sync.lastPullAt, "2026-11-28T03:00:00.000Z");
@@ -649,11 +669,12 @@ describe("end-to-end HTTP + sync + relay flow", () => {
           method: "POST",
           reqPath: "/api/refresh",
           headers: authHeaders,
-          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true, ingest: false }),
         })).text);
         assert.equal(pull2.pull.ok, true);
         assert.equal(pull2.pull.skipped, true);
         assert.equal(pull2.pull.reason, "fresh");
+        assert.equal(pull2.summary, null);
         assert.equal(fakeGitHub.operations.length, opsAfterPull1);
 
         await httpCall({
@@ -669,11 +690,12 @@ describe("end-to-end HTTP + sync + relay flow", () => {
           method: "POST",
           reqPath: "/api/refresh",
           headers: authHeaders,
-          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true }),
+          body: JSON.stringify({ range: "7d", device: "all", push: false, pull: false, pullIfStale: true, ingest: false }),
         })).text);
         assert.equal(pull3.pull.ok, true);
         assert.equal(pull3.pull.skipped, true);
         assert.equal(pull3.pull.reason, "manual_sync");
+        assert.equal(pull3.summary, null);
         assert.equal(fakeGitHub.operations.length, opsAfterPull1);
       } finally {
         await server.close();
