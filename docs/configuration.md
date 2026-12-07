@@ -122,10 +122,11 @@ Plugin state lives inside an isolated `<dataDir>`. The plugin service, hooks, an
 1. Environment variable: `MAGPIE_MULTI_USAGE_DATA_DIR`
 2. Plugin option: `options.dataDir`
 3. OS default:
-   - **Linux / macOS**: `$XDG_DATA_HOME/magpie-multi-usage` (defaults to `~/.local/share/magpie-multi-usage`)
+   - **macOS**: `$XDG_DATA_HOME/magpie-multi-usage` when `XDG_DATA_HOME` is set; otherwise preserves an existing trusted `~/.local/share/magpie-multi-usage`, or uses `~/Library/Application Support/magpie-multi-usage` (falling back to `~/.magpie-multi-usage` if needed) for fresh installs or when `~/.local/share` fails ancestor permission/symlink checks.
+   - **Linux**: `$XDG_DATA_HOME/magpie-multi-usage` when `XDG_DATA_HOME` is set; otherwise `~/.local/share/magpie-multi-usage`, falling back to `~/.magpie-multi-usage` when `~/.local/share` fails ancestor permission/symlink checks (for example `0775` under `umask 0002` or `0777`).
    - **Windows**: `%LOCALAPPDATA%\magpie-multi-usage` (falls back to `%USERPROFILE%\AppData\Local\magpie-multi-usage`)
 
-The service and gateway hooks check `<dataDir>` against the Magpie host directory when available, the effective `MAGPIE_CONFIG_DIR`, `$XDG_CONFIG_HOME/magpie`, and `~/.config/magpie` before using plugin storage. Keep the data directory and its ledger and cache paths separate from those locations. The service and hooks resolve the real path of the OS data base for the default location. Explicit `<dataDir>` overrides require a trusted path without symlinks.
+The service, gateway hooks, and CLI share the same resolver and check `<dataDir>` against the Magpie host directory when available, the effective `MAGPIE_CONFIG_DIR`, `$XDG_CONFIG_HOME/magpie`, and `~/.config/magpie` before using plugin storage. Explicit `MAGPIE_MULTI_USAGE_DATA_DIR`, `options.dataDir`, and `XDG_DATA_HOME` paths never fall back and require a trusted path without symlinks. When fallback storage is activated while a legacy `~/.local/share/magpie-multi-usage` directory exists under an untrusted parent, legacy data is not auto-imported and automatic publishing pauses until you confirm settings in the UI or CLI.
 
 Key paths inside `<dataDir>`:
 - `config.json` (`0600`) — non-sensitive persisted settings

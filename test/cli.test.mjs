@@ -1997,4 +1997,63 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.deepEqual(unstableSeedPorts, [2, 3, 4]);
     });
   });
+
+  it("reports fallback storage and unimported legacy warnings in doctor and commits fallback on config set", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const magpieDir = path.join(homeDir, ".config", "magpie");
+      const realShare = path.join(dir, "real-share");
+      const localDir = path.join(homeDir, ".local");
+      const localShare = path.join(localDir, "share");
+      const legacyDir = path.join(localShare, "magpie-multi-usage");
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(magpieDir, "settings.json"), JSON.stringify({ port: 3425 }), { mode: 0o600 });
+      await fs.mkdir(localDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(realShare, "magpie-multi-usage"), { recursive: true, mode: 0o700 });
+      await fs.symlink(realShare, localShare);
+
+      const doc = await runCaptured(["--magpie-config-dir", magpieDir, "--json", "doctor"], {
+        homeDir,
+        env: {},
+        platform: "linux",
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(doc.exitCode, 0);
+      const report = JSON.parse(doc.stdout);
+      const trustCheck = report.checks.find((c) => c.name === "platform_trust");
+      const legacyCheck = report.checks.find((c) => c.name === "legacy_storage");
+      assert.equal(trustCheck.status, "ok");
+      assert.match(trustCheck.message, /Trusted fallback dataDir verified/);
+      assert.equal(legacyCheck.status, "warn");
+      assert.equal(legacyCheck.code, "SYMLINK");
+      // doctor remains zero-write
+      await assert.rejects(fs.lstat(path.join(homeDir, ".magpie-multi-usage")), { code: "ENOENT" });
+
+      // Explicit untrusted --data-dir fails closed with structured reason
+      const explicitFail = await runCaptured(["--data-dir", legacyDir, "--magpie-config-dir", magpieDir, "--json", "doctor"], {
+        homeDir,
+        env: {},
+        platform: "linux",
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(explicitFail.exitCode, 3);
+      const failReport = JSON.parse(explicitFail.stdout);
+      const failTrust = failReport.checks.find((c) => c.name === "platform_trust");
+      assert.equal(failTrust.status, "fail");
+      assert.equal(failTrust.reason, "SYMLINK");
+
+      // config set commits .storage-ready and acknowledges legacy fallback
+      const saved = await runCaptured(["--magpie-config-dir", magpieDir, "--json", "config", "set", "deviceName", "MyLinux"], {
+        homeDir,
+        env: {},
+        platform: "linux",
+      });
+      assert.equal(saved.exitCode, 0);
+      const marker = JSON.parse(await fs.readFile(path.join(homeDir, ".magpie-multi-usage", ".storage-ready"), "utf8"));
+      assert.equal(marker.legacyAcknowledged, true);
+    });
+  });
 });

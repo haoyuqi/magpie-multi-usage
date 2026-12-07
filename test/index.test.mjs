@@ -232,5 +232,78 @@ describe("index.mjs plugin entrypoint", () => {
       assert.ok(raw.includes("server.closed"));
     });
   });
+
+  it("emits sanitized rate-limited stderr diagnostics on startup and bind failures, and commits fallback storage", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    await withTempDir(async (dir) => {
+      const captured = [];
+      const origWrite = process.stderr.write;
+      process.stderr.write = (chunk) => {
+        captured.push(String(chunk));
+        return true;
+      };
+      try {
+        const realTarget = path.join(dir, "real-target");
+        const symlinkParent = path.join(dir, "symlink-parent");
+        await fs.mkdir(realTarget, { mode: 0o700 });
+        await fs.symlink(realTarget, symlinkParent);
+        const badData = path.join(symlinkParent, "data");
+        await plugin.server({ directory: path.join(dir, "magpie") }, { port: 0, dataDir: badData });
+        // Immediate duplicate failure is rate-limited
+        await plugin.server({ directory: path.join(dir, "magpie") }, { port: 0, dataDir: badData });
+        assert.equal(captured.length, 1);
+        assert.match(captured[0], /\[magpie-multi-usage\] startup failed: code=INSECURE_PATH/);
+        assert.match(captured[0], /reason=SYMLINK/);
+        assert.match(captured[0], /hint=run 'magpie-multi-usage doctor'/);
+
+        // Diagnostic writer errors and mode fields never crash plugin.server()
+        const modeErr = Object.assign(new Error("bad"), { code: "INSECURE_PATH", reason: "WORLD_WRITABLE_ANCESTOR", mode: "0777" });
+        const throwingOpts = Object.defineProperty({}, "port", { enumerable: true, get() { throw modeErr; } });
+        process.stderr.write = () => { throw new Error("EPIPE"); };
+        assert.deepEqual(await plugin.server({}, throwingOpts), {});
+      } finally {
+        process.stderr.write = origWrite;
+      }
+
+      // Test automatic fallback storage activation when default ~/.local/share is a symlink (untrusted ancestor)
+      const fakeHome = path.join(dir, "fake-home");
+      const realShare = path.join(dir, "real-share");
+      const localDir = path.join(fakeHome, ".local");
+      const localShare = path.join(localDir, "share");
+      await fs.mkdir(localDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(realShare, "magpie-multi-usage"), { recursive: true, mode: 0o700 });
+      await fs.symlink(realShare, localShare);
+      const prevHome = process.env.HOME;
+      const prevXdg = process.env.XDG_DATA_HOME;
+      const prevData = process.env[DATA_DIR_ENV];
+      try {
+        process.env.HOME = fakeHome;
+        delete process.env.XDG_DATA_HOME;
+        delete process.env[DATA_DIR_ENV];
+        const handle = await startPluginServer({ directory: path.join(fakeHome, ".config", "magpie") }, { port: 0 });
+        try {
+          assert.equal(handle.listening, true);
+          const expectedFallback = process.platform === "darwin"
+            ? path.join(fakeHome, "Library", "Application Support", "magpie-multi-usage")
+            : path.join(fakeHome, ".magpie-multi-usage");
+          const marker = JSON.parse(await fs.readFile(path.join(expectedFallback, ".storage-ready"), "utf8"));
+          assert.equal(marker.version, 1);
+          assert.equal(marker.legacyUnimported?.reason, "SYMLINK");
+          assert.equal(marker.legacyAcknowledged, false);
+        } finally {
+          await stopPluginServerForTests();
+        }
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prevXdg;
+        if (prevData === undefined) delete process.env[DATA_DIR_ENV];
+        else process.env[DATA_DIR_ENV] = prevData;
+      }
+    });
+  });
 });
 

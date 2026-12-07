@@ -1,10 +1,48 @@
-import { DEFAULT_CONFIG } from "./src/config.mjs";
+import { commitFallbackStorageMarker, DEFAULT_CONFIG } from "./src/config.mjs";
 import { DEFAULT_PORT, startHttpServer } from "./src/http-server.mjs";
 import { createLogger } from "./src/logger.mjs";
 import { getPluginSyncEngine } from "./src/sync-engine.mjs";
 
 let startedPromise = null;
 let activeHandle = null;
+let lastStartupDiagnosticKey = "";
+let lastStartupDiagnosticAt = 0;
+
+const DIAGNOSTIC_RATE_LIMIT_MS = 60_000;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+
+function sanitizeDiagnosticField(value, maxLen = 160) {
+  return String(value).replace(CONTROL_CHARS_RE, " ").trim().slice(0, maxLen);
+}
+
+function reportStartupDiagnostic(stage, err, { stderr = process.stderr, now = Date.now } = {}) {
+  const code = sanitizeDiagnosticField(err?.code || "STARTUP_FAILED", 48);
+  const reason = sanitizeDiagnosticField(err?.reason || "", 48);
+  const mode = sanitizeDiagnosticField(err?.mode || "", 16);
+  const key = `${stage}:${code}:${reason}:${mode}`;
+  const ts = now();
+  if (key === lastStartupDiagnosticKey && ts - lastStartupDiagnosticAt < DIAGNOSTIC_RATE_LIMIT_MS) {
+    return;
+  }
+  lastStartupDiagnosticKey = key;
+  lastStartupDiagnosticAt = ts;
+
+  const parts = [`[magpie-multi-usage] ${sanitizeDiagnosticField(stage, 32)} failed: code=${code}`];
+  if (reason) {
+    parts.push(`reason=${reason}`);
+  }
+  if (mode) {
+    parts.push(`mode=${mode}`);
+  }
+  if (code === "INSECURE_PATH" || code === "DATA_DIR_INSIDE_MAGPIE") {
+    parts.push("hint=run 'magpie-multi-usage doctor' to inspect storage trust");
+  }
+  try {
+    stderr.write(`${parts.join(" ")}\n`);
+  } catch {
+    // Never throw from startup diagnostic reporting.
+  }
+}
 
 function resolveServicePort(options) {
   const candidate = Number(options?.port);
@@ -42,6 +80,13 @@ export function startPluginServer(input = {}, options = {}) {
       });
       await engine.verifyPluginStorage();
       const { dataDir } = engine;
+      if (engine.storageResolution?.fallbackUsed) {
+        await commitFallbackStorageMarker(dataDir, {
+          legacyUnimported: engine.storageResolution.legacyUnimported,
+          magpieConfigDir,
+          knownHostDirs: engine.getPluginHostDirs(),
+        });
+      }
       const logger = createLogger({
         dataDir,
         magpieConfigDir,
@@ -69,7 +114,8 @@ export function startPluginServer(input = {}, options = {}) {
             startedPromise = null;
           }
         },
-        () => {
+        (bindErr) => {
+          reportStartupDiagnostic("bind", bindErr);
           if (activeHandle === handle) {
             activeHandle = null;
             startedPromise = null;
@@ -94,6 +140,8 @@ export async function stopPluginServerForTests() {
   const handle = activeHandle;
   activeHandle = null;
   startedPromise = null;
+  lastStartupDiagnosticKey = "";
+  lastStartupDiagnosticAt = 0;
   if (handle) {
     await handle.close();
   }
@@ -104,8 +152,8 @@ export default {
   server: async (input = {}, options = {}) => {
     try {
       await startPluginServer(input, options);
-    } catch {
-      // Never crash Magpie plugin host on startup failure.
+    } catch (err) {
+      reportStartupDiagnostic("startup", err);
     }
     return {};
   },

@@ -2969,3 +2969,68 @@ function createStubStoreFactory(overrides = {}) {
     };
   };
 }
+
+describe("legacy fallback auto-publish guard", () => {
+  it("pauses automatic publishing until legacy fallback is acknowledged and resumes after explicit push", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "fallback-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await saveConfig(dataDir, {
+        repo: "owner/stub-repo",
+        branch: "work",
+        pushEnabled: true,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_stub_token");
+      await fs.writeFile(
+        path.join(dataDir, ".storage-ready"),
+        JSON.stringify({
+          version: 1,
+          committedAt: "2026-12-07T00:00:00Z",
+          legacyUnimported: {
+            path: path.join(dir, "legacy"),
+            code: "INSECURE_PATH",
+            reason: "WORLD_WRITABLE_ANCESTOR",
+            failedPath: dir,
+            mode: "0777",
+            acknowledged: false,
+          },
+          legacyAcknowledged: false,
+        }),
+        { mode: 0o600 },
+      );
+
+      let publishCalls = 0;
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        gatewayBaseUrl: "http://127.0.0.1:1",
+        storeFactory: createStubStoreFactory({
+          publishDevice: async () => {
+            publishCalls += 1;
+            return { commitSha: "sha-1", publishedMonths: [] };
+          },
+        }),
+      });
+
+      const before = await engine.inspectState({ persistFallback: false });
+      assert.equal(before.summary.sync.legacyUnimported?.reason, "WORLD_WRITABLE_ANCESTOR");
+      assert.equal(before.summary.sync.legacyUnimported?.acknowledged, false);
+
+      const autoSkipped = await engine.pushLocal({ automatic: true, skipIngest: true });
+      assert.equal(autoSkipped.skipped, true);
+      assert.equal(autoSkipped.reason, "legacy_fallback_unacknowledged");
+      assert.equal(publishCalls, 0);
+
+      // Explicit force push acknowledges fallback storage and proceeds
+      await engine.pushLocal({ force: true, skipIngest: true });
+      const after = await engine.inspectState({ persistFallback: false });
+      assert.equal(after.summary.sync.legacyUnimported, null);
+
+      const autoAfterAck = await engine.pushLocal({ automatic: true, skipIngest: true });
+      assert.notEqual(autoAfterAck.reason, "legacy_fallback_unacknowledged");
+    });
+  });
+});

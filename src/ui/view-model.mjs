@@ -22,6 +22,7 @@ export const MESSAGES = Object.freeze({
     syncPushLabel: "Pushed",
     syncPullErrorPrefix: "Remote pull failed",
     syncPushErrorPrefix: "Publish failed",
+    legacyFallbackBanner: "Using fallback data directory; previous data was not auto-imported due to unsafe parent folder permissions. Auto-publish is paused until you save Settings.",
     never: "Never",
     kpiRequests: "Calls",
     kpiErrorsSuffix: "failed",
@@ -175,6 +176,7 @@ export const MESSAGES = Object.freeze({
     syncPushLabel: "推送",
     syncPullErrorPrefix: "远端拉取失败",
     syncPushErrorPrefix: "本地推送失败",
+    legacyFallbackBanner: "已自动切换到可信数据目录；旧目录因父目录权限不安全未自动导入。自动推送已暂停，请在设置中确认保存后恢复。",
     never: "从未",
     kpiRequests: "调用次数",
     kpiErrorsSuffix: "失败",
@@ -711,11 +713,18 @@ export function formatSyncFooterMeta(sync, lang = "en") {
 }
 
 export function extractSyncBanners(sync, deviceWarnings = [], lang = "en") {
+  const banners = [];
+  if (sync?.legacyUnimported && !sync.legacyUnimported.acknowledged) {
+    banners.push({
+      kind: "legacy",
+      status: "warn",
+      text: t(lang, "legacyFallbackBanner"),
+    });
+  }
   if (!sync?.repoConfigured) {
-    return [];
+    return banners;
   }
   const warnings = Array.isArray(deviceWarnings) ? deviceWarnings : [];
-  const banners = [];
   if (sync.lastPullError && !warnings.some((warn) => warn && warn.lastError === sync.lastPullError)) {
     banners.push({
       kind: "pull",
