@@ -2,12 +2,14 @@
 
 [English](README.md) | **简体中文**
 
-一个为 [Magpie](https://github.com/yetone/magpie) 打造的多端 Token 用量汇总插件：即使你在不同电脑、服务器上各自用着**不同的 Magpie 配置**（没有开启云同步，或同步的不是同一份配置），也能在一个页面里看清所有设备的总用量——**不合并你的配置、不用提供备份密码、也不暴露本地端口**。
+公司电脑、家里电脑、无头服务器各自用着独立的 [Magpie](https://github.com/yetone/magpie)？不用合并账号配置、不用交出备份口令、也不暴露本地端口，在一个看板里看清所有设备的 Token 用量、缓存命中率与预估费用。
 
-Magpie 自带的云同步（WebDAV / S3 / Azure / GitHub）只在多台设备同步**同一份配置**时才会合并用量。如果你把公司电脑、个人电脑、Linux 服务器等分开配置，Magpie 不会把它们的用量合在一起。`magpie-multi-usage` 会把每台设备脱敏后的用量统计存到你自己的私有 GitHub 仓库里，再在插件页面中汇总展示。
+装上即可**零配置**查看本机 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI 等 Agent 的分时与历史用量，并附带无头命令行工具（CLI）。需要把未共享同一份 Magpie 云同步的多台设备汇总到一起时，只需 1 分钟绑定你自己的私有 GitHub 仓库——每台设备仅提交脱敏后的每日聚合计数，绝不触碰提示词、响应内容或密钥。
+
+![Magpie 多端用量看板截图](docs/images/overview-zh-dark.png)
 
 > [!NOTE]
-> 如果你的所有设备本来就在用 Magpie 自带的云同步共享同一份配置，直接开启 Magpie 里的用量同步即可，不需要这个插件。
+> Magpie 自带的云同步（WebDAV / S3 / Azure / GitHub）只在多台设备同步**同一份配置**时合并用量。如果你的所有设备本来就在共享同一份 Magpie 配置，直接开启原生用量同步即可。
 
 ## 功能特性
 
