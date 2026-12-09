@@ -8,6 +8,7 @@ import {
   buildMonthlySnapshot,
   computeCacheHitRatio,
   computeMonthContentHash,
+  createFeedRowNormalizer,
   formatLocalDateParts,
   formatLocalHourParts,
   getDateRangeBounds,
@@ -18,6 +19,17 @@ import {
 } from "../src/aggregator.mjs";
 
 describe("aggregator", () => {
+  it("reuses a feed normalizer across rows without sharing reporting zones between batches", () => {
+    const normalizeUtc = createFeedRowNormalizer({ timeZone: "UTC" });
+    const normalizeLosAngeles = createFeedRowNormalizer({ timeZone: "America/Los_Angeles" });
+    const first = { id: "first", t: "2026-12-01T04:30:00Z" };
+    const second = { id: "second", t: "2026-12-01T08:30:00Z" };
+
+    assert.equal(normalizeLosAngeles(first).month, "2026-11");
+    assert.equal(normalizeUtc(first).day, "2026-12-01");
+    assert.equal(normalizeLosAngeles(second).day, "2026-12-01");
+    assert.deepEqual(normalizeLosAngeles(second), normalizeFeedRow(second, { timeZone: "America/Los_Angeles" }));
+  });
   it("normalizes rows, separates cache tokens from input, filters via calls, and computes stable content hashes", () => {
     const rows = [
       normalizeFeedRow({

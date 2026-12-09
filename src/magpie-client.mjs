@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { isValidCalendarMonth, normalizeFeedRow } from "./aggregator.mjs";
+import { createFeedRowNormalizer, isValidCalendarMonth } from "./aggregator.mjs";
 import {
   assertContainedPath,
   ensureDir,
@@ -435,16 +435,7 @@ async function readLocalMonthRows(localMonthsDir, month) {
   ) {
     throw new MagpieClientError("LOCAL_LEDGER_INVALID", `Local monthly ledger at ${monthFile} has an invalid structure.`);
   }
-  const out = Object.create(null);
-  for (const key of Object.keys(result.value.rows)) {
-    Object.defineProperty(out, key, {
-      value: result.value.rows[key],
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return out;
+  return result.value.rows;
 }
 
 async function rebuildRowIndexFromMonths(localMonthsDir, months) {
@@ -589,17 +580,19 @@ export async function syncLocalLedger({
 
     async function getMonthMap(month) {
       if (!loadedMonths.has(month)) {
-        loadedMonths.set(month, await readLocalMonthRows(paths.localMonthsDir, month));
+        const rows = await readLocalMonthRows(paths.localMonthsDir, month);
+        loadedMonths.set(month, Object.assign(Object.create(null), rows));
       }
       return loadedMonths.get(month);
     }
 
+    const normalizeRow = createFeedRowNormalizer({ timeZone });
     let rowsIngested = 0;
     let rowsDeleted = 0;
 
     for (const event of feed.events) {
       if (event.type === "upsert") {
-        const normalized = normalizeFeedRow(event.row, { timeZone });
+        const normalized = normalizeRow(event.row);
         const previousMonth = Object.prototype.hasOwnProperty.call(rowIndex, normalized.id)
           ? rowIndex[normalized.id]
           : null;

@@ -97,23 +97,22 @@ function formatModelKey(provider, model) {
   return `${cleanProvider}/${cleanModel}`;
 }
 
-/**
- * Format an ISO timestamp (or Date / epoch ms) into YYYY-MM-DD and YYYY-MM in
- * the requested timezone (defaults to the local runtime timezone).
- */
-export function formatLocalDateParts(timestamp, timeZone) {
-  const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
-  if (Number.isNaN(date.getTime())) {
-    throw new AggregatorError("INVALID_TIMESTAMP", `Invalid timestamp: ${String(timestamp)}`);
-  }
-
-  const formatter = new Intl.DateTimeFormat("en-CA", {
+function createDateFormatter(timeZone) {
+  return new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   });
-  const parts = formatter.formatToParts(date);
+}
+
+function formatDateParts(timestamp, getFormatter) {
+  const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    throw new AggregatorError("INVALID_TIMESTAMP", `Invalid timestamp: ${String(timestamp)}`);
+  }
+
+  const parts = getFormatter().formatToParts(date);
   const year = parts.find((p) => p.type === "year")?.value;
   const month = parts.find((p) => p.type === "month")?.value;
   const day = parts.find((p) => p.type === "day")?.value;
@@ -127,6 +126,11 @@ export function formatLocalDateParts(timestamp, timeZone) {
     day: `${year}-${month}-${day}`,
     month: `${year}-${month}`,
   };
+}
+
+/** Format a timestamp as YYYY-MM-DD and YYYY-MM in the reporting time zone. */
+export function formatLocalDateParts(timestamp, timeZone) {
+  return formatDateParts(timestamp, () => createDateFormatter(timeZone));
 }
 
 /**
@@ -236,11 +240,22 @@ export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForward
   return points;
 }
 
+/** Reuse one reporting-zone formatter for a batch of feed rows. */
+export function createFeedRowNormalizer({ timeZone } = {}) {
+  let formatter;
+  const getFormatter = () => (formatter ??= createDateFormatter(timeZone));
+  return (rawRow) => normalizeFeedRowWith(rawRow, getFormatter);
+}
+
 /**
  * Normalize a raw Magpie feed row into a strictly non-sensitive ledger record.
  * Strips all unapproved fields and validates calendar date/month consistency.
  */
 export function normalizeFeedRow(rawRow, { timeZone } = {}) {
+  return normalizeFeedRowWith(rawRow, () => createDateFormatter(timeZone));
+}
+
+function normalizeFeedRowWith(rawRow, getFormatter) {
   if (rawRow === null || typeof rawRow !== "object" || Array.isArray(rawRow)) {
     throw new AggregatorError("INVALID_ROW", "Feed row must be an object.");
   }
@@ -254,7 +269,7 @@ export function normalizeFeedRow(rawRow, { timeZone } = {}) {
   if (rawTime === undefined || rawTime === null || rawTime === "") {
     throw new AggregatorError("INVALID_ROW", `Feed row ${id} is missing timestamp t.`);
   }
-  const dateParts = formatLocalDateParts(rawTime, timeZone);
+  const dateParts = formatDateParts(rawTime, getFormatter);
 
   let day = dateParts.day;
   if (rawRow.day !== undefined && rawRow.day !== null && rawRow.day !== "") {
@@ -386,17 +401,17 @@ export function computeMonthContentHash(snapshot) {
 }
 
 /**
- * Build a schemaVersion 1 monthly aggregate snapshot (<YYYY-MM>.json) from
- * normalized local rows.
+ * Aggregate normalized local rows. Optional bounds retain days outside the
+ * selection for coverage while skipping their totals and breakdowns.
  */
-export function buildMonthlySnapshot({
+export function buildMonthlySnapshotData({
   deviceId,
   month,
   rows = [],
   revision = 1,
   updatedAt = new Date().toISOString(),
   filterForwarded = true,
-}) {
+}, bounds) {
   if (!deviceId || typeof deviceId !== "string") {
     throw new AggregatorError("INVALID_DEVICE_ID", "deviceId is required.");
   }
@@ -416,6 +431,15 @@ export function buildMonthlySnapshot({
 
     if (filterForwarded && row.via !== "") {
       dayBucket.excludedForwarded += 1;
+      continue;
+    }
+
+    // Unexpected persisted values still go through normal aggregation, where
+    // numeric and property-key coercion can surface a damaged ledger.
+    if (bounds && typeof row.day === "string" && (row.day < bounds.startDay || row.day > bounds.endDay)
+      && typeof row.status === "number" && typeof row.in === "number" && typeof row.out === "number"
+      && typeof row.cacheRead === "number" && typeof row.cacheWrite === "number" && typeof row.cost === "number"
+      && typeof row.agent === "string" && typeof row.provider === "string") {
       continue;
     }
 
@@ -446,7 +470,7 @@ export function buildMonthlySnapshot({
     });
   }
 
-  const snapshot = {
+  return {
     schemaVersion: SCHEMA_VERSION,
     deviceId,
     month,
@@ -454,11 +478,12 @@ export function buildMonthlySnapshot({
     updatedAt,
     days: sortedDays,
   };
+}
 
-  return {
-    snapshot,
-    sha256: computeMonthContentHash(snapshot),
-  };
+/** Build a complete monthly snapshot and stable content hash for the relay. */
+export function buildMonthlySnapshot(options) {
+  const snapshot = buildMonthlySnapshotData(options);
+  return { snapshot, sha256: computeMonthContentHash(snapshot) };
 }
 
 /**

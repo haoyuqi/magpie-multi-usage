@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import vm from "node:vm";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
 import { loadConfig, saveConfig, saveGitHubToken } from "../src/config.mjs";
@@ -483,6 +484,37 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         }
       }
     });
+  });
+
+  it("opens the bridge service without waiting for fallback port options", async () => {
+    const source = await fs.readFile(new URL("../page/boot.js", import.meta.url), "utf8");
+    const targets = [];
+    let optionReads = 0;
+    const status = {};
+    const timers = [];
+    const context = {
+      URL,
+      URLSearchParams,
+      setTimeout: (callback) => timers.push(callback),
+      document: { getElementById: (id) => id === "status" ? status : {} },
+      location: { hostname: "localhost", href: "http://localhost/launcher", replace: (target) => targets.push(target) },
+    };
+    const magpie = {
+      ready: Promise.resolve({ dark: true, lang: "zh-CN" }),
+      service: "http://127.0.0.1:18801/service?host=1#section",
+      options: { get: async () => { optionReads += 1; return { port: 18800 }; } },
+    };
+    await vm.runInNewContext(source, { ...context, window: { magpie } });
+    assert.equal(optionReads, 0);
+    assert.equal(targets[0], "http://127.0.0.1:18801/service?host=1&theme=dark&lang=zh-CN#section");
+
+    timers[0]();
+    assert.match(status.textContent, /127\.0\.0\.1:18801/);
+
+    delete magpie.service;
+    await vm.runInNewContext(source, { ...context, window: { magpie } });
+    assert.equal(optionReads, 1);
+    assert.equal(targets[1], "http://127.0.0.1:18800/?theme=dark&lang=zh-CN");
   });
 
   it("enforces sandbox invariants on page/ and never writes inside Magpie input.directory", async () => {

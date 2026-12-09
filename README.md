@@ -38,7 +38,7 @@ Works out of the box with zero configuration for local usage across Claude Code,
   magpie plugin add /path/to/magpie-multi-usage
   ```
 
-Open **Multi-Device Usage** (**多端用量**) in the Magpie sidebar — local usage loads automatically with no extra configuration.
+Open **Multi-Device Usage** (**多端用量**) in the Magpie sidebar — the default **7d** view shows cached usage first, without waiting for GitHub. Local usage then refreshes automatically with no extra configuration.
 
 ## Multi-Device Aggregation Setup
 

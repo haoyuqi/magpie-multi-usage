@@ -39,16 +39,6 @@
     // Older hosts may not expose magpie.service.
   }
 
-  try {
-    const opts = await window.magpie?.options?.get?.();
-    const configuredPort = Number(opts?.port);
-    if (Number.isInteger(configuredPort) && configuredPort >= 1024 && configuredPort <= 65535) {
-      port = configuredPort;
-    }
-  } catch {
-    // Keep DEFAULT_PORT.
-  }
-
   const params = new URLSearchParams();
   if (theme) {
     params.set("theme", theme);
@@ -77,13 +67,15 @@
     }
   }
 
-  function armFallbackNotice(targetPort) {
+  function armFallbackNotice(loopbackHost) {
     setTimeout(() => {
       const status = document.getElementById("status");
       if (!status) {
         return;
       }
-      status.textContent = `Local Multi-Device Usage service is not responding on 127.0.0.1:${targetPort}.`;
+      status.textContent = loopbackHost
+        ? `Local Multi-Device Usage service is not responding on ${loopbackHost}.`
+        : "The Multi-Device Usage service is not responding.";
       if (document.getElementById("retry-btn")) {
         return;
       }
@@ -100,10 +92,32 @@
 
   const query = params.toString();
   if (serviceUrl) {
-    const sep = serviceUrl.includes("?") ? "&" : "?";
-    armFallbackNotice(port);
-    location.replace(query ? `${serviceUrl}${sep}${query}` : serviceUrl);
+    let loopbackHost;
+    try {
+      const target = new URL(serviceUrl, location.href);
+      if (isLoopbackHostname(target.hostname) && target.hostname) {
+        loopbackHost = target.host;
+      }
+    } catch {
+      // A malformed bridge URL still gets the generic retry notice.
+    }
+    const fragmentIndex = serviceUrl.indexOf("#");
+    const base = fragmentIndex === -1 ? serviceUrl : serviceUrl.slice(0, fragmentIndex);
+    const fragment = fragmentIndex === -1 ? "" : serviceUrl.slice(fragmentIndex);
+    const sep = base.includes("?") ? "&" : "?";
+    armFallbackNotice(loopbackHost);
+    location.replace(query ? `${base}${sep}${query}${fragment}` : serviceUrl);
     return;
+  }
+
+  try {
+    const opts = await window.magpie?.options?.get?.();
+    const configuredPort = Number(opts?.port);
+    if (Number.isInteger(configuredPort) && configuredPort >= 1024 && configuredPort <= 65535) {
+      port = configuredPort;
+    }
+  } catch {
+    // Keep DEFAULT_PORT.
   }
 
   const directTarget = query
@@ -115,7 +129,7 @@
     return;
   }
 
-  armFallbackNotice(port);
+  armFallbackNotice(`127.0.0.1:${port}`);
   location.replace(directTarget);
 })();
 

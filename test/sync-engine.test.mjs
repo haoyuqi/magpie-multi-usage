@@ -2576,6 +2576,49 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
     });
   });
 
+  it("keeps ranged summaries equivalent to full ledger aggregation and preserves device coverage", async () => {
+    await withTempDir(async (dataDir) => {
+      const magpieConfigDir = path.join(dataDir, "magpie");
+      const { localMonthsDir } = getConfigPaths(dataDir);
+      await fs.mkdir(magpieConfigDir);
+      await fs.mkdir(localMonthsDir);
+      await fs.writeFile(path.join(magpieConfigDir, "usage-computer.json"), JSON.stringify({ id: "1111111111111111" }));
+      for (const [month, days] of [
+        ["2026-09", ["30"]],
+        ["2026-11", ["07", "08", "30"]],
+        ["2026-12", ["01", "02", "06", "07"]],
+      ]) {
+        const rows = Object.fromEntries(days.map((day) => [day, normalizeFeedRow({
+          id: day,
+          t: `${month}-${day}T08:00:00Z`,
+          model: `model-${day}`,
+          in: 10,
+          via: day === "01" ? "forwarded" : "",
+        }, { timeZone: "UTC" })]));
+        await fs.writeFile(path.join(localMonthsDir, `${month}.json`), JSON.stringify({ rows }), { mode: 0o600 });
+      }
+      const engine = createSyncEngine({ dataDir, magpieConfigDir, timeZone: "UTC" });
+      for (const range of ["today", "7d", "30d", "all"]) {
+        const options = { range, todayDay: "2026-12-06" };
+        const summary = await engine.getSummary(options);
+        const inspected = await engine.inspectState(options);
+        assert.deepEqual(summary, inspected.summary);
+        assert.equal(inspected.localSnapshots[0].days["2026-09-30"].calls, 1);
+        assert.deepEqual(summary.devices[0].coverage, {
+          firstDay: "2026-09-30",
+          lastDay: "2026-12-07",
+        });
+      }
+      const historicalMonth = path.join(localMonthsDir, "2026-09.json");
+      const ledger = JSON.parse(await fs.readFile(historicalMonth, "utf8"));
+      ledger.rows["30"].cost = { toString: null, valueOf: null };
+      await fs.writeFile(historicalMonth, JSON.stringify(ledger));
+      const options = { range: "7d", todayDay: "2026-12-06" };
+      await assert.rejects(() => engine.inspectState(options), TypeError);
+      await assert.rejects(() => engine.getSummary(options), TypeError);
+    });
+  });
+
   it("supports read-only inspectState() and non-mutating testConnection({ recordState: false })", async () => {
     await withTempDir(async (dir) => {
       const dataDir = path.join(dir, "plugin-data");
