@@ -726,12 +726,7 @@ function canonicalizeValue(value) {
     for (const key of Object.keys(value).sort()) {
       const next = value[key];
       if (next !== undefined) {
-        Object.defineProperty(sorted, key, {
-          value: canonicalizeValue(next),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
+        sorted[key] = canonicalizeValue(next);
       }
     }
     return sorted;

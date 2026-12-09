@@ -810,7 +810,7 @@ function renderSyncFooter(summary) {
   footer.appendChild(el("span", "", formatSyncFooterMeta(summary.sync, state.lang)));
 }
 
-function renderDashboard() {
+function renderDashboard({ footerOnly = false } = {}) {
   const summary = state.summary;
   if (!summary) {
     return;
@@ -823,13 +823,15 @@ function renderDashboard() {
     return;
   }
 
-  renderHeaderCost(summary);
-  renderDeviceTabs(summary.devices || []);
-  renderBanners(summary);
-  renderKpis(summary);
-  renderTrendChart(summary);
-  renderDevicesList(summary);
-  renderBreakdownList(summary);
+  if (!footerOnly) {
+    renderHeaderCost(summary);
+    renderDeviceTabs(summary.devices || []);
+    renderBanners(summary);
+    renderKpis(summary);
+    renderTrendChart(summary);
+    renderDevicesList(summary);
+    renderBreakdownList(summary);
+  }
   renderSyncFooter(summary);
 }
 
@@ -1063,16 +1065,13 @@ async function loadConfigMeta() {
     const cfg = await apiFetch("./api/config");
     state.config = cfg;
     state.langPref = cfg.lang || "auto";
-    if (!state.queryLang) {
-      const nextLang = resolveEffectiveLang(state.langPref);
-      if (nextLang !== state.lang) {
-        state.lang = nextLang;
-        renderStaticText();
-      }
+    const nextLang = state.queryLang || resolveEffectiveLang(state.langPref);
+    const languageChanged = nextLang !== state.lang;
+    if (languageChanged) {
+      state.lang = nextLang;
+      renderStaticText();
     }
-    if (state.summary) {
-      renderDashboard();
-    }
+    renderDashboard({ footerOnly: !languageChanged });
   } catch {
     // Non-fatal metadata fetch.
   }

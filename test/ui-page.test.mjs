@@ -331,6 +331,66 @@ function installGlobals(document, window, fetchImpl) {
 }
 
 describe("real dashboard page controller (offline)", () => {
+  for (const lang of ["en", "zh"]) {
+    it(`handles late boot config with the ${lang} preference while Settings is open`, async () => {
+      const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+      const document = createDom(html);
+      const window = createWindow(document);
+      const bootConfig = Promise.withResolvers();
+      const repo = "fixture/usage";
+      let configCalls = 0;
+      let refreshCalls = 0;
+      const fetchImpl = async (input) => {
+        const [route, query] = String(input).split("?");
+        if (route === "./api/config") {
+          return ++configCalls === 1 ? bootConfig.promise : response(defaultStoredConfig());
+        }
+        if (route === "./api/summary") {
+          return response(makeSummary(new URLSearchParams(query).get("range")));
+        }
+        if (route === "./api/refresh") {
+          refreshCalls += 1;
+          return response({ summary: null });
+        }
+        throw new Error(`unexpected offline fetch: ${route}`);
+      };
+      const restoreGlobals = installGlobals(document, window, fetchImpl);
+      const get = (id) => document.getElementById(id);
+      const visibleNodes = () => ["kpi-strip", "trend-container", "device-tabs", "breakdown-list"]
+        .map((id) => get(id).children[0]);
+      try {
+        await withFreshAppImport(async (moduleUrl) => {
+          await import(moduleUrl);
+          await settleUntil(() => get("kpi-strip").children.length > 1);
+          const initialKpi = get("kpi-strip").children[0];
+          await fireEvent(get("range-group").children[0], "click");
+          await settleUntil(() => get("kpi-strip").children.length > 1 && get("kpi-strip").children[0] !== initialKpi);
+          await fireEvent(get("settings-btn"), "click");
+          await settleUntil(() => get("cfg-device-name").value === "Local");
+          get("cfg-device-name").value = "Unsaved draft";
+          const before = visibleNodes();
+          assert.ok(before.every(Boolean));
+
+          bootConfig.resolve(response(defaultStoredConfig({ repo, branch: "main", lang, autoSyncIntervalMin: 0 })));
+          await settleUntil(() => refreshCalls === 1 && !get("refresh-btn").disabled);
+          assert.ok(get("sync-footer").textContent.includes(repo));
+          assert.equal(document.documentElement.lang, lang === "zh" ? "zh-CN" : "en");
+          assert.equal(get("range-group").children[0].getAttribute("aria-pressed"), "true");
+          assert.equal(get("settings-drawer").classList.contains("hidden"), false);
+          assert.equal(get("cfg-device-name").value, "Unsaved draft");
+          for (const [index, node] of visibleNodes().entries()) {
+            if (lang === "en") {
+              assert.equal(node, before[index]);
+            } else {
+              assert.notEqual(node, before[index]);
+            }
+          }
+        });
+      } finally {
+        restoreGlobals();
+      }
+    });
+  }
   it("renders dashboard trends and selection recovery, and preserves settings workflows across tabs", async () => {
     const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
     const document = createDom(html);
