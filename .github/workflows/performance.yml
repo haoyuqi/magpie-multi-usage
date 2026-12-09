@@ -3,7 +3,9 @@ name: Performance
 # Offline micro-benchmarks of the aggregation and atomic-write hot paths.
 # Runs on main and daily (not on PRs: shared runners are too noisy to gate
 # PRs). Each run benchmarks a baseline worktree and the current commit in the
-# same job, so results never depend on stored history.
+# same job, so results never depend on stored history. Baseline: the push's
+# `before` SHA (covers multi-commit pushes), the last successful run's commit
+# on schedule, or `base_ref`; falling back to HEAD~1.
 
 on:
   push:
@@ -13,12 +15,13 @@ on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: Baseline ref to compare against (default previous commit / 24h ago)
+        description: Baseline ref to compare against (default: push before-SHA / last successful run)
         required: false
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: performance-${{ github.ref }}
@@ -40,17 +43,27 @@ jobs:
       - name: Resolve baseline
         id: base
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           INPUT_BASE: ${{ inputs.base_ref }}
           EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
+          commit() { git rev-parse --verify --quiet "$1^{commit}" || true; }
           base=""
           if [ -n "$INPUT_BASE" ]; then
-            base=$(git rev-parse --verify --quiet "$INPUT_BASE^{commit}" || true)
-          elif [ "$EVENT" = "schedule" ]; then
-            base=$(git rev-list -n1 --before="24 hours ago" HEAD || true)
+            base=$(commit "$INPUT_BASE")
+          elif [ "$EVENT" = "push" ]; then
+            # Everything this push added, however many commits it carries.
+            case "$PUSH_BEFORE" in 0000000*) ;; *) base=$(commit "$PUSH_BEFORE") ;; esac
           else
-            base=$(git rev-parse --verify --quiet HEAD~1 || true)
+            # Schedule: the commit measured by the last successful run, so a
+            # day with no new commits or several commits both compare correctly.
+            last=$(timeout 30s gh api --method GET "repos/$GH_REPO/actions/workflows/performance.yml/runs" \
+              -f branch=main -f status=success -f per_page=1 --jq '.workflow_runs[0].head_sha // empty' || true)
+            [ -n "$last" ] && base=$(commit "$last")
           fi
+          [ -n "$base" ] || base=$(commit HEAD~1)
           echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Run benchmarks
         env:
