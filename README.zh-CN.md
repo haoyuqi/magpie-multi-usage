@@ -38,7 +38,7 @@
   magpie plugin add /path/to/magpie-multi-usage
   ```
 
-安装后在 Magpie 侧边栏打开 **Multi-Device Usage**（**多端用量**）——默认的 **7 天**视图先显示缓存用量，无需等待 GitHub；随后自动刷新本机用量，无需额外配置。
+安装后在 Magpie 侧边栏打开 **Multi-Device Usage**（**多端用量**）——本机用量零配置自动加载。
 
 ## 多端汇总配置
 
