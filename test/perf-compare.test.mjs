@@ -20,4 +20,11 @@ describe("perf-compare", () => {
     const withBase = compare({ results: { a: { medianMs: 1 } } }, head);
     assert.equal(withBase[0].status, "fail");
   });
+
+  it("reports benchmarks that errored in the head run", () => {
+    const head = { node: "v22", platform: "linux-x64", runs: 5, results: {}, errors: { b: "boom" } };
+    const rows = compare(null, head);
+    assert.equal(rows[0].status, "error");
+    assert.match(renderMarkdown(rows, head, false), /\| b \| - \| - \| - \| - \| 💥 \|/);
+  });
 });
