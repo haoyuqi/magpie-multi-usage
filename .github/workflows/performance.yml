@@ -1,0 +1,82 @@
+name: Performance
+
+# Offline micro-benchmarks of the aggregation and atomic-write hot paths.
+# Runs on main and daily (not on PRs: shared runners are too noisy to gate
+# PRs). Each run benchmarks a baseline worktree and the current commit in the
+# same job, so results never depend on stored history.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "47 18 * * *"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Baseline ref to compare against (default previous commit / 24h ago)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmarks (Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve baseline
+        id: base
+        env:
+          INPUT_BASE: ${{ inputs.base_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          base=""
+          if [ -n "$INPUT_BASE" ]; then
+            base=$(git rev-parse --verify --quiet "$INPUT_BASE^{commit}" || true)
+          elif [ "$EVENT" = "schedule" ]; then
+            base=$(git rev-list -n1 --before="24 hours ago" HEAD || true)
+          else
+            base=$(git rev-parse --verify --quiet HEAD~1 || true)
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Run benchmarks
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -u
+          FAKE_HOME=$(mktemp -d)
+          export HOME="$FAKE_HOME"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          base_json=-
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "$(git rev-parse HEAD)" ]; then
+            git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+            if node .github/scripts/perf-bench.mjs --root "$RUNNER_TEMP/base" --out "$RUNNER_TEMP/base.json"; then
+              base_json="$RUNNER_TEMP/base.json"
+            else
+              echo "::warning::Baseline benchmark failed; reporting head only."
+            fi
+          fi
+          node .github/scripts/perf-bench.mjs --out perf-head.json
+          status=0
+          node .github/scripts/perf-compare.mjs "$base_json" perf-head.json | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-results
+          path: perf-head.json
+          retention-days: 90
+          if-no-files-found: ignore
