@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: Baseline ref to compare against (default: push before-SHA / last successful run)
+        description: "Baseline ref to compare against (default: push before-SHA / last successful run)"
         required: false
         type: string
 
