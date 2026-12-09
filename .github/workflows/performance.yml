@@ -1,0 +1,95 @@
+name: Performance
+
+# Offline micro-benchmarks of the aggregation and atomic-write hot paths.
+# Runs on main and daily (not on PRs: shared runners are too noisy to gate
+# PRs). Each run benchmarks a baseline worktree and the current commit in the
+# same job, so results never depend on stored history. Baseline: the push's
+# `before` SHA (covers multi-commit pushes), the last successful run's commit
+# on schedule, or `base_ref`; falling back to HEAD~1.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "47 18 * * *"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baseline ref to compare against (default: push before-SHA / last successful run)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmarks (Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve baseline
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_BASE: ${{ inputs.base_ref }}
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          commit() { git rev-parse --verify --quiet "$1^{commit}" || true; }
+          base=""
+          if [ -n "$INPUT_BASE" ]; then
+            base=$(commit "$INPUT_BASE")
+          elif [ "$EVENT" = "push" ]; then
+            # Everything this push added, however many commits it carries.
+            case "$PUSH_BEFORE" in 0000000*) ;; *) base=$(commit "$PUSH_BEFORE") ;; esac
+          else
+            # Schedule: the commit measured by the last successful run, so a
+            # day with no new commits or several commits both compare correctly.
+            last=$(timeout 30s gh api --method GET "repos/$GH_REPO/actions/workflows/performance.yml/runs" \
+              -f branch=main -f status=success -f per_page=1 --jq '.workflow_runs[0].head_sha // empty' || true)
+            [ -n "$last" ] && base=$(commit "$last")
+          fi
+          [ -n "$base" ] || base=$(commit HEAD~1)
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Run benchmarks
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -u
+          FAKE_HOME=$(mktemp -d)
+          export HOME="$FAKE_HOME"
+          trap 'rm -rf "$FAKE_HOME"' EXIT
+          base_json=-
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "$(git rev-parse HEAD)" ]; then
+            git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+            if node .github/scripts/perf-bench.mjs --root "$RUNNER_TEMP/base" --out "$RUNNER_TEMP/base.json"; then
+              base_json="$RUNNER_TEMP/base.json"
+            else
+              echo "::warning::Baseline benchmark failed; reporting head only."
+            fi
+          fi
+          node .github/scripts/perf-bench.mjs --out perf-head.json
+          status=0
+          node .github/scripts/perf-compare.mjs "$base_json" perf-head.json | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-results
+          path: perf-head.json
+          retention-days: 90
+          if-no-files-found: ignore
