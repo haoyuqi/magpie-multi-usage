@@ -5,9 +5,10 @@ import path from "node:path";
 import {
   aggregateDevices,
   buildDeviceManifest,
-  buildMonthlySnapshot,
+  buildMonthlySnapshotData,
   computeMonthContentHash,
   formatLocalDateParts,
+  getDateRangeBounds,
   isValidCalendarMonth,
 } from "./aggregator.mjs";
 import {
@@ -359,43 +360,31 @@ export function createSyncEngine({
     });
   }
 
-  async function buildLocalSnapshots({ config, identity, revision, todayDay }) {
+  async function buildLocalSnapshots({ config, identity, revision, hourlyDay, bounds }) {
     const months = await listLocalMonths(resolvedDataDir);
     const snapshots = [];
-    const monthHashes = {};
-    const hourMonth = typeof todayDay === "string" && todayDay.length >= 7 ? todayDay.slice(0, 7) : null;
+    const hourMonth = hourlyDay?.slice(0, 7);
     let hourRows = null;
 
     for (const month of months) {
       const rows = await loadLocalMonthRows(resolvedDataDir, month);
-      if (hourMonth && month === hourMonth) {
-        hourRows = rows;
+      if (month === hourMonth) {
+        hourRows = rows.filter((row) => row?.day === hourlyDay);
       }
-      const { snapshot, sha256 } = buildMonthlySnapshot({
+      const snapshot = buildMonthlySnapshotData({
         deviceId: identity.deviceId,
         month,
         rows,
         revision,
         updatedAt: new Date(now()).toISOString(),
         filterForwarded: config.filterForwarded,
-      });
+      }, bounds);
       if (Object.keys(snapshot.days).length > 0) {
         snapshots.push(snapshot);
-        monthHashes[month] = sha256;
       }
     }
 
-    const manifest = buildDeviceManifest({
-      deviceId: identity.deviceId,
-      displayName: identity.displayName,
-      platform: process.platform,
-      pluginVersion,
-      revision,
-      updatedAt: new Date(now()).toISOString(),
-      snapshots,
-    });
-
-    return { snapshots, monthHashes, manifest, hourRows };
+    return { snapshots, hourRows };
   }
 
   async function runIngestLocal({ silentLog = false } = {}) {
@@ -610,11 +599,23 @@ export function createSyncEngine({
       : 0;
     const nextRevision = previousRevision + 1;
 
-    const { snapshots, monthHashes, manifest } = await buildLocalSnapshots({
+    const { snapshots } = await buildLocalSnapshots({
       config,
       identity: effectiveIdentity,
       revision: nextRevision,
     });
+    const manifest = buildDeviceManifest({
+      deviceId: effectiveIdentity.deviceId,
+      displayName: effectiveIdentity.displayName,
+      platform: process.platform,
+      pluginVersion,
+      revision: nextRevision,
+      updatedAt: new Date(now()).toISOString(),
+      snapshots,
+    });
+    const monthHashes = Object.fromEntries(
+      Object.entries(manifest.months).map(([month, { sha256 }]) => [month, sha256]),
+    );
 
     const changedMonths = snapshots
       .filter((snap) => previousHashes[snap.month] !== monthHashes[snap.month])
@@ -1292,6 +1293,97 @@ export function createSyncEngine({
     };
   }
 
+  async function readDashboardState({ range, deviceFilter, todayDay, persistFallback }, summaryOnly) {
+    await verifyPluginStorage();
+    const config = await loadConfig(resolvedDataDir, { defaults });
+    const identity = await resolveDeviceIdentity({
+      dataDir: resolvedDataDir,
+      magpieConfigDir,
+      deviceNameOverride: config.deviceName,
+      hostname,
+      env,
+      homeDir,
+      persistFallback,
+    });
+    const state = await readStateStrict(paths.stateFile);
+    const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
+    const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+    const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
+    const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
+    const pushRev = pushedRecord && pushedRecord.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
+      ? pushedRecord.revision
+      : 0;
+
+    const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+    const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
+    const localBuilt = effectiveIdentity.deviceId
+      ? await buildLocalSnapshots({
+          config,
+          identity: effectiveIdentity,
+          revision: pushRev,
+          hourlyDay: range === "today" ? effectiveToday : undefined,
+          bounds: summaryOnly && range !== "all" ? getDateRangeBounds(range, effectiveToday) : undefined,
+        })
+      : { snapshots: [], hourRows: [] };
+
+    const localDevice = {
+      deviceId: effectiveIdentity.deviceId || "uninitialized",
+      displayName: effectiveIdentity.displayName,
+      isLocal: true,
+      status: localSyncStatus.status === "ok"
+        ? (localBuilt.snapshots.length > 0 ? "ok" : "empty")
+        : localSyncStatus.status,
+      lastSyncedAt: localSyncStatus.lastSyncedAt || state.lastLocalSyncAt || null,
+      lastError: localSyncStatus.lastError,
+      months: localBuilt.snapshots,
+      hourRows: localBuilt.hourRows || [],
+      verified: localSyncStatus.status !== "error",
+    };
+
+    const remoteDevices = await loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state);
+
+    const aggregated = aggregateDevices({
+      devices: [localDevice, ...remoteDevices],
+      range,
+      deviceFilter,
+      todayDay: effectiveToday,
+      timeZone: reportingTimeZone,
+      filterForwarded: config.filterForwarded,
+    });
+    if (!effectiveIdentity.deviceId && aggregated.devices[0]) {
+      aggregated.devices[0] = { ...aggregated.devices[0], deviceId: null };
+    }
+
+    const summary = {
+      ...aggregated,
+      todayDay: effectiveToday,
+      reportingTimeZone,
+      sync: {
+        pushEnabled: config.pushEnabled,
+        repoConfigured: Boolean(config.repo),
+        autoSyncIntervalMin: config.autoSyncIntervalMin,
+        lastLocalSyncAt: state.lastLocalSyncAt || null,
+        lastPushAt: state.lastPushAt || null,
+        lastPushError: state.lastPushError || null,
+        lastPullAt: state.lastPullAt || null,
+        lastPullAttemptAt: state.lastPullAttemptAt || null,
+        lastPullError: state.lastPullError || null,
+        legacyUnimported: await getUnacknowledgedLegacyFallback(),
+      },
+    };
+
+    return {
+      config,
+      identity: effectiveIdentity,
+      state,
+      scopeKey,
+      activeTargetKey,
+      localSnapshots: localBuilt.snapshots,
+      remoteDevices,
+      summary,
+    };
+  }
+
   const engine = {
     dataDir: resolvedDataDir,
 
@@ -1413,98 +1505,12 @@ export function createSyncEngine({
       }
     },
 
-    async inspectState({ range = "7d", deviceFilter = "all", todayDay, persistFallback = false } = {}) {
-      await verifyPluginStorage();
-      const config = await loadConfig(resolvedDataDir, { defaults });
-      const identity = await resolveDeviceIdentity({
-        dataDir: resolvedDataDir,
-        magpieConfigDir,
-        deviceNameOverride: config.deviceName,
-        hostname,
-        env,
-        homeDir,
-        persistFallback,
-      });
-      const state = await readStateStrict(paths.stateFile);
-      const scopeKey = buildConfigScopeKey(config, safeResolveRelayApiBaseUrl(env, apiBaseUrl));
-      const activeTargetKey = state.scopeTargetMap?.[scopeKey] || null;
-      const pushedRecord = activeTargetKey ? (state.pushedTargets?.[activeTargetKey] || null) : null;
-      const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
-      const pushRev = pushedRecord && pushedRecord.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
-        ? pushedRecord.revision
-        : 0;
-
-      const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-      const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
-      const localBuilt = effectiveIdentity.deviceId
-        ? await buildLocalSnapshots({
-            config,
-            identity: effectiveIdentity,
-            revision: pushRev,
-            todayDay: effectiveToday,
-          })
-        : { snapshots: [], monthHashes: {}, manifest: null, hourRows: [] };
-
-      const localDevice = {
-        deviceId: effectiveIdentity.deviceId || "uninitialized",
-        displayName: effectiveIdentity.displayName,
-        isLocal: true,
-        status: localSyncStatus.status === "ok"
-          ? (localBuilt.snapshots.length > 0 ? "ok" : "empty")
-          : localSyncStatus.status,
-        lastSyncedAt: localSyncStatus.lastSyncedAt || state.lastLocalSyncAt || null,
-        lastError: localSyncStatus.lastError,
-        months: localBuilt.snapshots,
-        hourRows: localBuilt.hourRows || [],
-        verified: localSyncStatus.status !== "error",
-      };
-
-      const remoteDevices = await loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state);
-
-      const aggregated = aggregateDevices({
-        devices: [localDevice, ...remoteDevices],
-        range,
-        deviceFilter,
-        todayDay: effectiveToday,
-        timeZone: reportingTimeZone,
-        filterForwarded: config.filterForwarded,
-      });
-      if (!effectiveIdentity.deviceId && aggregated.devices[0]) {
-        aggregated.devices[0] = { ...aggregated.devices[0], deviceId: null };
-      }
-
-      const summary = {
-        ...aggregated,
-        todayDay: effectiveToday,
-        reportingTimeZone,
-        sync: {
-          pushEnabled: config.pushEnabled,
-          repoConfigured: Boolean(config.repo),
-          autoSyncIntervalMin: config.autoSyncIntervalMin,
-          lastLocalSyncAt: state.lastLocalSyncAt || null,
-          lastPushAt: state.lastPushAt || null,
-          lastPushError: state.lastPushError || null,
-          lastPullAt: state.lastPullAt || null,
-          lastPullAttemptAt: state.lastPullAttemptAt || null,
-          lastPullError: state.lastPullError || null,
-          legacyUnimported: await getUnacknowledgedLegacyFallback(),
-        },
-      };
-
-      return {
-        config,
-        identity: effectiveIdentity,
-        state,
-        scopeKey,
-        activeTargetKey,
-        localSnapshots: localBuilt.snapshots,
-        remoteDevices,
-        summary,
-      };
+    inspectState({ range = "7d", deviceFilter = "all", todayDay, persistFallback = false } = {}) {
+      return readDashboardState({ range, deviceFilter, todayDay, persistFallback }, false);
     },
 
     async getSummary({ range = "7d", deviceFilter = "all", todayDay, persistFallback = true } = {}) {
-      const inspected = await engine.inspectState({ range, deviceFilter, todayDay, persistFallback });
+      const inspected = await readDashboardState({ range, deviceFilter, todayDay, persistFallback }, true);
       return inspected.summary;
     },
 
