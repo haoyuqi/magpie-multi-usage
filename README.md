@@ -6,14 +6,14 @@ Running separate [Magpie](https://github.com/yetone/magpie) setups across a work
 
 Works out of the box with zero configuration for local usage across Claude Code, Codex, OpenCode, Antigravity, and Gemini CLI, complete with a headless CLI. Whenever you want to combine machines that do not share Magpie's built-in sync, connect a dedicated private GitHub repository in a minute: each device commits only sanitized daily aggregate counters, never prompts, responses, or credentials.
 
-![Multi-Device Usage dashboard in Magpie](docs/images/overview-light.png)
+![Multi-Device Usage in Magpie showing a 7-day stacked bar chart with sample data](docs/images/overview-light.png)
 
 > [!NOTE]
 > Magpie's built-in sync (WebDAV / S3 / Azure / GitHub) only combines usage across devices that sync the **same** configuration. If all your devices already share one Magpie sync config, you can simply enable Magpie's built-in usage sync instead.
 
 ## Features
 
-- **Zero-setup local dashboard**: Immediately displays local gateway usage and Magpie-discovered sessions (Claude Code, OpenCode, Codex, Antigravity) with hourly **Today** and daily **7d / 30d / All** charts.
+- **Zero-setup local dashboard**: Immediately displays local gateway usage and Magpie-discovered sessions (Claude Code, OpenCode, Codex, Antigravity) with hourly **Today** and daily **7d / 30d / All** charts. Every range switches between model-stacked bars and model lines, using Magpie’s default chart palette, with a ranking for the displayed period. The [configuration guide](docs/configuration.md#model-chart-colors) covers custom model colors.
 - **Aggregates separate configs cleanly**: Each device publishes to its own folder in a private GitHub repo. Scheduled publishing runs independently of dashboard refreshes, and automatic pulls track freshness for each relay. Verified caches remain available offline. See [scheduled sync](docs/configuration.md#scheduled-sync).
 - **Headless CLI**: Use `magpie-multi-usage` from any terminal to configure settings, test relay permissions, sync snapshots, summarize usage, audit device identities, inspect diagnostics, and tail logs.
 - **Optional diagnostic logging**: Disabled (`"off"`) by default so zero log directories or files are created until you enable it via Settings or CLI.

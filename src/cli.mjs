@@ -62,6 +62,7 @@ const READ_PUBLIC_KEYS = new Set([
   "port",
   "deviceName",
   "lang",
+  "modelPalette",
   "repo",
   "branch",
   "prefix",
@@ -966,7 +967,9 @@ export async function runCli(argv, deps = {}) {
           if (!READ_PUBLIC_KEYS.has(key)) {
             throw new CliError(2, "INVALID_CONFIG_KEY", "Unknown or protected config key.");
           }
-          emitResult(flags, true, { ok: true, key, value: view[key] }, `${key}=${String(view[key])}`);
+          const value = view[key];
+          const text = key === "modelPalette" ? JSON.stringify(value) : String(value);
+          emitResult(flags, true, { ok: true, key, value }, `${key}=${text}`);
           return 0;
         }
         emitResult(flags, true, { ok: true, config: view }, JSON.stringify(view, null, 2));
@@ -1010,6 +1013,12 @@ export async function runCli(argv, deps = {}) {
             throw new CliError(2, "INVALID_INTEGER", `Config key "${key}" requires an integer.`);
           }
           coerced = Number(rawValue);
+        } else if (key === "modelPalette") {
+          try {
+            coerced = JSON.parse(rawValue);
+          } catch {
+            throw new CliError(2, "INVALID_MODEL_PALETTE", "Model palette must be valid JSON.");
+          }
         } else if (STRING_SET_KEYS.has(key)) {
           coerced = rawValue;
         } else {
@@ -1036,7 +1045,7 @@ export async function runCli(argv, deps = {}) {
           flags,
           true,
           { ok: true, key, config, ...afterSaveResult },
-          `Saved ${key}=${String(config[key])}.`,
+          `Saved ${key}=${key === "modelPalette" ? JSON.stringify(config[key]) : String(config[key])}.`,
         );
         return 0;
       }

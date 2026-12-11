@@ -6,14 +6,14 @@
 
 装上即可**零配置**查看本机 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI 等 Agent 的分时与历史用量，并附带无头命令行工具（CLI）。需要把未共享同一份 Magpie 云同步的多台设备汇总到一起时，只需 1 分钟绑定你自己的私有 GitHub 仓库——每台设备仅提交脱敏后的每日聚合计数，绝不触碰提示词、响应内容或密钥。
 
-![Magpie 多端用量看板截图](docs/images/overview-zh-dark.png)
+![Magpie 多端用量看板的 30 天模型折线图，使用示例数据](docs/images/overview-zh-dark.png)
 
 > [!NOTE]
 > Magpie 自带的云同步（WebDAV / S3 / Azure / GitHub）只在多台设备同步**同一份配置**时合并用量。如果你的所有设备本来就在共享同一份 Magpie 配置，直接开启原生用量同步即可。
 
 ## 功能特性
 
-- **本机用量开箱即用**：无需任何配置即可查看本机网关请求及 Magpie 发现的会话（Claude Code、OpenCode、Codex、Antigravity），支持 **今日** 按小时分布图与 **7 天 / 30 天 / 全部** 趋势图。
+- **本机用量开箱即用**：无需任何配置即可查看本机网关请求及 Magpie 发现的会话（Claude Code、OpenCode、Codex、Antigravity），支持 **今日** 按小时分布图与 **7 天 / 30 天 / 全部** 趋势图。所有时间范围均可在按模型堆叠的柱状图和按模型分色的折线图之间切换，配色沿用 Magpie 默认图表色，图表旁显示当前范围的模型排行。可在[插件配置](docs/configuration.zh-CN.md#模型柱状图配色)中自定义模型颜色。
 - **不同配置也能汇总，互不冲突**：每台设备只写入私有仓库里自己的目录。定时发布独立于仪表盘刷新，自动拉取按中继分别计算刷新间隔，离线时仍可读取通过校验的缓存。详见[定时同步](docs/configuration.zh-CN.md#定时同步)。
 - **无头命令行（CLI）**：在终端或无头服务器上直接完成 `magpie-multi-usage` 配置、权限校验、同步、汇总统计、重复身份审计、环境体检与日志查看。
 - **可选诊断日志**：日志默认关闭（`"off"`），开启前不会创建任何日志目录或文件；可在设置页或 CLI 中按需开关、查看与清空。

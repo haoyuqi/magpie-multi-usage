@@ -138,6 +138,7 @@ magpie-multi-usage summary today --local-sync
 
 说明：
 - 默认时间范围为 `7d`，默认设备筛选为 `all`。
+- 各范围的 JSON 输出在 `summary.trend.points[].models` 中按模型 ID 提供 `{ name, totalTokens, calls, cost }`。「今日」使用本机小时明细，其他范围使用所选设备的日汇总。
 - 未加 `--local-sync` 时保持严格只读，绝不新建 `<dataDir>` 或 `state.json`。
 - 指定 `--local-sync` 且本机同步失败时返回退出码 `1`（并在 `--json` 错误响应的 `summary` 字段附上可用缓存摘要）。
 
@@ -155,6 +156,7 @@ magpie-multi-usage config set repo owner/magpie-usage-stats
 magpie-multi-usage config set deviceName "Build Server"
 magpie-multi-usage config set pushEnabled true
 magpie-multi-usage config set autoSyncIntervalMin 15
+magpie-multi-usage config set modelPalette '{"light":["#1e40af","#b45309","#047857","#be185d"],"dark":["#93c5fd","#fcd34d","#6ee7b7","#f9a8d4"]}'
 
 # 仅通过非 TTY 标准输入管道写入 GitHub PAT
 printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
@@ -163,7 +165,7 @@ printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage config clear-token
 ```
 
-`config get <key>` 支持的公开键：`port`、`deviceName`、`lang`、`repo`、`branch`、`prefix`、`pushEnabled`、`pushIntervalSec`、`autoSyncIntervalMin`、`filterForwarded`、`logLevel`、`effectiveLogLevel`、`logLevelSource`、`logMaxSizeMb`、`logMaxFiles`、`logFilePath`、`deviceId`、`tokenConfigured`、`tokenSource`、`tokenHint`。
+`config get <key>` 支持的公开键：`port`、`deviceName`、`lang`、`modelPalette`、`repo`、`branch`、`prefix`、`pushEnabled`、`pushIntervalSec`、`autoSyncIntervalMin`、`filterForwarded`、`logLevel`、`effectiveLogLevel`、`logLevelSource`、`logMaxSizeMb`、`logMaxFiles`、`logFilePath`、`deviceId`、`tokenConfigured`、`tokenSource`、`tokenHint`。
 
 `config set` 将指定的键保存到 `<dataDir>/config.json`，并保留文件中已有的其他覆盖项。Magpie 服务加载配置时，文件中缺少的键仍会继承 Magpie 插件选项。独立 CLI 的输出根据配置文件和内置默认值生成。
 
@@ -171,6 +173,7 @@ magpie-multi-usage config clear-token
 - **字符串**：`deviceName`、`lang`（`auto|en|zh`）、`repo`、`branch`、`prefix`、`logLevel`（`off|error|warn|info|debug`）
 - **布尔值**（仅接受 `true|1|false|0`）：`pushEnabled`、`filterForwarded`
 - **整数**：`port`（`1024–65535`）、`pushIntervalSec`（`30–86400`）、`autoSyncIntervalMin`（`0|3|15|30|60`）、`logMaxSizeMb`（`1|2|5|10`）、`logMaxFiles`（`1|3|5|10`）
+- **JSON**. `modelPalette` 接受 JSON 对象，`light` 和 `dark` 数组长度相同，各填四个或七个 `#RRGGBB` 色值。传入 `null` 恢复默认配色。修改后重新加载仪表盘。
 
 向 `config get`/`config set` 传入 `githubToken` 或未知键、在 `config set-token` 命令行参数中直接传递令牌、交互式 TTY 输入令牌或 stdin 超过 4096 字节，均会以退出码 `2` 拒绝。设置 `logMaxSizeMb` 或 `logMaxFiles` 后立即应用本次指定的限制，`--json` 输出包含执行状态。开启调试日志且有可用空间时，写入类 `config` 命令会追加一条 `cli.command` 日志，追加操作保留现有日志和归档。只读命令不会写日志。
 
