@@ -904,6 +904,43 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       const setStr = await runCaptured([...base, "config", "set", "deviceName", "CLI Node"], { homeDir: envSetup.homeDir });
       assert.equal(setStr.exitCode, 0);
 
+      const palette = {
+        light: ["#2563eb", "#D97706", "#059669", "#db2777"],
+        dark: ["#60a5fa", "#fbbf24", "#34d399", "#f472b6"],
+      };
+      const setPalette = (value) => runCaptured(
+        [...base, "--json", "config", "set", "modelPalette", value],
+        { homeDir: envSetup.homeDir },
+      );
+      const savedPalette = await setPalette(JSON.stringify(palette));
+      assert.equal(savedPalette.exitCode, 0);
+      palette.light[1] = "#d97706";
+      const invalidJson = await setPalette("{");
+      assert.equal(invalidJson.exitCode, 2);
+      assert.equal(JSON.parse(invalidJson.stdout).code, "INVALID_MODEL_PALETTE");
+      for (const invalid of ["[]", '{"light":[]}', JSON.stringify({
+        ...palette,
+        dark: [null, "#fff", "#000000", "#123456"],
+      }), JSON.stringify({ ...palette, dark: ["var(--fg)", "#ffffff", "#000000", "#123456"] })]) {
+        const failed = await setPalette(invalid);
+        assert.equal(failed.exitCode, 1);
+        assert.equal(JSON.parse(failed.stdout).code, "INVALID_MODEL_PALETTE");
+      }
+      const getPalette = await runCaptured([...base, "config", "get", "modelPalette"], { homeDir: envSetup.homeDir });
+      assert.equal(getPalette.stdout.trim(), `modelPalette=${JSON.stringify(palette)}`);
+      const extendedPalette = {
+        light: [...palette.light, "#0891b2", "#7c3aed", "#64748b"],
+        dark: [...palette.dark, "#22d3ee", "#a78bfa", "#94a3b8"],
+      };
+      const mismatched = await setPalette(JSON.stringify({ ...extendedPalette, dark: palette.dark }));
+      assert.equal(JSON.parse(mismatched.stdout).code, "INVALID_MODEL_PALETTE");
+      const extended = await setPalette(JSON.stringify(extendedPalette));
+      assert.equal(extended.exitCode, 0);
+      assert.deepEqual(JSON.parse(extended.stdout).config.modelPalette, extendedPalette);
+      const resetPalette = await setPalette("null");
+      assert.equal(resetPalette.exitCode, 0);
+      assert.equal(JSON.parse(resetPalette.stdout).config.modelPalette, null);
+
       const tokOk = await runCaptured([...base, "--json", "config", "set-token", "--stdin"], {
         homeDir: envSetup.homeDir,
         stdin: Readable.from([Buffer.from("github_pat_saved_via_stdin_7777\n", "utf8")]),

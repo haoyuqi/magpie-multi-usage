@@ -28,6 +28,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   port: 18792,
   deviceName: "",
   lang: "auto",
+  modelPalette: null,
   repo: "",
   branch: "",
   prefix: "devices",
@@ -623,6 +624,36 @@ export function normalizeLang(value, fallback = DEFAULT_CONFIG.lang) {
   return normalized;
 }
 
+function normalizeModelPalette(value) {
+  if (value === null) {
+    return null;
+  }
+  const invalidPalette = () => new ConfigError(
+    "INVALID_MODEL_PALETTE",
+    "Model palette must be null or an object with four or seven #RRGGBB colors per theme. The light and dark arrays must have the same length.",
+  );
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw invalidPalette();
+  }
+  const palette = {};
+  for (const theme of ["light", "dark"]) {
+    const colors = value[theme];
+    if (!Array.isArray(colors) || ![4, 7].includes(colors.length)) {
+      throw invalidPalette();
+    }
+    palette[theme] = Array.from(colors, (color) => {
+      if (typeof color !== "string" || color.length !== 7 || !/^#[0-9a-f]{6}$/i.test(color)) {
+        throw invalidPalette();
+      }
+      return color.toLowerCase();
+    });
+  }
+  if (palette.light.length !== palette.dark.length) {
+    throw invalidPalette();
+  }
+  return palette;
+}
+
 export function normalizePort(value, fallback = DEFAULT_CONFIG.port) {
   if (value === undefined || value === null || value === "") {
     return fallback;
@@ -716,6 +747,9 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     port: raw.port !== undefined ? normalizePort(raw.port, base.port) : base.port,
     deviceName: raw.deviceName !== undefined ? normalizeDeviceName(raw.deviceName) : base.deviceName,
     lang: raw.lang !== undefined ? normalizeLang(raw.lang, base.lang) : (base.lang ?? DEFAULT_CONFIG.lang),
+    modelPalette: raw.modelPalette !== undefined
+      ? normalizeModelPalette(raw.modelPalette)
+      : (base.modelPalette ?? null),
     repo: raw.repo !== undefined ? normalizeRepo(raw.repo) : base.repo,
     branch: raw.branch !== undefined ? normalizeBranch(raw.branch) : base.branch,
     prefix: raw.prefix !== undefined ? normalizePrefix(raw.prefix) : base.prefix,

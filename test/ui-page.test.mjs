@@ -70,9 +70,13 @@ function makeSummary(range) {
       cacheWrite: 0,
       cost: 0.01,
       totalTokens: 100 + hour,
+      models: [
+        { name: "gpt-5", totalTokens: 80 + hour, calls: 1, cost: 0.005 },
+        { name: "claude", totalTokens: 20, calls: 1, cost: 0.005 },
+      ],
     }));
   } else {
-    const count = range === "7d" ? 7 : 30;
+    const count = { "7d": 7, "30d": 30, all: 15 }[range] || 30;
     startDay = shiftDay(TODAY, -(count - 1));
     endDay = TODAY;
     points = Array.from({ length: count }, (_, index) => {
@@ -89,6 +93,18 @@ function makeSummary(range) {
         cacheWrite: 0,
         cost: 0.01,
         totalTokens: 500 + index,
+        ...(index > 0 ? {
+          models: [
+            { name: "gpt-5", totalTokens: 190 + index },
+            { name: "claude", totalTokens: 100 },
+            { name: "gemini", totalTokens: 75 },
+            { name: "llama", totalTokens: 70 },
+            { name: "one", totalTokens: 20 },
+            { name: "two", totalTokens: 14 },
+            { name: "three", totalTokens: 9 },
+            { name: "four", totalTokens: 7 },
+          ],
+        } : {}),
       };
     });
   }
@@ -400,7 +416,7 @@ describe("real dashboard page controller (offline)", () => {
       today: makeSummary("today"),
       "7d": makeSummary("7d"),
       "30d": makeSummary("30d"),
-      all: makeSummary("30d"),
+      all: makeSummary("all"),
     };
     let failSummary = false;
     let storedConfig = {
@@ -410,6 +426,10 @@ describe("real dashboard page controller (offline)", () => {
       deviceId: "1111111111111111",
       deviceName: "Local",
       lang: "en",
+      modelPalette: {
+        light: ["#123456", "#234567", "#345678", "#456789"],
+        dark: ["#654321", "#765432", "#876543", "#987654"],
+      },
       pushEnabled: false,
       filterForwarded: true,
       pushIntervalSec: 300,
@@ -481,8 +501,17 @@ describe("real dashboard page controller (offline)", () => {
         if (failSummary) {
           throw new Error("offline summary failure");
         }
-        const range = new URLSearchParams(url.split("?")[1] || "").get("range") || "7d";
-        return response(withRepoConfigured(summaries[range] || summaries["7d"]));
+        const params = new URLSearchParams(url.split("?")[1] || "");
+        const range = params.get("range") || "7d";
+        const summary = withRepoConfigured(summaries[range] || summaries["7d"]);
+        if (range === "today" && params.get("device") === "2222222222222222") {
+          summary.trend = {
+            ...summary.trend,
+            points: [],
+            dailyOnly: { day: TODAY, totalTokens: 1000, calls: 1, cost: 0.01 },
+          };
+        }
+        return response(summary);
       }
       if (url.startsWith("./api/refresh")) {
         refreshCalls.push(init);
@@ -518,7 +547,8 @@ describe("real dashboard page controller (offline)", () => {
     const moduleUrl = `${pathToFileURL(path.join(uiDir, "app.js")).href}?page-test=${Date.now()}-${++pageImportSeq}`;
 
     const trendContainer = () => document.getElementById("trend-container");
-    const readout = () => document.getElementById("trend-readout");
+    const pointReadout = () => findByClass(trendContainer(), "model-trend-readout");
+    const ranking = () => findByClass(trendContainer(), "model-trend-ranking");
     const bars = () => {
       const node = findByClass(trendContainer(), "bars");
       return node ? node.children : [];
@@ -550,11 +580,43 @@ describe("real dashboard page controller (offline)", () => {
       assert.match(document.getElementById("sync-footer").textContent, /Local only/);
       assert.match(document.getElementById("sync-footer").textContent, /Last synced: Never/);
 
+      assert.equal(document.documentElement.style["--model-light-1"], "#123456");
+      assert.equal(document.documentElement.style["--model-dark-4"], "#987654");
+      const chartMode = document.getElementById("trend-mode");
+      assert.equal(chartMode.hidden, false);
+      assert.equal(chartMode.children[0].getAttribute("aria-pressed"), "true");
+      assert.equal(findAllByClass(bars()[1], "model-trend-swatch").length, 9);
+      assert.match(bars()[1].getAttribute("aria-label"), /gpt-5 191.*Other models 7.*Model unavailable 15/);
+      assert.match(bars()[0].getAttribute("aria-label"), /Model unavailable 500/);
+      assert.match(ranking().textContent, /gpt-5/);
+      const weeklyRanking = ranking().textContent;
+      fireEvent(chartMode.children[1], "click");
+      assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");
+      assert.equal(document.activeElement, chartMode.children[1]);
+      assert.equal(findAllByClass(trendContainer(), "model-trend-curve").length, 9);
+      assert.equal(ranking().textContent, weeklyRanking);
+      assert.match(bars()[1].getAttribute("aria-label"), /501 tokens.*gpt-5 191/);
+
       // Today: 24 bars, 12 even-hour labels, no 23:00 axis label.
       clickRange(0);
       await settleUntil(() => bars().length === 24, { message: "Today chart did not render" });
       assert.equal(bars().length, 24);
       assert.equal(labels().length, 24);
+      assert.equal(chartMode.hidden, false);
+      assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");
+      assert.equal(findAllByClass(trendContainer(), "model-trend-curve").length, 2);
+      assert.equal(findAllByClass(trendContainer(), "model-trend-band").length, 2);
+      const rankText = ranking().textContent;
+      assert.match(rankText, /Model ranking.*gpt-5.*2.2K.*claude.*480/);
+      assert.equal(document.getElementById("trend-heading").hidden, false);
+      assert.match(pointReadout().textContent, /23:00.*123 tokens/);
+      assert.equal(bars()[23].getAttribute("aria-current"), "true");
+      fireEvent(chartMode.children[0], "click");
+      assert.equal(findAllByClass(bars()[1], "model-trend-swatch").length, 2);
+      const stack = findByClass(bars()[1], "model-trend-stack");
+      assert.equal(stack.style.height, `${101 / 200 * 100}%`);
+      assert.deepEqual(stack.children.map((segment) => segment.style.flexGrow), ["81", "20"]);
+      assert.match(bars()[1].getAttribute("aria-label"), /gpt-5 81.*claude 20/);
 
       const fullLabels = findAllByClass(trendContainer(), "axis-full").map((node) => node.textContent);
       const compactLabels = findAllByClass(trendContainer(), "axis-compact").map((node) => node.textContent);
@@ -571,10 +633,11 @@ describe("real dashboard page controller (offline)", () => {
       const oddBar = bars()[1];
       assert.match(oddBar.getAttribute("aria-label"), /2026-11-28 01:00/);
       fireEvent(oddBar, "mouseenter");
-      assert.match(readout().textContent, /2026-11-28 01:00/);
-      assert.match(readout().textContent, /101 tokens/);
+      assert.match(pointReadout().textContent, /01:00.*101 tokens/);
+      assert.equal(ranking().textContent, rankText);
+      assert.equal(bars()[23].getAttribute("aria-current"), "true", "hover must only preview");
       fireEvent(oddBar, "mouseleave");
-      assert.match(readout().textContent, /Hover a bar/);
+      assert.match(pointReadout().textContent, /23:00.*123/);
 
       bars()[0].focus();
       assert.equal(document.activeElement, bars()[0]);
@@ -587,26 +650,60 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(document.activeElement, bars()[1]);
       assert.equal(bars()[1].tabIndex, 0);
       assert.equal(bars()[0].tabIndex, -1);
-      assert.match(readout().textContent, /2026-11-28 01:00/);
+      assert.match(pointReadout().textContent, /01:00.*101/);
       assert.match(bars()[1].getAttribute("aria-label"), /101 tokens/);
       bars()[1].blur();
       assert.equal(document.activeElement, null);
-      assert.match(readout().textContent, /Hover a bar/);
+      assert.match(pointReadout().textContent, /01:00.*101/);
+      assert.equal(bars()[1].getAttribute("aria-current"), "true");
+      fireEvent(bars()[3], "click");
+      assert.equal(bars()[3].getAttribute("aria-current"), "true");
+      assert.match(pointReadout().textContent, /03:00.*103/);
+
+      clickDevice(2);
+      await settleUntil(() => chartMode.hidden && trendContainer().textContent.includes("Hourly detail is unavailable"));
+      assert.equal(bars().length, 0);
+      assert.match(trendContainer().textContent, /Daily total without hourly detail/);
+      clickDevice(0);
+      await settleUntil(() => bars().length === 24);
+      fireEvent(chartMode.children[1], "click");
+      assert.match(pointReadout().textContent, /03:00.*103 tokens/);
 
       // 7d and 30d navigation retain every daily position.
       clickRange(1);
       await settleUntil(() => bars().length === 7, { message: "7d chart did not render" });
       assert.equal(labels().length, 7);
       assert.equal(shownLabels().length, 7);
+      assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");
+      fireEvent(chartMode.children[0], "click");
+      assert.equal(chartMode.children[0].getAttribute("aria-pressed"), "true");
       assert.match(bars()[0].getAttribute("aria-label"), /2026-11-22/);
       assert.match(bars()[6].getAttribute("aria-label"), /2026-11-28/);
 
       clickRange(2);
       await settleUntil(() => bars().length === 30, { message: "30d chart did not render" });
       assert.equal(labels().length, 30);
+      assert.equal(chartMode.hidden, false);
       assert.equal(shownLabels().length, 6, "30d keeps the reviewed sparse date ticks");
       assert.match(bars()[0].getAttribute("aria-label"), /2026-10-30/);
       assert.match(bars()[29].getAttribute("aria-label"), /2026-11-28/);
+      const monthRanking = ranking().textContent;
+      assert.match(monthRanking, /Model ranking.*gpt-5/);
+      const monthColor = findAllByClass(ranking(), "model-trend-swatch")[0].dataset.tone;
+      fireEvent(chartMode.children[1], "click");
+      assert.equal(findAllByClass(trendContainer(), "model-trend-curve").length, 9);
+      assert.equal(ranking().textContent, monthRanking);
+      assert.equal(findAllByClass(ranking(), "model-trend-swatch")[0].dataset.tone, monthColor);
+
+      clickRange(3);
+      await settleUntil(() => bars().length === 15, { message: "All chart did not render" });
+      assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");
+      assert.equal(findAllByClass(trendContainer(), "model-trend-curve").length, 9);
+      fireEvent(bars()[4], "click");
+      assert.match(pointReadout().textContent, /2026-11-18.*504 tokens/);
+      fireEvent(chartMode.children[0], "click");
+      assert.equal(findAllByClass(trendContainer(), "model-trend-stack").length, 15);
+      assert.equal(bars()[4].getAttribute("aria-current"), "true");
       assert.equal(refreshCalls.length, 1, "range filter clicks must never trigger /api/refresh");
 
       // A failed different selection clears the chart but keeps device navigation.

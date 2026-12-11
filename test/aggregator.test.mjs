@@ -280,6 +280,13 @@ describe("aggregator", () => {
       summary7d.totals.input + summary7d.totals.output + summary7d.totals.cacheRead + summary7d.totals.cacheWrite,
     );
     assert.equal(summary7d.totals.cost, 0.4);
+    assert.deepEqual(summary7d.trend.points[0].models, []);
+    assert.deepEqual(summary7d.trend.points[3].models, [{ name: "gpt-5", totalTokens: 1150, calls: 1, cost: 0.25 }]);
+    assert.deepEqual(
+      summary7d.trend.points.at(-1).models.map(({ totalTokens }) => totalTokens),
+      [1150],
+    );
+    assert.equal(summary7d.daily.at(-1).models, undefined);
 
     const sumDeviceTokens = summary7d.devices.reduce((acc, d) => acc + d.totals.totalTokens, 0);
     assert.equal(summary7d.totals.totalTokens, sumDeviceTokens);
@@ -301,6 +308,7 @@ describe("aggregator", () => {
     });
     assert.equal(filtered.totals.calls, 1);
     assert.equal(filtered.totals.totalTokens, 1150);
+    assert.deepEqual(filtered.trend.points.at(-1).models, []);
     assert.equal(filtered.topAgents[0].name, "codex");
   });
 
@@ -664,6 +672,8 @@ describe("aggregator", () => {
     const rows = [
       normalizeFeedRow({
         id: "hour_1a",
+        provider: "openai",
+        model: "gpt-5",
         t: "2026-11-28T01:10:00Z",
         in: 100,
         out: 50,
@@ -674,6 +684,8 @@ describe("aggregator", () => {
       }, { timeZone: "UTC" }),
       normalizeFeedRow({
         id: "hour_1b",
+        provider: "anthropic",
+        model: "claude",
         t: "2026-11-28T01:50:00Z",
         in: 10,
         out: 5,
@@ -724,6 +736,12 @@ describe("aggregator", () => {
     assert.equal(points[1].cacheRead, 20);
     assert.equal(points[1].cacheWrite, 10);
     assert.equal(points[1].totalTokens, 195);
+    assert.deepEqual(points[1].models, [
+      { name: "gpt-5", totalTokens: 180, calls: 1, cost: 0.05 },
+      { name: "claude", totalTokens: 15, calls: 1, cost: 0.01 },
+    ]);
+    assert.deepEqual(points[0].models, []);
+    assert.deepEqual(points[5].models, []);
     assert.equal(points[1].cost, 0.06);
     assert.equal(points[2].totalTokens, 0, "a missing hour must remain a distinct zero slot");
     assert.equal(points[5].calls, 0, "forwarded rows are filtered from hourly buckets");
@@ -772,6 +790,8 @@ describe("aggregator", () => {
     const repeated = [
       normalizeFeedRow({
         id: "fall_a",
+        provider: "openai",
+        model: "gpt-5",
         t: "2026-11-01T05:30:00Z",
         in: 10,
         out: 1,
@@ -779,6 +799,8 @@ describe("aggregator", () => {
       }, { timeZone: "America/New_York" }),
       normalizeFeedRow({
         id: "fall_b",
+        provider: "relay",
+        model: "gpt-5",
         t: "2026-11-01T06:30:00Z",
         in: 20,
         out: 2,
@@ -792,6 +814,7 @@ describe("aggregator", () => {
     assert.equal(fallBack.length, 24);
     assert.equal(fallBack[1].calls, 2);
     assert.equal(fallBack[1].totalTokens, 33);
+    assert.deepEqual(fallBack[1].models, [{ name: "gpt-5", totalTokens: 33, calls: 2, cost: 0 }]);
 
     const springRow = normalizeFeedRow({
       id: "spring_a",
@@ -899,9 +922,21 @@ describe("aggregator", () => {
         normalizeFeedRow({
           id: "jan_02",
           t: "2027-01-02T10:00:00Z",
-          in: 20,
-          out: 10,
-          cost: 0.02,
+          provider: "gateway/us",
+          model: "vendor/model",
+          in: 12,
+          out: 6,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "UTC" }),
+        normalizeFeedRow({
+          id: "jan_02_relay",
+          t: "2027-01-02T13:00:00Z",
+          provider: "relay",
+          model: "vendor/model",
+          in: 8,
+          out: 4,
+          cost: 0.01,
           status: 200,
         }, { timeZone: "UTC" }),
       ],
@@ -938,6 +973,10 @@ describe("aggregator", () => {
 
     const thirty = aggregateDevices({ devices, range: "30d", todayDay: "2027-01-02", timeZone: "UTC" });
     assert.equal(thirty.trend.points.length, 30);
+    const expectedModels = [{ name: "vendor/model", totalTokens: 30, calls: 2, cost: 0.02 }];
+    assert.deepEqual(seven.trend.points.at(-1).models, expectedModels);
+    assert.deepEqual(thirty.trend.points.at(-1).models, expectedModels);
+    assert.deepEqual(thirty.trend.points[0].models, []);
     assert.equal(thirty.trend.points[0].day, "2026-12-04");
     assert.equal(thirty.trend.points[29].day, "2027-01-02");
 
@@ -945,6 +984,7 @@ describe("aggregator", () => {
     assert.equal(all.trend.bucket, "day");
     assert.deepEqual(all.trend.points.map((point) => point.day), ["2026-12-31", "2027-01-02"]);
     assert.equal(all.trend.points[0].label, "12-31");
+    assert.deepEqual(all.trend.points.at(-1).models, expectedModels);
   });
 
   it("separates verified, partial, unavailable, and truly empty chart selections", () => {

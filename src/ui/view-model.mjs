@@ -63,11 +63,19 @@ export const MESSAGES = Object.freeze({
     statusError: "Error",
     statusEmpty: "No data",
     trendHeading: "Token activity",
-    trendHint: "Hover a bar for details · light prompt/cache, solid output",
+    trendMode: "Chart style",
+    trendHourHeading: "Hourly usage",
+    trendDayHeading: "Daily usage",
+    trendModelRanking: "Model ranking",
+    trendNoModelUsage: "No recorded model usage",
+    trendModels: "Bar chart",
+    trendLine: "Line chart",
+    trendOtherModels: "Other models",
+    trendUnattributed: "Model unavailable",
     trendEmpty: "No usage recorded in the selected range.",
     trendUnavailable: "Chart unavailable: no verified data for this selection.",
     trendNoHourly: "Hourly detail is unavailable for the selected devices; showing the daily total.",
-    trendPartial: "Some sources are cached or unavailable; bars show verified values only.",
+    trendPartial: "Some sources are cached or unavailable; the chart shows verified values only.",
     trendStale: "Showing the last successful data for this selection.",
     trendDailyOnly: "Daily total without hourly detail",
     trendNoVerifiedPoint: "No verified usage recorded in this bucket",
@@ -217,7 +225,15 @@ export const MESSAGES = Object.freeze({
     statusError: "异常",
     statusEmpty: "无数据",
     trendHeading: "Token 趋势",
-    trendHint: "悬停柱体查看明细 · 浅色为输入/缓存，深色为输出",
+    trendMode: "图表样式",
+    trendHourHeading: "每小时用量",
+    trendDayHeading: "每日用量",
+    trendModelRanking: "模型排行",
+    trendNoModelUsage: "暂无模型用量",
+    trendModels: "柱状图",
+    trendLine: "折线图",
+    trendOtherModels: "其他模型",
+    trendUnattributed: "模型明细不可用",
     trendEmpty: "所选范围内暂无用量数据。",
     trendUnavailable: "图表不可用：当前选择没有已校验的数据。",
     trendNoHourly: "所选设备没有小时级明细，以下显示当日总量。",
@@ -758,6 +774,96 @@ export function buildTokenMix(totals = {}) {
     { key: "cacheRead", value: cacheRead, pct: total > 0 ? (cacheRead / total) * 100 : 0 },
     { key: "cacheWrite", value: cacheWrite, pct: total > 0 ? (cacheWrite / total) * 100 : 0 },
   ];
+}
+
+export const MODEL_COLOR_SLOTS = 7;
+
+/**
+ * Use Magpie's seven-slot assignment for the visible model keys.
+ * Sort before probing for a free slot so rank changes keep the same colors.
+ */
+export function assignModelColorSlots(names) {
+  const slots = new Map();
+  const used = new Set();
+  for (const name of [...new Set(names)].sort()) {
+    if (used.size === MODEL_COLOR_SLOTS) {
+      break;
+    }
+    let hash = 0;
+    for (const char of name) {
+      hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+    }
+    let slot = hash % MODEL_COLOR_SLOTS;
+    while (used.has(slot)) {
+      slot = (slot + 1) % MODEL_COLOR_SLOTS;
+    }
+    used.add(slot);
+    slots.set(name, slot + 1);
+  }
+  return slots;
+}
+
+/**
+ * Use Magpie's zero-based axis with four round intervals. At small totals use
+ * whole-token ticks and fewer intervals so neighboring labels stay distinct.
+ */
+export function buildModelTrendScale(peak) {
+  if (peak < 4) {
+    const intervals = peak > 0 ? Math.ceil(peak) : 4;
+    return { max: intervals, intervals, step: 1 };
+  }
+  const intervals = 4;
+  const targetStep = peak / intervals;
+  const magnitude = 10 ** Math.floor(Math.log10(targetStep));
+  const step = [1, 2, 2.5, 5, 10].find((factor) => factor >= targetStep / magnitude) * magnitude;
+  return { max: intervals * step, intervals, step };
+}
+
+/**
+ * Build smooth SVG traces for consecutive verified slots. Horizontal tangents
+ * at extrema and bounded slopes between them prevent invented rises or dips.
+ */
+export function buildModelTrendPaths(values, maxTokens) {
+  const traces = [];
+  const slot = 100 / values.length;
+  const third = slot / 3;
+  const coordinate = (value) => Number(value.toFixed(3));
+  let run = [];
+
+  const finish = () => {
+    if (!run.length) return;
+    const first = run[0];
+    const last = run.at(-1);
+    let line = `M${coordinate(first.x)} ${coordinate(first.y)}`;
+    const slopes = run.slice(1).map((point, index) => (point.y - run[index].y) / slot);
+    const tangent = (index) => {
+      const left = slopes[index - 1] ?? 0;
+      const right = slopes[index] ?? 0;
+      return left * right > 0 ? (2 * left * right) / (left + right) : 0;
+    };
+    for (let index = 1; index < run.length; index += 1) {
+      const from = run[index - 1];
+      const to = run[index];
+      const p1 = `${coordinate(from.x + third)} ${coordinate(from.y + third * tangent(index - 1))}`;
+      const p2 = `${coordinate(to.x - third)} ${coordinate(to.y - third * tangent(index))}`;
+      line += `C${p1} ${p2} ${coordinate(to.x)} ${coordinate(to.y)}`;
+    }
+    traces.push({
+      line: run.length === 1 ? `${line}h.001` : line,
+      area: run.length > 1 ? `${line}L${coordinate(last.x)} 100L${coordinate(first.x)} 100Z` : "",
+    });
+    run = [];
+  };
+
+  values.forEach((value, index) => {
+    if (value === null) {
+      finish();
+    } else {
+      run.push({ x: (index + 0.5) * slot, y: 100 - (value / maxTokens) * 100 });
+    }
+  });
+  finish();
+  return traces;
 }
 
 /**

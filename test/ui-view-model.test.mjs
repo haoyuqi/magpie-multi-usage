@@ -5,7 +5,10 @@ import { describe, it } from "node:test";
 import {
   BUNDLED_ICON_KEYS,
   MESSAGES,
+  assignModelColorSlots,
   buildDailyChartModel,
+  buildModelTrendPaths,
+  buildModelTrendScale,
   buildTokenMix,
   buildTrendAxisModel,
   extractDeviceWarnings,
@@ -174,6 +177,49 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(formatCompactTokens(0), "0");
     assert.equal(formatCompactTokens(-15400), "-15.4K");
     assert.equal(formatCompactTokens(Number.NaN), "0");
+  });
+
+  it("assigns Magpie color slots independent of rank and resolves collisions", () => {
+    const ids = ["u", "n", "g", "a", "b", "c", "d", "e", "u"];
+    const expected = [
+      ["a", 7], ["b", 1], ["c", 2], ["d", 3], ["e", 4], ["g", 6], ["n", 5],
+    ];
+    assert.deepEqual([...assignModelColorSlots(ids)], expected);
+    assert.deepEqual([...assignModelColorSlots([...ids].reverse())], expected);
+    assert.deepEqual([...assignModelColorSlots([
+      "openai/gpt-5.2", "deepseek/deepseek-v3.2", "google/gemini-3-pro",
+      "anthropic/claude-sonnet-4-5", "moonshotai/kimi-k2.5",
+    ])], [
+      ["anthropic/claude-sonnet-4-5", 7],
+      ["deepseek/deepseek-v3.2", 1],
+      ["google/gemini-3-pro", 3],
+      ["moonshotai/kimi-k2.5", 2],
+      ["openai/gpt-5.2", 5],
+    ]);
+    assert.deepEqual([MESSAGES.en.trendModels, MESSAGES.en.trendLine], ["Bar chart", "Line chart"]);
+    // Assert the Chinese UI labels alongside their English counterparts.
+    assert.deepEqual([MESSAGES.zh.trendModels, MESSAGES.zh.trendLine], ["柱状图", "折线图"]);
+  });
+
+  it("uses Magpie's four-step zero-based trend scale and whole-token ticks for small totals", () => {
+    assert.deepEqual(buildModelTrendScale(0), { max: 4, intervals: 4, step: 1 });
+    assert.deepEqual(buildModelTrendScale(1), { max: 1, intervals: 1, step: 1 });
+    assert.deepEqual(buildModelTrendScale(4_240_000), { max: 8_000_000, intervals: 4, step: 2_000_000 });
+    assert.deepEqual(buildModelTrendScale(1_170_000), { max: 2_000_000, intervals: 4, step: 500_000 });
+    assert.deepEqual(buildModelTrendScale(750), { max: 800, intervals: 4, step: 200 });
+  });
+
+  it("curves between verified model values without bridging unknown hours", () => {
+    assert.deepEqual(buildModelTrendPaths([null, null], 10), []);
+    assert.deepEqual(buildModelTrendPaths([0, 5, 0, null, 2], 10), [
+      {
+        line: "M10 100C16.667 100 23.333 50 30 50C36.667 50 43.333 100 50 100",
+        area: "M10 100C16.667 100 23.333 50 30 50C36.667 50 43.333 100 50 100L50 100L10 100Z",
+      },
+      { line: "M90 80h.001", area: "" },
+    ]);
+    assert.deepEqual(buildModelTrendPaths([0, 2, 4], 10)[0].line,
+      "M16.667 100C27.778 100 38.889 86.667 50 80C61.111 73.333 72.222 60 83.333 60");
   });
 
   it("keeps token mix and chart geometry zero-safe with stacked invariants", () => {

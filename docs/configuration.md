@@ -91,6 +91,18 @@ The dashboard footer displays separate **Local**, **Pulled**, and (when publishi
 - **Test connection**: Performs a non-mutating check against GitHub using the current form values (falling back to the saved or environment token if the PAT field is blank). Verifies that the repository is private, checks branch reachability (noting `empty repo, will initialize on first sync` for an empty repo targeting its default branch), and reports detected token permissions (`read/write token` or `read-only token`).
 - **Save and sync**: Validates all settings and the token upfront, saves `<dataDir>/config.json` (and updates or clears `<dataDir>/credentials.json`), then immediately runs local ingest, optional push, and remote pull. Pressing `Enter` inside a form input also triggers **Save and sync**.
 
+### Model chart colors
+
+Set `modelPalette` in the existing `<dataDir>/config.json` to customize model bars and curves in every range. Give `light` and `dark` arrays of the same length with four or seven six-digit hex colors each. A four-color override replaces slots 1–4. Reload the dashboard after saving.
+
+```json
+{
+  "modelPalette": {"light":["#1e40af","#b45309","#047857","#be185d"],"dark":["#93c5fd","#fcd34d","#6ee7b7","#f9a8d4"]}
+}
+```
+
+Omit the key or set it to `null` to use Magpie’s default usage chart colors in all seven slots.
+
 ## 4. Configuration reference
 
 ### Plugin options (`magpie plugin options`)

@@ -212,9 +212,10 @@ export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForward
       continue;
     }
     if (!buckets.has(parts.hour)) {
-      buckets.set(parts.hour, createEmptyBucket());
+      buckets.set(parts.hour, { metrics: createEmptyBucket(), models: new Map() });
     }
-    addMetrics(buckets.get(parts.hour), {
+    const bucket = buckets.get(parts.hour);
+    const delta = {
       calls: 1,
       errors: isErrorRow(row) ? 1 : 0,
       input: Number(row.in) || 0,
@@ -222,12 +223,19 @@ export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForward
       cacheRead: Number(row.cacheRead) || 0,
       cacheWrite: Number(row.cacheWrite) || 0,
       cost: Number(row.cost) || 0,
+    };
+    addMetrics(bucket.metrics, delta);
+    addTrendModel(bucket.models, row.model || "unknown", {
+      totalTokens: computeTotalTokens(delta),
+      calls: delta.calls,
+      cost: delta.cost,
     });
   }
 
   const points = [];
   for (let hour = 0; hour < 24; hour += 1) {
-    const metrics = buckets.get(hour) || createEmptyBucket();
+    const bucket = buckets.get(hour);
+    const metrics = bucket?.metrics || createEmptyBucket();
     points.push({
       key: `${day}T${padHour(hour)}`,
       day,
@@ -235,6 +243,7 @@ export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForward
       label: `${padHour(hour)}:00`,
       ...metrics,
       totalTokens: computeTotalTokens(metrics),
+      models: trendModelEntries(bucket?.models),
     });
   }
   return points;
@@ -669,13 +678,61 @@ function subtractMetrics(source, deducted) {
   return remainder;
 }
 
-function buildDayTrendPoint(day, bucket) {
+function addTrendModel(models, name, { totalTokens, calls, cost }) {
+  let model = models.get(name);
+  if (!model) {
+    model = { name, totalTokens: 0, calls: 0, cost: 0 };
+    models.set(name, model);
+  }
+  model.totalTokens += totalTokens;
+  model.calls += calls;
+  model.cost += cost;
+}
+
+function trendModelEntries(models) {
+  return Array.from(models?.values() || [], (model) => ({ ...model, cost: roundCost(model.cost) }));
+}
+
+function snapshotTrendModelName(key, providers) {
+  // Existing snapshots prefix model keys with the provider. Strip a prefix
+  // only when the day identifies it as a provider, preserving vendor/model IDs.
+  for (let slash = key.lastIndexOf("/"); slash > 0; slash = key.lastIndexOf("/", slash - 1)) {
+    if (slash < key.length - 1 && Object.hasOwn(providers, key.slice(0, slash))) {
+      return key.slice(slash + 1);
+    }
+  }
+  return key;
+}
+
+function mergeSnapshotTrendModels(models, day) {
+  const providers = day.byProvider || {};
+  for (const [key, metrics] of Object.entries(day.byModel || {})) {
+    if (!metrics || typeof metrics !== "object") {
+      continue;
+    }
+    const name = snapshotTrendModelName(key, providers);
+    const totalTokens = computeTotalTokens({
+      input: Number(metrics.input) || 0,
+      output: Number(metrics.output) || 0,
+      cacheRead: Number(metrics.cacheRead) || 0,
+      cacheWrite: Number(metrics.cacheWrite) || 0,
+    });
+    addTrendModel(models, name, {
+      totalTokens,
+      calls: Number(metrics.calls) || 0,
+      cost: Number(metrics.cost) || 0,
+    });
+  }
+}
+
+function buildDayTrendPoint(day, bucket, models) {
   return {
     key: day,
     day,
     label: day.slice(5),
     ...bucket,
     totalTokens: computeTotalTokens(bucket),
+    models: trendModelEntries(models),
   };
 }
 
@@ -686,6 +743,7 @@ function buildTrendSeries({
   filterForwarded,
   daily,
   dailyMap,
+  dailyModelMap,
   hourlyRows,
   hasHourlySource,
   availability,
@@ -719,16 +777,11 @@ function buildTrendSeries({
       const slotCount = range === "7d" ? 7 : 30;
       for (let offset = 0; offset < slotCount; offset += 1) {
         const day = shiftCalendarDay(bounds.startDay, offset);
-        points.push(buildDayTrendPoint(day, dailyMap[day] || createEmptyBucket()));
+        points.push(buildDayTrendPoint(day, dailyMap[day] || createEmptyBucket(), dailyModelMap.get(day)));
       }
     } else {
       for (const entry of daily) {
-        points.push({
-          key: entry.day,
-          day: entry.day,
-          label: entry.day.slice(5),
-          ...entry,
-        });
+        points.push(buildDayTrendPoint(entry.day, entry, dailyModelMap.get(entry.day)));
       }
     }
   }
@@ -763,6 +816,7 @@ export function aggregateDevices({
     excludedForwarded: 0,
   };
   const dailyMap = Object.create(null);
+  const dailyModelMap = new Map();
   const modelMap = Object.create(null);
   const agentMap = Object.create(null);
   const providerMap = Object.create(null);
@@ -849,6 +903,14 @@ export function aggregateDevices({
           addMetrics(dailyMap[dayKey], delta);
           dailyMap[dayKey].excludedForwarded += excluded;
 
+          if (range !== "today" && dayBucket.byModel) {
+            let models = dailyModelMap.get(dayKey);
+            if (!models) {
+              models = new Map();
+              dailyModelMap.set(dayKey, models);
+            }
+            mergeSnapshotTrendModels(models, dayBucket);
+          }
           mergeBreakdownMap(modelMap, dayBucket.byModel);
           mergeBreakdownMap(agentMap, dayBucket.byAgent);
           mergeBreakdownMap(providerMap, dayBucket.byProvider);
@@ -906,6 +968,7 @@ export function aggregateDevices({
     filterForwarded,
     daily,
     dailyMap,
+    dailyModelMap,
     hourlyRows,
     hasHourlySource,
     availability,

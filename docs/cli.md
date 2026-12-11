@@ -138,6 +138,7 @@ magpie-multi-usage summary today --local-sync
 
 Notes:
 - Default range is `7d`; default device filter is `all`.
+- JSON output includes `summary.trend.points[].models` entries of `{ name, totalTokens, calls, cost }` keyed by model ID. Today uses local hourly detail. Other ranges use daily snapshots from the selected devices.
 - Without `--local-sync`, `summary` is strictly read-only and never creates missing `<dataDir>` or `state.json`.
 - With `--local-sync`, if local ingestion fails, the command exits `1` (emitting any available last-good cached summary in the JSON error payload).
 
@@ -155,6 +156,7 @@ magpie-multi-usage config set repo owner/magpie-usage-stats
 magpie-multi-usage config set deviceName "Build Server"
 magpie-multi-usage config set pushEnabled true
 magpie-multi-usage config set autoSyncIntervalMin 15
+magpie-multi-usage config set modelPalette '{"light":["#1e40af","#b45309","#047857","#be185d"],"dark":["#93c5fd","#fcd34d","#6ee7b7","#f9a8d4"]}'
 
 # Store GitHub PAT strictly from piped non-TTY stdin
 printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
@@ -163,7 +165,7 @@ printf '%s\n' "$GITHUB_PAT" | magpie-multi-usage config set-token --stdin
 magpie-multi-usage config clear-token
 ```
 
-Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `logLevel`, `effectiveLogLevel`, `logLevelSource`, `logMaxSizeMb`, `logMaxFiles`, `logFilePath`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
+Readable keys for `config get <key>`: `port`, `deviceName`, `lang`, `modelPalette`, `repo`, `branch`, `prefix`, `pushEnabled`, `pushIntervalSec`, `autoSyncIntervalMin`, `filterForwarded`, `logLevel`, `effectiveLogLevel`, `logLevelSource`, `logMaxSizeMb`, `logMaxFiles`, `logFilePath`, `deviceId`, `tokenConfigured`, `tokenSource`, `tokenHint`.
 
 `config set` saves the requested key in `<dataDir>/config.json` and preserves other existing overrides. Keys absent from the file continue to inherit Magpie plugin options when the Magpie service loads the configuration. The standalone CLI resolves its output using the file and built-in defaults.
 
@@ -171,6 +173,7 @@ Writable keys for `config set <key> <value>`:
 - **Strings**: `deviceName`, `lang` (`auto|en|zh`), `repo`, `branch`, `prefix`, `logLevel` (`off|error|warn|info|debug`)
 - **Booleans** (`true|1|false|0`): `pushEnabled`, `filterForwarded`
 - **Integers**: `port` (`1024–65535`), `pushIntervalSec` (`30–86400`), `autoSyncIntervalMin` (`0|3|15|30|60`), `logMaxSizeMb` (`1|2|5|10`), `logMaxFiles` (`1|3|5|10`)
+- **JSON**. Set `modelPalette` with a JSON object containing `light` and `dark` arrays of the same length with four or seven `#RRGGBB` colors each. Pass `null` to restore the default palette. Reload the dashboard after setting it.
 
 Passing `githubToken` or unknown keys to `config get`/`config set`, passing a raw token argument to `config set-token`, piping from an interactive TTY, or exceeding 4096 stdin bytes all exit `2`. Setting `logMaxSizeMb` or `logMaxFiles` immediately applies only the new limit and includes retention status in `--json`. Config writes can append a `cli.command` debug entry when enabled and space is available. Appending this entry never rotates or prunes existing logs. Read-only commands write zero log lines.
 

@@ -8,6 +8,10 @@ import {
   shouldTriggerResumeRefresh,
 } from "./dashboard-state.mjs";
 import {
+  MODEL_COLOR_SLOTS,
+  assignModelColorSlots,
+  buildModelTrendPaths,
+  buildModelTrendScale,
   buildTrendAxisModel,
   extractDeviceWarnings,
   extractSyncBanners,
@@ -60,7 +64,8 @@ const state = {
   summarySelection: null,
   chartStale: false,
   requestError: null,
-  trendFocusIndex: 0,
+  selectedTrendPoints: new Map(),
+  trendMode: "models",
   deviceChoices: [],
   pendingSelection: null,
   sync: null,
@@ -480,18 +485,155 @@ function appendDailyOnlyNote(container, dailyOnly) {
   container.appendChild(el("div", "trend-note", text));
 }
 
+function renderTrendMode(summary, bucket) {
+  const title = document.getElementById("trend-heading");
+  title.hidden = !summary;
+  title.textContent = t(state.lang, bucket === "hour" ? "trendHourHeading" : "trendDayHeading");
+  const group = document.getElementById("trend-mode");
+  group.replaceChildren();
+  group.hidden = !summary;
+  if (group.hidden) {
+    return;
+  }
+  group.setAttribute("aria-label", t(state.lang, "trendMode"));
+  for (const [mode, label] of [["models", "trendModels"], ["line", "trendLine"]]) {
+    const active = state.trendMode === mode;
+    const button = el("button", active ? "opt on" : "opt", t(state.lang, label));
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(active));
+    button.addEventListener("click", () => {
+      if (state.trendMode !== mode) {
+        state.trendMode = mode;
+        renderTrendChart(summary);
+        group.children[mode === "models" ? 0 : 1].focus();
+      }
+    });
+    group.appendChild(button);
+  }
+}
+
+function buildTrendModelStacks(points) {
+  const totals = new Map();
+  for (const point of points) {
+    for (const model of point.models || []) {
+      if (!totals.has(model.name)) {
+        totals.set(model.name, { name: model.name, tokens: 0, calls: 0, cost: 0 });
+      }
+      const entry = totals.get(model.name);
+      entry.tokens += model.totalTokens;
+      entry.calls += model.calls || 0;
+      entry.cost += model.cost || 0;
+    }
+  }
+  const top = [...totals.values()]
+    .filter((entry) => entry.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name))
+    .slice(0, MODEL_COLOR_SLOTS);
+  const names = new Set(top.map((entry) => entry.name));
+  const slots = assignModelColorSlots(names);
+  const legend = top.map((entry) => ({ ...entry, tone: String(slots.get(entry.name)) }));
+  const other = { name: t(state.lang, "trendOtherModels"), tone: "other", tokens: 0 };
+  const unattributed = { name: t(state.lang, "trendUnattributed"), tone: "unknown", tokens: 0 };
+  const stacks = points.map((point) => {
+    const byName = new Map((point.models || []).map((model) => [model.name, model.totalTokens]));
+    const named = legend.map(({ name, tone }) => ({ name, tone, tokens: byName.get(name) || 0 }));
+    let otherTokens = 0;
+    for (const [name, tokens] of byName) {
+      if (!names.has(name)) {
+        otherTokens += tokens;
+      }
+    }
+    const modelTokens = named.reduce((sum, entry) => sum + entry.tokens, otherTokens);
+    const missingTokens = Math.max(0, point.totalTokens - modelTokens);
+    other.tokens += otherTokens;
+    unattributed.tokens += missingTokens;
+    return [
+      ...named,
+      { name: other.name, tone: other.tone, tokens: otherTokens },
+      { name: unattributed.name, tone: unattributed.tone, tokens: missingTokens },
+    ].filter((entry) => entry.tokens > 0);
+  });
+  return { stacks, legend: [...legend, other, unattributed].filter((entry) => entry.tokens > 0) };
+}
+
+function appendModelTrendLines(plot, points, models, availability, scale) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "model-trend-curves");
+  svg.setAttribute("viewBox", "0 0 100 100");
+  svg.setAttribute("preserveAspectRatio", "none");
+  const parts = points.map((point, index) => isUnverifiedEmptyTrendPoint(point, availability)
+    ? null
+    : new Map(models.stacks[index].map(({ tone, tokens }) => [tone, tokens])));
+  for (const { tone } of [...models.legend].reverse()) {
+    const values = parts.map((slot) => slot ? slot.get(tone) || 0 : null);
+    for (const { line, area } of buildModelTrendPaths(values, scale)) {
+      if (area) {
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("d", area);
+        path.setAttribute("class", "model-trend-swatch model-trend-band");
+        path.setAttribute("data-tone", tone);
+        svg.appendChild(path);
+      }
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", line);
+      path.setAttribute("class", "model-trend-swatch model-trend-curve");
+      path.setAttribute("data-tone", tone);
+      svg.appendChild(path);
+    }
+  }
+  plot.appendChild(svg);
+}
+
+function renderTrendRanking(panel, legend) {
+  const title = el("h3", "", t(state.lang, "trendModelRanking"));
+  title.id = "trend-model-ranking-heading";
+  panel.setAttribute("aria-labelledby", title.id);
+  panel.appendChild(title);
+  if (!legend.length) {
+    panel.appendChild(el("p", "trend-rank-empty", t(state.lang, "trendNoModelUsage")));
+    return;
+  }
+  const ranked = [...legend].sort((a, b) => b.tokens - a.tokens);
+  const peak = ranked[0].tokens;
+  const list = el("ol", "trend-rank-list");
+  for (const entry of ranked) {
+    const row = el("li", "trend-rank-row");
+    const title = el("div", "trend-rank-label");
+    const swatch = el("span", "model-trend-swatch");
+    swatch.dataset.tone = entry.tone;
+    title.appendChild(swatch);
+    const label = el("span", "trend-rank-name", entry.name);
+    label.title = entry.name;
+    title.appendChild(label);
+    title.appendChild(el("strong", "", formatCompactTokens(entry.tokens)));
+    row.appendChild(title);
+    const track = el("div", "trend-rank-track");
+    track.setAttribute("aria-hidden", "true");
+    const fill = el("span", "model-trend-swatch");
+    fill.dataset.tone = entry.tone;
+    fill.style.width = `${(entry.tokens / peak) * 100}%`;
+    track.appendChild(fill);
+    row.appendChild(track);
+    if (entry.calls > 0) {
+      row.appendChild(el("div", "trend-rank-meta", `${formatCallsLabel(entry.calls)} · ${formatUsd(entry.cost)}`));
+    }
+    list.appendChild(row);
+  }
+  panel.appendChild(list);
+}
+
 function renderTrendChart(summary) {
   const container = document.getElementById("trend-container");
   const readout = document.getElementById("trend-readout");
-  const peakEl = document.getElementById("trend-peak");
   container.replaceChildren();
 
   const trend = summary.trend && Array.isArray(summary.trend.points)
     ? summary.trend
     : legacyTrend(summary);
-  const points = trend.points || [];
-  const dailyOnly = trend.dailyOnly || null;
+  const { points, dailyOnly, bucket } = trend;
   const availability = trend.availability || "ok";
+  const hasPlot = availability !== "unavailable" && points.length > 0;
+  renderTrendMode(hasPlot ? summary : null, bucket);
 
   const notices = [];
   if (state.chartStale) {
@@ -500,129 +642,156 @@ function renderTrendChart(summary) {
   if (availability === "partial") {
     notices.push(t(state.lang, "trendPartial"));
   }
-  const noticeText = notices.join(" · ");
-  const withNotices = (text) => (noticeText ? `${noticeText} · ${text}` : text);
+  readout.textContent = notices.join(" · ");
 
-  if (availability === "unavailable") {
-    readout.textContent = noticeText;
-    peakEl.textContent = "";
-    container.appendChild(el("div", "empty-state", t(state.lang, "trendUnavailable")));
-    return;
-  }
-
-  if (points.length === 0) {
-    readout.textContent = noticeText;
-    peakEl.textContent = "";
-    const message = trend.bucket === "hour" && dailyOnly
-      ? t(state.lang, "trendNoHourly")
-      : t(state.lang, "trendEmpty");
-    container.appendChild(el("div", "empty-state", message));
+  if (!hasPlot) {
+    let message = "trendEmpty";
+    if (availability === "unavailable") {
+      message = "trendUnavailable";
+    } else if (bucket === "hour" && dailyOnly) {
+      message = "trendNoHourly";
+    }
+    container.appendChild(el("div", "empty-state", t(state.lang, message)));
     appendDailyOnlyNote(container, dailyOnly);
     return;
   }
 
-  const defaultReadout = withNotices(t(state.lang, "trendHint"));
-  readout.textContent = defaultReadout;
-
+  const modelBars = state.trendMode === "models";
+  const models = buildTrendModelStacks(points);
   const peak = points.reduce((max, point) => Math.max(max, Number(point.totalTokens) || 0), 0);
-  const scalePeak = Math.max(1, peak);
-  peakEl.textContent = formatCompactTokens(peak);
+  const scale = buildModelTrendScale(peak);
+  const layout = el("div", "model-trend-layout");
+  const frame = el("div", "model-trend-chart");
+  frame.dataset.bucket = bucket;
+  frame.dataset.denseDates = String(bucket === "day" && points.length > 8);
+  const plot = el("div", "model-trend-plot");
+  plot.setAttribute("aria-hidden", "true");
+  for (let tick = scale.intervals; tick >= 0; tick -= 1) {
+    const gridline = el("div", tick === 0 ? "model-trend-gridline is-baseline" : "model-trend-gridline");
+    gridline.style.top = `${(1 - tick / scale.intervals) * 100}%`;
+    const label = formatCompactTokens(tick * scale.step).replace(/(\.\d*?[1-9])0+(?=[KMB]$)|\.0+(?=[KMB]$)/, "$1");
+    gridline.appendChild(el("span", "", label));
+    plot.appendChild(gridline);
+  }
+  if (!modelBars) {
+    appendModelTrendLines(plot, points, models, availability, scale.max);
+  }
+  frame.appendChild(plot);
 
   const bars = el("div", "bars");
   bars.setAttribute("role", "group");
   bars.setAttribute("aria-label", t(state.lang, "trendHeading"));
   bars.setAttribute("aria-describedby", "trend-keyboard-hint");
   const labels = el("div", "labels");
+  const selectionReadout = el("div", "model-trend-readout");
   const n = points.length;
-  const every = trendLabelEvery(n);
-  const axisLabels = buildTrendAxisModel(points, { bucket: trend.bucket, every });
-  let activeIndex = Number.isInteger(state.trendFocusIndex) && state.trendFocusIndex >= 0 && state.trendFocusIndex < n
-    ? state.trendFocusIndex
-    : 0;
-  state.trendFocusIndex = activeIndex;
-  const barNodes = [];
-  const detailTexts = [];
+  const axisLabels = buildTrendAxisModel(points, { bucket, every: trendLabelEvery(n) });
+  const selected = points.findIndex((point) => point.key === state.selectedTrendPoints.get(state.range));
+  const latest = points.findLastIndex((point) => point.totalTokens > 0 || point.calls > 0 || point.cost > 0);
+  let activeIndex = selected >= 0 ? selected : Math.max(0, latest);
+  let visibleIndex = -1;
+  const bucketReadouts = [];
 
-  const applyActiveBar = (nextIndex) => {
-    activeIndex = nextIndex;
-    state.trendFocusIndex = nextIndex;
-    barNodes.forEach((node, nodeIndex) => {
-      node.tabIndex = nodeIndex === nextIndex ? 0 : -1;
-    });
-  };
-
-  points.forEach((point, idx) => {
-    const total = Number(point.totalTokens) || 0;
-    const output = Number(point.output) || 0;
-    const promptPart = Math.max(0, total - output);
-
+  const barNodes = points.map((point, index) => {
     const bar = el("div", "bar");
-    const outEl = el("i", "out");
-    const inEl = el("i", "in");
-    outEl.style.height = `${(output > 0 ? Math.max(2, (output / scalePeak) * 100) : 0).toFixed(1)}%`;
-    inEl.style.height = `${(promptPart > 0 ? Math.max(2, (promptPart / scalePeak) * 100) : 0).toFixed(1)}%`;
-    bar.appendChild(outEl);
-    bar.appendChild(inEl);
+    const segments = models.stacks[index];
+    if (modelBars) {
+      const stack = el("span", "model-trend-stack");
+      const total = segments.reduce((sum, segment) => sum + segment.tokens, 0);
+      stack.style.height = `${(total / scale.max) * 100}%`;
+      for (const segment of segments) {
+        const part = el("span", "model-trend-swatch");
+        part.dataset.tone = segment.tone;
+        part.style.flexGrow = String(segment.tokens);
+        stack.appendChild(part);
+      }
+      bar.appendChild(stack);
+    }
 
     const title = formatTrendPointTitle(point);
-    const summaryText = isUnverifiedEmptyTrendPoint(point, availability)
-      ? `${title} · ${t(state.lang, "trendNoVerifiedPoint")}`
-      : `${title} · ${formatCompactTokens(total)} ${t(state.lang, "tokensUnit")} · ${formatCallsLabel(point.calls)} · ${formatUsd(point.cost)}`;
-    bar.title = summaryText;
-    barNodes.push(bar);
-    detailTexts.push(summaryText);
+    const unknown = isUnverifiedEmptyTrendPoint(point, availability);
+    const metrics = unknown
+      ? [title, t(state.lang, "trendNoVerifiedPoint")]
+      : [
+          title,
+          `${formatCompactTokens(point.totalTokens)} ${t(state.lang, "tokensUnit")}`,
+          formatCallsLabel(point.calls),
+          formatUsd(point.cost),
+        ];
+    bucketReadouts.push(metrics.join(" · "));
+    const parts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatCompactTokens(tokens)}`);
+    bar.title = [...metrics, ...parts].join(" · ");
+    bar.setAttribute("aria-label", bar.title);
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
+    bar.tabIndex = index === activeIndex ? 0 : -1;
+    if (index === activeIndex) {
+      bar.setAttribute("aria-current", "true");
+    }
     bars.appendChild(bar);
 
-    const axis = axisLabels[idx];
-    const labelNode = el("span");
+    const axis = axisLabels[index];
+    const label = el("span");
     if (axis.show) {
       if (axis.compactLabel && axis.compactLabel !== axis.fullLabel) {
-        labelNode.appendChild(el("span", "axis-full", axis.fullLabel));
-        labelNode.appendChild(el("span", "axis-compact", axis.compactLabel));
+        label.appendChild(el("span", "axis-full", axis.fullLabel));
+        label.appendChild(el("span", "axis-compact", axis.compactLabel));
       } else {
-        labelNode.textContent = axis.fullLabel;
+        label.textContent = axis.fullLabel;
       }
     }
-    labels.appendChild(labelNode);
+    labels.appendChild(label);
+    return bar;
   });
 
-  barNodes.forEach((bar, idx) => {
-    bar.tabIndex = idx === activeIndex ? 0 : -1;
-    bar.setAttribute("role", "img");
-    bar.setAttribute("aria-label", detailTexts[idx]);
-    bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
+  const showDetail = (next) => {
+    if (visibleIndex === next) {
+      return;
+    }
+    barNodes[visibleIndex]?.classList.remove("model-trend-active");
+    labels.children[visibleIndex]?.classList.remove("model-trend-active");
+    barNodes[next].classList.add("model-trend-active");
+    labels.children[next].classList.add("model-trend-active");
+    selectionReadout.textContent = bucketReadouts[next];
+    visibleIndex = next;
+  };
+
+  barNodes.forEach((bar, index) => {
     bar.addEventListener("focus", () => {
-      applyActiveBar(idx);
-      readout.textContent = withNotices(detailTexts[idx]);
+      state.selectedTrendPoints.set(state.range, points[index].key);
+      barNodes[activeIndex].removeAttribute("aria-current");
+      barNodes[activeIndex].tabIndex = -1;
+      bar.setAttribute("aria-current", "true");
+      bar.tabIndex = 0;
+      activeIndex = index;
+      showDetail(index);
     });
     bar.addEventListener("blur", (event) => {
-      if (event.relatedTarget && bars.contains(event.relatedTarget)) {
-        return;
+      if (!bars.contains(event.relatedTarget)) {
+        showDetail(activeIndex);
       }
-      readout.textContent = defaultReadout;
     });
     bar.addEventListener("keydown", (event) => {
-      const target = trendFocusTarget(idx, event.key, n);
-      if (target === null) {
-        return;
+      const target = trendFocusTarget(index, event.key, n);
+      if (target !== null) {
+        event.preventDefault();
+        barNodes[target].focus();
       }
-      event.preventDefault();
-      applyActiveBar(target);
-      barNodes[target].focus();
     });
-    bar.addEventListener("mouseenter", () => {
-      readout.textContent = withNotices(detailTexts[idx]);
-    });
-    bar.addEventListener("mouseleave", () => {
-      const focusedIndex = barNodes.indexOf(document.activeElement);
-      readout.textContent = focusedIndex >= 0
-        ? withNotices(detailTexts[focusedIndex])
-        : defaultReadout;
-    });
+    bar.addEventListener("click", () => bar.focus());
+    bar.addEventListener("mouseenter", () => showDetail(index));
+    bar.addEventListener("mouseleave", () => showDetail(activeIndex));
   });
 
-  container.appendChild(bars);
-  container.appendChild(labels);
+  frame.appendChild(bars);
+  frame.appendChild(labels);
+  frame.appendChild(selectionReadout);
+  layout.appendChild(frame);
+  const panel = el("aside", "model-trend-ranking");
+  renderTrendRanking(panel, models.legend);
+  layout.appendChild(panel);
+  container.appendChild(layout);
+  showDetail(activeIndex);
   appendDailyOnlyNote(container, dailyOnly);
 }
 
@@ -841,9 +1010,9 @@ function renderSummaryPlaceholder(kpiKey, chartKey) {
   renderBanners({ devices: [], sync: state.sync || null });
   document.getElementById("kpi-strip").replaceChildren(el("div", "empty-state", t(state.lang, kpiKey)));
   const container = document.getElementById("trend-container");
+  renderTrendMode(null);
   container.replaceChildren(el("div", "empty-state", t(state.lang, chartKey)));
   document.getElementById("trend-readout").textContent = "";
-  document.getElementById("trend-peak").textContent = "";
   document.getElementById("devices-list").replaceChildren(el("div", "empty-state", t(state.lang, "noRows")));
   document.getElementById("breakdown-list").replaceChildren(el("div", "empty-state", t(state.lang, "noRows")));
   document.getElementById("sync-footer").replaceChildren();
@@ -927,8 +1096,24 @@ function renderLoggingState() {
     : (state.config?.logFilePath || "");
 }
 
-function populateSettingsForm(cfg) {
+function applyConfigView(cfg) {
   state.config = cfg;
+  const { style } = document.documentElement;
+  for (const theme of ["light", "dark"]) {
+    for (let index = 0; index < MODEL_COLOR_SLOTS; index += 1) {
+      const variable = `--model-${theme}-${index + 1}`;
+      const color = cfg.modelPalette?.[theme]?.[index];
+      if (color) {
+        style.setProperty(variable, color);
+      } else {
+        style.removeProperty(variable);
+      }
+    }
+  }
+}
+
+function populateSettingsForm(cfg) {
+  applyConfigView(cfg);
   state.clearTokenRequested = false;
   state.langPref = cfg.lang || "auto";
 
@@ -1063,7 +1248,7 @@ function closeSettingsDrawer() {
 async function loadConfigMeta() {
   try {
     const cfg = await apiFetch("./api/config");
-    state.config = cfg;
+    applyConfigView(cfg);
     state.langPref = cfg.lang || "auto";
     const nextLang = state.queryLang || resolveEffectiveLang(state.langPref);
     const languageChanged = nextLang !== state.lang;
@@ -1459,7 +1644,7 @@ function wireEvents() {
         allowSessionReload: false,
         body: { lang: nextPref },
       });
-      state.config = saved;
+      applyConfigView(saved);
     } catch (err) {
       if (err?.code === "SESSION_EXPIRED" && isSettingsDrawerOpen()) {
         setFeedback(err.message, "err");

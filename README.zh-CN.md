@@ -6,7 +6,7 @@
 
 装上即可**零配置**查看本机 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI 等 Agent 的分时与历史用量，并附带无头命令行工具（CLI）。需要把未共享同一份 Magpie 云同步的多台设备汇总到一起时，只需 1 分钟绑定你自己的私有 GitHub 仓库——每台设备仅提交脱敏后的每日聚合计数，绝不触碰提示词、响应内容或密钥。
 
-![Magpie 多端用量看板截图](docs/images/overview-zh-dark.png)
+![Magpie 多端用量看板的 30 天模型折线图，使用示例数据](docs/images/overview-zh-dark.png)
 
 > [!NOTE]
 > Magpie 自带的云同步（WebDAV / S3 / Azure / GitHub）只在多台设备同步**同一份配置**时合并用量。如果你的所有设备本来就在共享同一份 Magpie 配置，直接开启原生用量同步即可。
