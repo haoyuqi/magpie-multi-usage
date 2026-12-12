@@ -244,7 +244,7 @@ export function createGitHubRelayStore({
   apiBaseUrl = DEFAULT_GITHUB_API_BASE_URL,
   fetchImpl = globalThis.fetch,
   timeoutMs = 15000,
-  pluginVersion = "0.5.5",
+  pluginVersion = "0.5.6",
 } = {}) {
   const normalizedRepo = normalizeRepo(repo);
   if (!normalizedRepo) {
