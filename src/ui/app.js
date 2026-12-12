@@ -663,6 +663,7 @@ function renderTrendChart(summary) {
   const layout = el("div", "model-trend-layout");
   const frame = el("div", "model-trend-chart");
   frame.dataset.bucket = bucket;
+  frame.dataset.mode = state.trendMode;
   frame.dataset.denseDates = String(bucket === "day" && points.length > 8);
   const plot = el("div", "model-trend-plot");
   plot.setAttribute("aria-hidden", "true");
@@ -718,10 +719,10 @@ function renderTrendChart(summary) {
           formatCallsLabel(point.calls),
           formatUsd(point.cost),
         ];
-    bucketReadouts.push(metrics.join(" · "));
     const parts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatCompactTokens(tokens)}`);
-    bar.title = [...metrics, ...parts].join(" · ");
-    bar.setAttribute("aria-label", bar.title);
+    const detail = [...metrics, ...parts].join(" · ");
+    bucketReadouts.push(detail);
+    bar.setAttribute("aria-label", detail);
     bar.setAttribute("role", "img");
     bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
     bar.tabIndex = index === activeIndex ? 0 : -1;

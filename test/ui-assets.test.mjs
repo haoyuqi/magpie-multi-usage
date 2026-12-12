@@ -24,6 +24,14 @@ describe("UI asset styling", () => {
     assert.match(media, /\.chart \.labels \.axis-compact\s*\{[^}]*display:\s*inline/);
   });
 
+  it("keeps line chart buckets transparent on hover and focus", async () => {
+    const css = await fs.readFile(path.join(uiDir, "app.css"), "utf8");
+    const lineBucket = ruleBody(css, '.model-trend-chart[data-mode="line"] .bar:is(:hover, :focus)');
+    assert.match(lineBucket, /background:\s*transparent/);
+    const readout = ruleBody(css, ".model-trend-readout");
+    assert.match(readout, /overflow-wrap:\s*anywhere/);
+  });
+
   it("keeps the primary pill button accent-colored on hover and skips disabled buttons", async () => {
     const css = await fs.readFile(path.join(uiDir, "app.css"), "utf8");
 

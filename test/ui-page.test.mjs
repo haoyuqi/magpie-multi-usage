@@ -695,6 +695,18 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(ranking().textContent, monthRanking);
       assert.equal(findAllByClass(ranking(), "model-trend-swatch")[0].dataset.tone, monthColor);
 
+      const monthBucket = bars()[1];
+      const monthDetail = monthBucket.getAttribute("aria-label");
+      assert.match(monthDetail, /2026-10-31.*gpt-5 191.*Other models 7/);
+      const selectedMonthDetail = pointReadout().textContent;
+      fireEvent(monthBucket, "mouseenter");
+      assert.equal(monthBucket.title, "", "line hover must not open a native tooltip over the plot");
+      assert.equal(pointReadout().textContent, monthDetail, "show the full model breakdown below the chart");
+      fireEvent(monthBucket, "mouseleave");
+      assert.equal(pointReadout().textContent, selectedMonthDetail);
+      monthBucket.focus();
+      assert.equal(pointReadout().textContent, monthDetail, "keyboard focus must show the same detail");
+
       clickRange(3);
       await settleUntil(() => bars().length === 15, { message: "All chart did not render" });
       assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");

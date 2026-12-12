@@ -19,6 +19,8 @@
 - **可选诊断日志**：日志默认关闭（`"off"`），开启前不会创建任何日志目录或文件；可在设置页或 CLI 中按需开关、查看与清空。
 - **隐私优先、严格隔离**：绝不读取 Magpie 备份口令或凭据，绝不写入 `~/.config/magpie`；GitHub PAT 仅保存在环境变量或 `0600` 权限的本地凭据文件中。
 
+将鼠标悬停在时间点上，或用键盘聚焦时间点，即可在图下查看汇总数据和各模型的 Token 用量。折线图用细线标记当前时间点。
+
 ## 安装
 
 `magpie-multi-usage` 已注册到 Magpie 官方[插件注册表（`magpie-community/plugins`）](https://github.com/magpie-community/plugins)，并发布至 npm。
