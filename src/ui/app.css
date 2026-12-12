@@ -1138,16 +1138,15 @@ select:focus-visible {
 .model-trend-readout {
   min-height: 1.4em;
   margin: 6px 0 2px;
-  overflow: hidden;
   color: var(--fg-2);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .model-trend-curves {
   position: absolute;
+  z-index: 1;
   inset: 0;
   display: block;
   width: 100%;
@@ -1215,6 +1214,17 @@ select:focus-visible {
 .model-trend-chart .bar:is(:hover, :focus) {
   background: var(--pill);
   border-radius: 3px 3px 0 0;
+}
+
+.model-trend-chart[data-mode="line"] .bar:is(:hover, :focus) {
+  background: transparent;
+}
+
+.model-trend-chart[data-mode="line"] .bar.model-trend-active::before {
+  content: "";
+  position: absolute;
+  inset: 0 50% 0 auto;
+  border-inline-start: 1px solid var(--line-2);
 }
 
 .model-trend-chart .bar.model-trend-active::after {
