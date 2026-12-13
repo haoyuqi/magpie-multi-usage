@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { buildDeviceManifest } from "../src/aggregator.mjs";
+import { PLUGIN_VERSION } from "../src/http-server.mjs";
 import {
   acknowledgeLegacyFallback,
   assertIsolatedDataDir,
@@ -55,6 +57,14 @@ async function withTempDir(fn) {
 }
 
 describe("package manifest and config", () => {
+  it("uses the package version for the service and device manifests", async () => {
+    const { version } = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+    const deviceId = "aaaaaaaaaaaaaaaa";
+    assert.equal(PLUGIN_VERSION, version);
+    assert.equal(buildDeviceManifest({ deviceId }).pluginVersion, version);
+    assert.equal(buildDeviceManifest({ deviceId, pluginVersion: "custom" }).pluginVersion, "custom");
+  });
+
   it("declares zero runtime dependencies and zero secret keys in package.json", async () => {
     const pkgPath = path.resolve(import.meta.dirname, "..", "package.json");
     const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8"));

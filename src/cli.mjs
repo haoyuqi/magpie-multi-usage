@@ -1,8 +1,6 @@
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   buildMonthlySnapshot,
@@ -53,6 +51,7 @@ import {
   resolveEffectiveDeviceIdentity,
 } from "./sync-engine.mjs";
 import { formatLogPreviewLine } from "./ui/view-model.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 const MAX_STDIN_TOKEN_BYTES = 4096;
 const HEALTH_PROBE_TIMEOUT_MS = 1000;
@@ -257,12 +256,6 @@ export function parseCliArgs(argv) {
     positionals: rest,
     flags: values,
   };
-}
-
-function readPackageVersion() {
-  const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
-  const parsed = JSON.parse(fsSync.readFileSync(pkgPath, "utf8"));
-  return parsed.version;
 }
 
 function buildHelpText(command = "") {
@@ -573,7 +566,7 @@ export async function runCli(argv, deps = {}) {
   const killImpl = deps.killImpl || process.kill;
   const readdirImpl = deps.readdirImpl || fs.readdir;
   const probeTimeoutMs = deps.probeTimeoutMs ?? HEALTH_PROBE_TIMEOUT_MS;
-  const version = deps.version || readPackageVersion();
+  const version = deps.version || PLUGIN_VERSION;
   const followPollMs = deps.followPollMs ?? 500;
   const maxFollowTicks = deps.maxFollowTicks ?? Infinity;
   const followSignal = deps.signal || null;

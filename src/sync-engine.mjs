@@ -44,6 +44,7 @@ import {
   resolveGatewayBaseUrl,
   syncLocalLedger,
 } from "./magpie-client.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 const REMOTE_PULL_CONCURRENCY = 3;
 const GEN_ID_PATTERN = /^[a-zA-Z0-9_-]{4,64}$/;
@@ -299,7 +300,7 @@ export function createSyncEngine({
   fetchImpl = globalThis.fetch,
   apiBaseUrl,
   gatewayBaseUrl,
-  pluginVersion = "0.5.7",
+  pluginVersion = PLUGIN_VERSION,
   timeZone,
   now = () => Date.now(),
   storeFactory = createGitHubRelayStore,
