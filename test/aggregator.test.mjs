@@ -140,6 +140,23 @@ describe("aggregator", () => {
     assert.equal(unfiltered.snapshot.days["2026-11-27"].excludedForwarded, 0);
   });
 
+  it("groups Antigravity clients across devices without rewriting snapshots or inferring providers", () => {
+    const devices = ["agy", "antigravity"].map((agent, index) => {
+      const deviceId = index ? "bbbbbbbbbbbbbbbb" : "aaaaaaaaaaaaaaaa";
+      const row = normalizeFeedRow({
+        id: agent, t: "2026-11-28T12:00:00Z", agent, model: "gemini",
+        provider: index ? "workbuddy" : "session-unknown", in: 10, out: 5, status: 200,
+      }, { timeZone: "UTC" });
+      const { snapshot } = buildMonthlySnapshot({ deviceId, month: "2026-11", rows: [row] });
+      return { deviceId, isLocal: !index, months: [snapshot] };
+    });
+    const summary = aggregateDevices({ devices, range: "all", todayDay: "2026-11-28" });
+    assert.deepEqual(summary.topAgents.map(({ name, calls, totalTokens }) => [name, calls, totalTokens]),
+      [["antigravity", 2, 30]]);
+    assert.deepEqual(summary.topProviders.map(({ name }) => name).sort(), ["session-unknown", "workbuddy"]);
+    assert.equal(devices[0].months[0].days["2026-11-28"].byAgent.agy.calls, 1);
+  });
+
   it("rejects impossible calendar dates, inconsistent day/month pairs, and safely handles __proto__ labels", () => {
     assert.equal(isValidCalendarDay("2026-02-28"), true);
     assert.equal(isValidCalendarDay("2026-02-31"), false);

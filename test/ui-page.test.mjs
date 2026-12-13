@@ -218,7 +218,7 @@ function makeSummary(range) {
         cost: 0,
       },
       {
-        name: "mystery-provider",
+        name: "session-unknown",
         calls: 1,
         input: 5,
         output: 5,
@@ -759,6 +759,7 @@ describe("real dashboard page controller (offline)", () => {
 
       fireEvent(breakdownTabs()[2], "click");
       const providerRows = document.getElementById("breakdown-list").children;
+      assert.equal(findByClass(providerRows[2], "name").textContent, "Unknown provider (session)");
       assert.equal(findByClass(providerRows[0], "vendor-logo").src, "./icons/openrouter.svg");
       assert.equal(findByClass(providerRows[1], "vendor-logo").src, "./icons/ollama.svg");
       assert.equal(findByClass(providerRows[2], "vendor-logo"), null);

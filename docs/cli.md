@@ -138,6 +138,7 @@ magpie-multi-usage summary today --local-sync
 
 Notes:
 - Default range is `7d`; default device filter is `all`.
+- `summary.topAgents` combines `agy` and `antigravity` under `antigravity`. `summary.topProviders` keeps `session-unknown` for session calls with no identified supplier.
 - JSON output includes `summary.trend.points[].models` entries of `{ name, totalTokens, calls, cost }` keyed by model ID. Today uses local hourly detail. Other ranges use daily snapshots from the selected devices.
 - Without `--local-sync`, `summary` is strictly read-only and never creates missing `<dataDir>` or `state.json`.
 - With `--local-sync`, if local ingestion fails, the command exits `1` (emitting any available last-good cached summary in the JSON error payload).

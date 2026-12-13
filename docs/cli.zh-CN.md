@@ -138,6 +138,7 @@ magpie-multi-usage summary today --local-sync
 
 说明：
 - 默认时间范围为 `7d`，默认设备筛选为 `all`。
+- `summary.topAgents` 将 `agy` 和 `antigravity` 合并为 `antigravity`。对于无法确认供应商的会话调用，`summary.topProviders` 保留 `session-unknown`。
 - 各范围的 JSON 输出在 `summary.trend.points[].models` 中按模型 ID 提供 `{ name, totalTokens, calls, cost }`。「今日」使用本机小时明细，其他范围使用所选设备的日汇总。
 - 未加 `--local-sync` 时保持严格只读，绝不新建 `<dataDir>` 或 `state.json`。
 - 指定 `--local-sync` 且本机同步失败时返回退出码 `1`（并在 `--json` 错误响应的 `summary` 字段附上可用缓存摘要）。

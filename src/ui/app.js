@@ -938,7 +938,10 @@ function renderBreakdownList(summary) {
 
     const who = el("div", "who");
     const nameLine = el("div", "name-line");
-    const nameEl = el("span", monoName ? "name mono" : "name", item.name);
+    const label = state.breakdownTab === "providers" && item.name === "session-unknown"
+      ? t(state.lang, "unknownSessionProvider")
+      : item.name;
+    const nameEl = el("span", monoName ? "name mono" : "name", label);
     nameEl.title = item.name;
     nameLine.appendChild(nameEl);
     who.appendChild(nameLine);
