@@ -10,7 +10,9 @@ This guide supplements global instructions. Follow the user's requirements for t
 - [docs/code-map.md](docs/code-map.md): locate features, modules, routes, schemas, and runtime paths.
 - [docs/code-standards.md](docs/code-standards.md): runtime, security, coding style, error-handling, and testing rules.
 
-Read the owning reference and verify it against the source before changing code. **Every code change must synchronously update the corresponding documentation** (`docs/code-map.md`, `docs/code-standards.md`, both `docs/configuration.md` and `docs/configuration.zh-CN.md` whenever settings, plugin options, or environment variables change, both `docs/cli.md` and `docs/cli.zh-CN.md` whenever CLI flags or behavior change, and `README.md` / `README.zh-CN.md` when user-facing behavior changes) in the same change or PR. If no documentation update is needed, state why (`N/A`) explicitly. Keep each fact in one place.
+Read the owning reference and verify it against the source before changing code. **Every code change must synchronously update the corresponding documentation** (`docs/code-map.md`, `docs/code-standards.md`, both `docs/configuration.md` and `docs/configuration.zh-CN.md` whenever settings, plugin options, or environment variables change, and both `docs/cli.md` and `docs/cli.zh-CN.md` whenever CLI flags or behavior change) in the same change or PR. If no documentation update is needed, state why (`N/A`) explicitly. Keep each fact in one place.
+
+Update `README.md` and `README.zh-CN.md` together only to introduce a major feature or correct outdated or misleading content.
 
 ## Boundaries
 
