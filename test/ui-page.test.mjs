@@ -738,6 +738,8 @@ describe("real dashboard page controller (offline)", () => {
       // names keep the generic glyph fallback.
       const breakdownTabs = () => document.getElementById("breakdown-tabs").children;
       const agentRows = document.getElementById("breakdown-list").children;
+      assert.equal(findByClass(agentRows[0], "name").textContent, "Claude Code");
+      assert.equal(findByClass(agentRows[0], "name").title, "claude");
       const claudeAgentLogo = findByClass(agentRows[0], "vendor-logo");
       assert.equal(claudeAgentLogo.tagName, "IMG");
       assert.equal(claudeAgentLogo.src, "./icons/claudecode-color.svg");
@@ -759,7 +761,7 @@ describe("real dashboard page controller (offline)", () => {
 
       fireEvent(breakdownTabs()[2], "click");
       const providerRows = document.getElementById("breakdown-list").children;
-      assert.equal(findByClass(providerRows[2], "name").textContent, "Unknown provider (session)");
+      assert.equal(findByClass(providerRows[2], "name").textContent, "Local session");
       assert.equal(findByClass(providerRows[0], "vendor-logo").src, "./icons/openrouter.svg");
       assert.equal(findByClass(providerRows[1], "vendor-logo").src, "./icons/ollama.svg");
       assert.equal(findByClass(providerRows[2], "vendor-logo"), null);

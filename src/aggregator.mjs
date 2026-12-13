@@ -604,17 +604,12 @@ export function computeCacheHitRatio(metrics) {
   return Math.round((metrics.cacheRead / denom) * 10000) / 10000;
 }
 
-function agentSummaryName(name) {
-  return name === "agy" ? "antigravity" : name;
-}
-
-function mergeBreakdownMap(targetMap, sourceMap, nameForKey = (key) => key) {
+function mergeBreakdownMap(targetMap, sourceMap) {
   if (!sourceMap || typeof sourceMap !== "object") {
     return;
   }
-  for (const sourceKey of Object.keys(sourceMap)) {
-    const bucket = sourceMap[sourceKey];
-    const key = nameForKey(sourceKey);
+  for (const key of Object.keys(sourceMap)) {
+    const bucket = sourceMap[key];
     if (!bucket || typeof bucket !== "object") {
       continue;
     }
@@ -917,7 +912,7 @@ export function aggregateDevices({
             mergeSnapshotTrendModels(models, dayBucket);
           }
           mergeBreakdownMap(modelMap, dayBucket.byModel);
-          mergeBreakdownMap(agentMap, dayBucket.byAgent, agentSummaryName);
+          mergeBreakdownMap(agentMap, dayBucket.byAgent);
           mergeBreakdownMap(providerMap, dayBucket.byProvider);
         }
       }

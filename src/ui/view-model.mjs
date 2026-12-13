@@ -90,7 +90,6 @@ export const MESSAGES = Object.freeze({
     topModelsHeading: "Models",
     topAgentsHeading: "Agents",
     topProvidersHeading: "Providers",
-    unknownSessionProvider: "Unknown provider (session)",
     colName: "Name",
     colTokens: "Tokens",
     noRows: "No records in this range.",
@@ -253,7 +252,6 @@ export const MESSAGES = Object.freeze({
     topModelsHeading: "Models",
     topAgentsHeading: "Agents",
     topProvidersHeading: "Providers",
-    unknownSessionProvider: "未知供应商（会话）",
     colName: "名称",
     colTokens: "Token",
     noRows: "当前范围暂无记录。",
@@ -466,6 +464,24 @@ const PROVIDER_ICON_NAMES = Object.freeze({
   qoder: "qoder",
   "qoder-cn": "qoder",
 });
+
+// Only exact IDs have stable labels. Profiles and custom clients keep their IDs.
+const AGENT_LABELS = new Map([
+  ["agy", "Antigravity CLI"],
+  ["antigravity", "Antigravity"],
+  ["claude", "Claude Code"],
+  ["claude-desktop", "Claude Desktop"],
+  ["codex", "Codex"],
+  ["gemini", "Gemini CLI"],
+  ["opencode", "OpenCode"],
+]);
+
+export function breakdownLabel(tab, id) {
+  if (tab === "agents") {
+    return AGENT_LABELS.get(id) ?? id;
+  }
+  return tab === "providers" && id === "session-unknown" ? "Local session" : id;
+}
 
 const AGENT_ICON_NAMES = Object.freeze({
   claude: "claudecode-color",

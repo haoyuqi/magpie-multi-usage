@@ -14,7 +14,7 @@ Works out of the box with zero configuration for local usage across Claude Code,
 ## Features
 
 - **Zero-setup local dashboard**: Immediately displays local gateway usage and Magpie-discovered sessions (Claude Code, OpenCode, Codex, Antigravity) with hourly **Today** and daily **7d / 30d / All** charts.
-- **Usage breakdowns**: Agents combines the Antigravity CLI and app under `antigravity`. Providers shows “Unknown provider (session)” when Magpie cannot identify the supplier for a session call.
+- **Usage breakdowns**: Agents lists Antigravity and Antigravity CLI separately. Providers uses “Local session” for calls recorded from session files without a known provider. Hover over a label to see its original ID.
 - **Aggregates separate configs cleanly**: Each device publishes to its own folder in a private GitHub repo. Scheduled publishing runs independently of dashboard refreshes, and automatic pulls track freshness for each relay. Verified caches remain available offline. See [scheduled sync](docs/configuration.md#scheduled-sync).
 - **Headless CLI**: Use `magpie-multi-usage` from any terminal to configure settings, test relay permissions, sync snapshots, summarize usage, audit device identities, inspect diagnostics, and tail logs.
 - **Optional diagnostic logging**: Disabled (`"off"`) by default so zero log directories or files are created until you enable it via Settings or CLI.
