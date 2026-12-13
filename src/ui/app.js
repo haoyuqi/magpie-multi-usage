@@ -10,6 +10,7 @@ import {
 import {
   MODEL_COLOR_SLOTS,
   assignModelColorSlots,
+  breakdownLabel,
   buildModelTrendPaths,
   buildModelTrendScale,
   buildTrendAxisModel,
@@ -938,7 +939,8 @@ function renderBreakdownList(summary) {
 
     const who = el("div", "who");
     const nameLine = el("div", "name-line");
-    const nameEl = el("span", monoName ? "name mono" : "name", item.name);
+    const label = breakdownLabel(state.breakdownTab, item.name);
+    const nameEl = el("span", monoName ? "name mono" : "name", label);
     nameEl.title = item.name;
     nameLine.appendChild(nameEl);
     who.appendChild(nameLine);

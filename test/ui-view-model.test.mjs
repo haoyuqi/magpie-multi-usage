@@ -33,6 +33,7 @@ import {
   trendFocusTarget,
   trendLabelEvery,
   trendShowLabel,
+  breakdownLabel,
   vendorIconForAgent,
   vendorIconForModel,
   vendorIconForProvider,
@@ -404,6 +405,16 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(trendFocusTarget(-3, "ArrowLeft", 24), 0);
     assert.equal(trendFocusTarget("bad", "End", 24), 23);
     assert.equal(trendFocusTarget(0, "ArrowRight", "24"), 1);
+  });
+
+  it("labels distinct clients and local sessions only in their own tabs", () => {
+    assert.equal(breakdownLabel("agents", "agy"), "Antigravity CLI");
+    assert.equal(breakdownLabel("agents", "antigravity"), "Antigravity");
+    assert.equal(breakdownLabel("agents", "agy#work"), "agy#work");
+    assert.equal(breakdownLabel("agents", "__proto__"), "__proto__");
+    assert.equal(breakdownLabel("providers", "session-unknown"), "Local session");
+    assert.equal(breakdownLabel("providers", "agy"), "agy");
+    assert.equal(breakdownLabel("models", "session-unknown"), "session-unknown");
   });
 
   it("maps model families and provider names to bundled vendor logos", () => {

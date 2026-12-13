@@ -465,6 +465,24 @@ const PROVIDER_ICON_NAMES = Object.freeze({
   "qoder-cn": "qoder",
 });
 
+// Only exact IDs have stable labels. Profiles and custom clients keep their IDs.
+const AGENT_LABELS = new Map([
+  ["agy", "Antigravity CLI"],
+  ["antigravity", "Antigravity"],
+  ["claude", "Claude Code"],
+  ["claude-desktop", "Claude Desktop"],
+  ["codex", "Codex"],
+  ["gemini", "Gemini CLI"],
+  ["opencode", "OpenCode"],
+]);
+
+export function breakdownLabel(tab, id) {
+  if (tab === "agents") {
+    return AGENT_LABELS.get(id) ?? id;
+  }
+  return tab === "providers" && id === "session-unknown" ? "Local session" : id;
+}
+
 const AGENT_ICON_NAMES = Object.freeze({
   claude: "claudecode-color",
   "claude-code": "claudecode-color",
