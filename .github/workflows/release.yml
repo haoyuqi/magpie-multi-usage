@@ -211,25 +211,6 @@ jobs:
         with:
           name: release-notes
 
-      - name: Append package install references
-        env:
-          PKG_NAME: ${{ needs.validate.outputs.package_name }}
-          PKG_VERSION: ${{ needs.validate.outputs.version }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          {
-            echo ""
-            echo "## Install"
-            echo ""
-            echo "**npm:** [\`${PKG_NAME}@${PKG_VERSION}\`](https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION})"
-            echo ""
-            echo "\`\`\`bash"
-            echo "magpie plugin add ${PKG_NAME}"
-            echo "# or directly from GitHub:"
-            echo "magpie plugin add github:${GH_REPO}"
-            echo "\`\`\`"
-          } >> release-notes.md
-
       - name: Create release once
         env:
           GH_TOKEN: ${{ github.token }}

@@ -64,15 +64,27 @@ describe("release-notes generator", () => {
       ],
     });
 
-    const rendered = renderNotes(payload, sources, {
-      "engines.node": { before: ">=22", after: ">=24" },
-    });
+    const rendered = renderNotes(
+      payload,
+      sources,
+      {
+        "engines.node": { before: ">=22", after: ">=24" },
+      },
+      "https://github.com/haoyuqi/magpie-multi-usage/compare/v0.1.0...v0.2.0",
+    );
 
     assert.match(rendered, /### Features\n\n- Redesign the usage dashboard in Magpie's native style\. \(\[#7\]/);
     assert.match(rendered, /### Compatibility\n\n- `engines\.node` changed from `>=22` to `>=24`\./);
     assert.match(rendered, /<!-- lang:zh -->/);
     assert.match(rendered, /### 新增功能\n\n- 按 Magpie 原生风格重构多端用量仪表盘。 \(\[#7\]/);
     assert.match(rendered, /`engines\.node` 由 `>=22` 调整为 `>=24`/);
+    assert.match(
+      rendered,
+      /\*\*Full Changelog\*\*: https:\/\/github\.com\/haoyuqi\/magpie-multi-usage\/compare\/v0\.1\.0\.\.\.v0\.2\.0\n$/,
+    );
+    assert.ok(!rendered.includes("README.md"));
+    assert.ok(!rendered.includes("## Install"));
+    assert.ok(!renderNotes(payload, sources).includes("Full Changelog"));
 
     assert.throws(
       () =>
@@ -167,6 +179,9 @@ describe("release-notes generator", () => {
       assert.equal(url, "https://ai.example.test/v1/chat/completions");
       assert.equal(init.redirect, "error");
       assert.equal(init.headers.Authorization, "Bearer secret-tok");
+      assert.ok(
+        !("changelogUrl" in JSON.parse(JSON.parse(init.body).messages[1].content)),
+      );
       if (calls === 1) {
         return new Response("upstream busy", { status: 503 });
       }
@@ -179,13 +194,22 @@ describe("release-notes generator", () => {
     };
 
     const md = await generate(
-      { sources, runtime_changes: {}, version_highlights: {} },
+      {
+        changelogUrl: "https://github.com/haoyuqi/magpie-multi-usage/compare/v0.1.0...v0.2.0",
+        sources,
+        runtime_changes: {},
+        version_highlights: {},
+      },
       { baseUrl: "https://ai.example.test/v1/", token: "secret-tok", model: "my-model" },
       retryFetch,
       async () => {},
     );
     assert.equal(calls, 2);
     assert.match(md, /新增多端用量同步能力/);
+    assert.match(
+      md,
+      /\*\*Full Changelog\*\*: https:\/\/github\.com\/haoyuqi\/magpie-multi-usage\/compare\/v0\.1\.0\.\.\.v0\.2\.0\n$/,
+    );
 
     let quotaCalls = 0;
     await assert.rejects(

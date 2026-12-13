@@ -270,7 +270,7 @@ export function workflowHighlights(revision, changedPaths, gitFn = runGit) {
     : {};
 }
 
-export function renderNotes(content, sources, requirements = {}) {
+export function renderNotes(content, sources, requirements = {}, changelogUrl = "") {
   let data;
   try {
     data = JSON.parse(content);
@@ -378,7 +378,8 @@ export function renderNotes(content, sources, requirements = {}) {
     sections.push(groups.join("\n\n"));
   }
 
-  return `${sections.join("\n\n<!-- lang:zh -->\n\n")}\n`;
+  const footer = changelogUrl ? `\n\n**Full Changelog**: ${changelogUrl}` : "";
+  return `${sections.join("\n\n<!-- lang:zh -->\n\n")}${footer}\n`;
 }
 
 export async function completeOnce(
@@ -510,13 +511,14 @@ export async function generate(context, config, fetchImpl = fetch, sleepImpl) {
     throw new GenerationError("missing_configuration");
   }
   const [baseUrl, token, model] = values;
+  const { changelogUrl, ...promptContext } = context;
   const content = await complete(
     {
       baseUrl,
       token,
       model,
       system: BILINGUAL_PROMPT,
-      user: JSON.stringify(context),
+      user: JSON.stringify(promptContext),
     },
     fetchImpl,
     sleepImpl,
@@ -524,7 +526,7 @@ export async function generate(context, config, fetchImpl = fetch, sleepImpl) {
   if (values.some((secretValue) => content.includes(secretValue))) {
     throw new GenerationError("unsafe_output");
   }
-  const rendered = renderNotes(content, context.sources, context.runtime_changes);
+  const rendered = renderNotes(content, context.sources, context.runtime_changes, changelogUrl);
   if (values.some((secretValue) => rendered.includes(secretValue))) {
     throw new GenerationError("unsafe_output");
   }
@@ -563,13 +565,16 @@ export function validateTag(tag, gitFn = runGit, expectedSha = "") {
   return { sha, name: pkg.name, version: pkg.version };
 }
 
-function releaseContext(previous, sha, repository, gitFn = runGit) {
+function releaseContext(previous, tag, sha, repository, gitFn = runGit) {
   const revision = previous ? `${previous}..${sha}` : sha;
   const changedPaths = previous
     ? gitFn("diff", "--name-only", previous, sha).split("\n").filter(Boolean)
     : [...new Set(gitFn("log", sha, "--format=", "--name-only").split("\n").filter(Boolean))].sort();
 
   return {
+    changelogUrl: previous
+      ? `https://github.com/${repository}/compare/${previous}...${tag}`
+      : `https://github.com/${repository}/commits/${tag}`,
     sources: collectSources(revision, repository, gitFn),
     runtime_changes: runtimeChanges(previous, sha, gitFn),
     version_highlights: workflowHighlights(sha, changedPaths, gitFn),
@@ -613,7 +618,7 @@ async function main() {
   const mergedTags = runGit("tag", "--merged", sha).split("\n").filter(Boolean);
   const previous = previousTag(tag, mergedTags);
   const repository = process.env.GITHUB_REPOSITORY ?? "";
-  const context = releaseContext(previous, sha, repository, runGit);
+  const context = releaseContext(previous, tag, sha, repository, runGit);
   const config = {
     baseUrl: process.env.RELEASE_NOTES_BASE_URL ?? "",
     token: process.env.RELEASE_NOTES_TOKEN ?? "",
