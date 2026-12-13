@@ -1,4 +1,5 @@
 import { sha256CanonicalJson } from "./atomic-fs.mjs";
+import { PLUGIN_VERSION } from "./version.mjs";
 
 export const SCHEMA_VERSION = 1;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -502,7 +503,7 @@ export function buildDeviceManifest({
   deviceId,
   displayName,
   platform = process.platform,
-  pluginVersion = "0.5.7",
+  pluginVersion = PLUGIN_VERSION,
   revision = 1,
   updatedAt = new Date().toISOString(),
   snapshots = [],

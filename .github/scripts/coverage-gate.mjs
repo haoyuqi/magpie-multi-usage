@@ -44,6 +44,7 @@ const REQUIRED = [
   "src/magpie-client.mjs",
   "src/sync-engine.mjs",
   "src/ui/view-model.mjs",
+  "src/version.mjs",
 ];
 
 function inGateScope(p) {
