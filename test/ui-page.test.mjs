@@ -2011,4 +2011,147 @@ describe("real dashboard page controller (offline)", () => {
       restoreGlobals();
     }
   });
+
+  it("exposes exact token counts via title tooltips on compact KPI, chart, device, and breakdown values", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document, { search: "?lang=en" });
+
+    const summary = makeSummary("today");
+    summary.range = "7d";
+    summary.totals = {
+      calls: 91,
+      errors: 1,
+      excludedForwarded: 0,
+      input: 5_871_234,
+      output: 626_312,
+      cacheRead: 82_542_577,
+      cacheWrite: 12_345,
+      cost: 1.23,
+      totalTokens: 89_052_468,
+      cacheHitRatio: 0.934,
+    };
+    summary.devices[0].totals = {
+      calls: 50,
+      errors: 0,
+      excludedForwarded: 0,
+      input: 1_234_567,
+      output: 234_567,
+      cacheRead: 3_456_789,
+      cacheWrite: 0,
+      cost: 0.5,
+      totalTokens: 4_925_923,
+      cacheHitRatio: 0.7,
+    };
+    summary.topAgents[0] = {
+      name: "claude",
+      calls: 30,
+      input: 987_654,
+      output: 54_321,
+      cacheRead: 2_345_678,
+      cacheWrite: 0,
+      totalTokens: 3_387_653,
+      cost: 0.42,
+    };
+    summary.trend.points[0].totalTokens = 14_479_651;
+    summary.trend.points[0].models = [
+      { name: "gpt-5", totalTokens: 10_123_456, calls: 12, cost: 0.2 },
+      { name: "claude", totalTokens: 4_356_195, calls: 5, cost: 0.1 },
+    ];
+    summary.trend.dailyOnly = {
+      day: TODAY,
+      totalTokens: 2_468_135,
+      calls: 4,
+      cost: 0.08,
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+      const href = String(url);
+      if (href.startsWith("./api/config")) {
+        return response(defaultStoredConfig());
+      }
+      if (href.startsWith("./api/refresh") || href.startsWith("./api/summary")) {
+        return response(init.method === "POST" ? { summary } : summary);
+      }
+      throw new Error(`unexpected fetch: ${href}`);
+    };
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+
+    try {
+      await withFreshAppImport(async (appUrl) => {
+        await import(appUrl);
+        await settleUntil(() => findAllByClass(document.getElementById("kpi-strip"), "kpi").length === 4, {
+          message: "KPI strip did not render",
+        });
+
+        // KPI strip: Total Tokens & Cache read values and compact sub-lines
+        const kpis = findAllByClass(document.getElementById("kpi-strip"), "kpi");
+        const totalKpi = kpis[0];
+        assert.equal(totalKpi.children[0].textContent, "89.05M");
+        assert.equal(totalKpi.children[0].title, "89,052,468");
+        const totalSub = totalKpi.children[2];
+        assert.equal(totalSub.title, "5,871,234 in · 626,312 out · 82,554,922 cache");
+        const totalSubSpans = totalSub.children.filter((node) => node.tagName === "SPAN");
+        assert.deepEqual(
+          totalSubSpans.map((node) => [node.textContent, node.title]),
+          [
+            ["5.87M in", "5,871,234"],
+            ["626.3K out", "626,312"],
+            ["82.55M cache", "82,554,922"],
+          ],
+        );
+
+        const cacheKpi = kpis[1];
+        assert.equal(cacheKpi.children[0].textContent, "82.54M");
+        assert.equal(cacheKpi.children[0].title, "82,542,577");
+        const cacheSub = cacheKpi.children[2];
+        assert.equal(cacheSub.title, "hit rate 93.4% · 12,345 written");
+        const cacheSubSpans = cacheSub.children.filter((node) => node.tagName === "SPAN");
+        assert.deepEqual(
+          cacheSubSpans.map((node) => [node.textContent, node.title]),
+          [["12.3K written", "12,345"]],
+        );
+
+        // Trend chart: model ranking, active bucket readout, and daily-only note
+        const rankLabels = findAllByClass(document.getElementById("trend-container"), "trend-rank-label");
+        const topRankStrong = rankLabels[0].children.find((node) => node.tagName === "STRONG");
+        assert.equal(topRankStrong.textContent, "10.13M");
+        assert.equal(topRankStrong.title, "10,125,572");
+
+        const bars = findAllByClass(document.getElementById("trend-container"), "bar");
+        fireEvent(bars[0], "mouseenter");
+        const readout = findByClass(document.getElementById("trend-container"), "model-trend-readout");
+        assert.ok(readout.textContent.includes("14.48M tokens"));
+        assert.ok(readout.title.includes("14,479,651 tokens"));
+        assert.ok(readout.title.includes("gpt-5 10,123,456"));
+        assert.ok(readout.title.includes("claude 4,356,195"));
+
+        const dailyNote = findByClass(document.getElementById("trend-container"), "trend-note");
+        assert.ok(dailyNote.textContent.includes("2.47M tokens"));
+        assert.ok(dailyNote.title.includes("2,468,135 tokens"));
+
+        // Devices list
+        const deviceNums = findAllByClass(document.getElementById("devices-list"), "num");
+        assert.equal(deviceNums[0].children[0].textContent, "4.93M");
+        assert.equal(deviceNums[0].children[0].title, "4,925,923");
+        assert.equal(deviceNums[0].children[1].title, "1,234,567 in · 234,567 out · 3,456,789 cached");
+        assert.deepEqual(
+          deviceNums[0].children[1].children.filter((node) => node.tagName === "SPAN").map((node) => node.title),
+          ["1,234,567", "234,567", "3,456,789"],
+        );
+
+        // Breakdown list
+        const breakdownNums = findAllByClass(document.getElementById("breakdown-list"), "num");
+        assert.equal(breakdownNums[0].children[0].textContent, "3.39M");
+        assert.equal(breakdownNums[0].children[0].title, "3,387,653");
+        assert.equal(breakdownNums[0].children[1].title, "987,654 in · 54,321 out · 2,345,678 cached");
+        assert.deepEqual(
+          breakdownNums[0].children[1].children.filter((node) => node.tagName === "SPAN").map((node) => node.title),
+          ["987,654", "54,321", "2,345,678"],
+        );
+      });
+    } finally {
+      restoreGlobals();
+    }
+  });
 });

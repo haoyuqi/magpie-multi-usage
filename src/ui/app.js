@@ -183,6 +183,33 @@ function el(tag, className, text) {
   return node;
 }
 
+function elCompactToken(tag, className, value, suffix = "") {
+  const compact = formatCompactTokens(value);
+  const node = el(tag, className, suffix ? `${compact} ${suffix}` : compact);
+  node.title = formatExactNumber(value);
+  return node;
+}
+
+function buildTokenSub(parts) {
+  const small = el("small");
+  const exactParts = [];
+  parts.forEach((part, index) => {
+    if (index > 0) {
+      small.appendChild(document.createTextNode(" · "));
+    }
+    if (typeof part === "string") {
+      small.appendChild(document.createTextNode(part));
+      exactParts.push(part);
+    } else {
+      small.appendChild(elCompactToken("span", "", part.value, part.suffix));
+      const exact = formatExactNumber(part.value);
+      exactParts.push(part.suffix ? `${exact} ${part.suffix}` : exact);
+    }
+  });
+  small.title = exactParts.join(" · ");
+  return small;
+}
+
 function svgIcon(pathD) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -427,33 +454,43 @@ function renderKpis(summary) {
 
   const tiles = [
     {
-      value: formatCompactTokens(totals.totalTokens),
+      valueEl: elCompactToken("b", "", totals.totalTokens),
       label: t(state.lang, "kpiTotalTokens"),
-      sub: `${formatCompactTokens(totals.input)} ${t(state.lang, "inShort")} · ${formatCompactTokens(totals.output)} ${t(state.lang, "outShort")} · ${formatCompactTokens(cacheTotal)} ${t(state.lang, "cacheShort")}`,
+      subEl: buildTokenSub([
+        { value: totals.input, suffix: t(state.lang, "inShort") },
+        { value: totals.output, suffix: t(state.lang, "outShort") },
+        { value: cacheTotal, suffix: t(state.lang, "cacheShort") },
+      ]),
     },
     {
-      value: formatCompactTokens(totals.cacheRead),
+      valueEl: elCompactToken("b", "", totals.cacheRead),
       label: t(state.lang, "kpiCache"),
-      sub: `${t(state.lang, "kpiCacheHit")} ${formatPercent(totals.cacheHitRatio)} · ${formatCompactTokens(totals.cacheWrite)} ${t(state.lang, "writtenShort")}`,
+      subEl: buildTokenSub([
+        `${t(state.lang, "kpiCacheHit")} ${formatPercent(totals.cacheHitRatio)}`,
+        { value: totals.cacheWrite, suffix: t(state.lang, "writtenShort") },
+      ]),
     },
     {
-      value: formatUsd(totals.cost),
+      valueEl: el("b", "cost-val", formatUsd(totals.cost)),
       label: t(state.lang, "kpiCost"),
-      sub: costSub,
-      isCost: true,
+      subEl: el("small", "", costSub),
     },
     {
-      value: formatExactNumber(totals.calls),
+      valueEl: el("b", "", formatExactNumber(totals.calls)),
       label: t(state.lang, "kpiRequests"),
-      sub: `${formatExactNumber(totals.errors)} ${t(state.lang, "kpiErrorsSuffix")} · ${formatExactNumber(totals.excludedForwarded)} ${t(state.lang, "kpiForwardedSuffix")}`,
+      subEl: el(
+        "small",
+        "",
+        `${formatExactNumber(totals.errors)} ${t(state.lang, "kpiErrorsSuffix")} · ${formatExactNumber(totals.excludedForwarded)} ${t(state.lang, "kpiForwardedSuffix")}`,
+      ),
     },
   ];
 
   for (const item of tiles) {
     const tile = el("div", "kpi");
-    tile.appendChild(el("b", item.isCost ? "cost-val" : "", item.value));
+    tile.appendChild(item.valueEl);
     tile.appendChild(el("span", "", item.label));
-    tile.appendChild(el("small", "", item.sub));
+    tile.appendChild(item.subEl);
     strip.appendChild(tile);
   }
 }
@@ -483,7 +520,15 @@ function appendDailyOnlyNote(container, dailyOnly) {
     formatCallsLabel(dailyOnly.calls),
     formatUsd(dailyOnly.cost),
   ].filter(Boolean).join(" · ");
-  container.appendChild(el("div", "trend-note", text));
+  const note = el("div", "trend-note", text);
+  note.title = [
+    t(state.lang, "trendDailyOnly"),
+    dailyOnly.day || "",
+    `${formatExactNumber(dailyOnly.totalTokens)} ${t(state.lang, "tokensUnit")}`,
+    formatCallsLabel(dailyOnly.calls),
+    formatUsd(dailyOnly.cost),
+  ].filter(Boolean).join(" · ");
+  container.appendChild(note);
 }
 
 function renderTrendMode(summary, bucket) {
@@ -606,7 +651,7 @@ function renderTrendRanking(panel, legend) {
     const label = el("span", "trend-rank-name", entry.name);
     label.title = entry.name;
     title.appendChild(label);
-    title.appendChild(el("strong", "", formatCompactTokens(entry.tokens)));
+    title.appendChild(elCompactToken("strong", "", entry.tokens));
     row.appendChild(title);
     const track = el("div", "trend-rank-track");
     track.setAttribute("aria-hidden", "true");
@@ -693,6 +738,7 @@ function renderTrendChart(summary) {
   let activeIndex = selected >= 0 ? selected : Math.max(0, latest);
   let visibleIndex = -1;
   const bucketReadouts = [];
+  const bucketExactReadouts = [];
 
   const barNodes = points.map((point, index) => {
     const bar = el("div", "bar");
@@ -723,6 +769,16 @@ function renderTrendChart(summary) {
     const parts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatCompactTokens(tokens)}`);
     const detail = [...metrics, ...parts].join(" · ");
     bucketReadouts.push(detail);
+    const exactMetrics = unknown
+      ? metrics
+      : [
+          title,
+          `${formatExactNumber(point.totalTokens)} ${t(state.lang, "tokensUnit")}`,
+          formatCallsLabel(point.calls),
+          formatUsd(point.cost),
+        ];
+    const exactParts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatExactNumber(tokens)}`);
+    bucketExactReadouts.push([...exactMetrics, ...exactParts].join(" · "));
     bar.setAttribute("aria-label", detail);
     bar.setAttribute("role", "img");
     bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
@@ -755,6 +811,7 @@ function renderTrendChart(summary) {
     barNodes[next].classList.add("model-trend-active");
     labels.children[next].classList.add("model-trend-active");
     selectionReadout.textContent = bucketReadouts[next];
+    selectionReadout.title = bucketExactReadouts[next];
     visibleIndex = next;
   };
 
@@ -855,12 +912,12 @@ function renderDevicesList(summary) {
     row.appendChild(share);
 
     const num = el("div", "num");
-    num.appendChild(el("b", "", formatCompactTokens(devTokens)));
-    num.appendChild(el(
-      "small",
-      "",
-      `${formatCompactTokens(dev.totals?.input)} ${t(state.lang, "inShort")} · ${formatCompactTokens(dev.totals?.output)} ${t(state.lang, "outShort")} · ${formatCompactTokens(dev.totals?.cacheRead)} ${t(state.lang, "cachedShort")}`,
-    ));
+    num.appendChild(elCompactToken("b", "", devTokens));
+    num.appendChild(buildTokenSub([
+      { value: dev.totals?.input, suffix: t(state.lang, "inShort") },
+      { value: dev.totals?.output, suffix: t(state.lang, "outShort") },
+      { value: dev.totals?.cacheRead, suffix: t(state.lang, "cachedShort") },
+    ]));
     row.appendChild(num);
 
     row.appendChild(el("div", "cost", formatUsd(dev.totals?.cost)));
@@ -957,12 +1014,12 @@ function renderBreakdownList(summary) {
     row.appendChild(share);
 
     const num = el("div", "num");
-    num.appendChild(el("b", "", formatCompactTokens(tokens)));
-    num.appendChild(el(
-      "small",
-      "",
-      `${formatCompactTokens(item.input)} ${t(state.lang, "inShort")} · ${formatCompactTokens(item.output)} ${t(state.lang, "outShort")} · ${formatCompactTokens(item.cacheRead)} ${t(state.lang, "cachedShort")}`,
-    ));
+    num.appendChild(elCompactToken("b", "", tokens));
+    num.appendChild(buildTokenSub([
+      { value: item.input, suffix: t(state.lang, "inShort") },
+      { value: item.output, suffix: t(state.lang, "outShort") },
+      { value: item.cacheRead, suffix: t(state.lang, "cachedShort") },
+    ]));
     row.appendChild(num);
 
     row.appendChild(el("div", "cost", formatUsd(item.cost)));
