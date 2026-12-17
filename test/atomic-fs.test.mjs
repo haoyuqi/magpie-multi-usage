@@ -82,6 +82,14 @@ describe("atomic-fs", () => {
     const withoutProto = JSON.parse('{"normal":{"calls":1}}');
     assert.equal(canonicalJson(withProto).includes('"__proto__"'), true);
     assert.notEqual(sha256CanonicalJson(withProto), sha256CanonicalJson(withoutProto));
+
+    assert.equal(canonicalJson(null), "null");
+    assert.equal(canonicalJson(undefined), undefined);
+    assert.equal(canonicalJson(Number.NaN), "null");
+    assert.equal(canonicalJson(true), "true");
+    assert.equal(canonicalJson(false), "false");
+    assert.equal(canonicalJson([1, undefined, "x"]), '[1,null,"x"]');
+    assert.equal(canonicalJson({ 'a"b': 1, drop: undefined }), '{"a\\"b":1}');
   });
 
   it("enforces path containment and serializes concurrent file locks", async () => {

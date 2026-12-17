@@ -36,6 +36,18 @@ function sortNullMap(map) {
   return out;
 }
 
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const VALID_UTC_HOUR_DAY_CACHE = new Set();
+const MAX_VALID_DAY_CACHE = 4096;
+
+function isValidYmdNumbers(y, m, d) {
+  if (m < 1 || m > 12 || d < 1) {
+    return false;
+  }
+  const maxDay = m === 2 && ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : DAYS_IN_MONTH[m];
+  return d <= maxDay;
+}
+
 /**
  * Verify that a YYYY-MM-DD string represents an actual Gregorian calendar date.
  */
@@ -70,11 +82,25 @@ export function isValidCalendarMonth(monthString) {
  * Verify that a YYYY-MM-DDTHH string represents a valid UTC calendar hour.
  */
 export function isValidUtcHourKey(hourString) {
-  return (
-    typeof hourString === "string"
-    && UTC_HOUR_PATTERN.test(hourString)
-    && isValidCalendarDay(hourString.slice(0, 10))
-  );
+  if (typeof hourString !== "string" || hourString.length !== 13 || hourString.charCodeAt(10) !== 84) {
+    return false;
+  }
+  const h1 = hourString.charCodeAt(11);
+  const h2 = hourString.charCodeAt(12);
+  if (h1 < 48 || h1 > 50 || h2 < 48 || h2 > 57 || (h1 === 50 && h2 > 51)) {
+    return false;
+  }
+  const day = hourString.slice(0, 10);
+  if (VALID_UTC_HOUR_DAY_CACHE.has(day)) {
+    return true;
+  }
+  if (!DAY_PATTERN.test(day) || !isValidYmdNumbers(Number(day.slice(0, 4)), Number(day.slice(5, 7)), Number(day.slice(8, 10)))) {
+    return false;
+  }
+  if (VALID_UTC_HOUR_DAY_CACHE.size < MAX_VALID_DAY_CACHE) {
+    VALID_UTC_HOUR_DAY_CACHE.add(day);
+  }
+  return true;
 }
 
 /**
@@ -214,6 +240,45 @@ function formatHourPartsWith(formatter, timestamp) {
  */
 export function formatLocalHourParts(timestamp, timeZone) {
   return formatHourPartsWith(createHourFormatter(timeZone), timestamp);
+}
+
+const MAX_TIMEZONE_CACHES = 16;
+const MAX_HOUR_PROJECTIONS_PER_ZONE = 4096;
+const timezoneHourFormatters = new Map();
+const timezoneHourProjections = new Map();
+
+function getCachedUtcHourProjection(utcHourKey, timeZone) {
+  if (timeZone === "UTC" || timeZone === "Etc/UTC") {
+    return {
+      day: utcHourKey.slice(0, 10),
+      hour: Number(utcHourKey.slice(11, 13)),
+    };
+  }
+  let zoneCache = timezoneHourProjections.get(timeZone);
+  if (!zoneCache) {
+    if (timezoneHourProjections.size >= MAX_TIMEZONE_CACHES) {
+      const oldest = timezoneHourProjections.keys().next().value;
+      timezoneHourProjections.delete(oldest);
+      timezoneHourFormatters.delete(oldest);
+    }
+    zoneCache = new Map();
+    timezoneHourProjections.set(timeZone, zoneCache);
+  }
+  let projected = zoneCache.get(utcHourKey);
+  if (!projected) {
+    let formatter = timezoneHourFormatters.get(timeZone);
+    if (!formatter) {
+      formatter = createHourFormatter(timeZone);
+      timezoneHourFormatters.set(timeZone, formatter);
+    }
+    const parts = formatHourPartsWith(formatter, `${utcHourKey}:00:00Z`);
+    projected = { day: parts.day, hour: parts.hour };
+    if (zoneCache.size >= MAX_HOUR_PROJECTIONS_PER_ZONE) {
+      zoneCache.clear();
+    }
+    zoneCache.set(utcHourKey, projected);
+  }
+  return projected;
 }
 
 function padHour(hour) {
@@ -486,12 +551,14 @@ export function computeMonthHoursHash(snapshot) {
   });
 }
 
-function addRowToUsageBucket(bucket, row, filterForwarded) {
-  if (filterForwarded && row.via !== "") {
-    bucket.excludedForwarded += 1;
-    return;
+function ensureBucketEntry(map, key) {
+  if (!Object.prototype.hasOwnProperty.call(map, key)) {
+    defineProp(map, key, createEmptyDayBucket());
   }
-  const errored = isErrorRow(row);
+  return map[key];
+}
+
+function applyPrecomputedRow(bucket, row, errored, modelKey, agentKey, providerKey) {
   addMetrics(bucket, {
     calls: 1,
     errors: errored ? 1 : 0,
@@ -501,10 +568,24 @@ function addRowToUsageBucket(bucket, row, filterForwarded) {
     cacheWrite: row.cacheWrite,
     cost: row.cost,
   });
+  addRowToBreakdown(bucket.byModel, modelKey, row, errored);
+  addRowToBreakdown(bucket.byAgent, agentKey, row, errored);
+  addRowToBreakdown(bucket.byProvider, providerKey, row, errored);
+}
 
-  addRowToBreakdown(bucket.byModel, formatModelKey(row.provider, row.model), row, errored);
-  addRowToBreakdown(bucket.byAgent, row.agent || "unknown", row, errored);
-  addRowToBreakdown(bucket.byProvider, row.provider || "unknown", row, errored);
+function addRowToUsageBucket(bucket, row, filterForwarded) {
+  if (filterForwarded && row.via !== "") {
+    bucket.excludedForwarded += 1;
+    return;
+  }
+  applyPrecomputedRow(
+    bucket,
+    row,
+    isErrorRow(row),
+    formatModelKey(row.provider, row.model),
+    row.agent || "unknown",
+    row.provider || "unknown",
+  );
 }
 
 function sortBucketMap(map) {
@@ -543,14 +624,53 @@ export function buildMonthlySnapshotData({
   }
 
   const days = Object.create(null);
+  const buildHours = !bounds && includeHours;
+
+  if (buildHours && hourRows === undefined) {
+    const hours = Object.create(null);
+    for (const row of rows) {
+      const matchesDay = row.month === month;
+      const utcHourKey = toUtcHourKey(row?.t);
+      const matchesHour = utcHourKey.slice(0, 7) === month;
+      if (!matchesDay && !matchesHour) {
+        continue;
+      }
+      if (filterForwarded && row.via !== "") {
+        if (matchesDay) {
+          ensureBucketEntry(days, row.day).excludedForwarded += 1;
+        }
+        if (matchesHour) {
+          ensureBucketEntry(hours, utcHourKey).excludedForwarded += 1;
+        }
+        continue;
+      }
+      const errored = isErrorRow(row);
+      const modelKey = formatModelKey(row.provider, row.model);
+      const agentKey = row.agent || "unknown";
+      const providerKey = row.provider || "unknown";
+      if (matchesDay) {
+        applyPrecomputedRow(ensureBucketEntry(days, row.day), row, errored, modelKey, agentKey, providerKey);
+      }
+      if (matchesHour) {
+        applyPrecomputedRow(ensureBucketEntry(hours, utcHourKey), row, errored, modelKey, agentKey, providerKey);
+      }
+    }
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      deviceId,
+      month,
+      revision,
+      updatedAt,
+      days: sortBucketMap(days),
+      hours: sortBucketMap(hours),
+    };
+  }
+
   for (const row of rows) {
     if (row.month !== month) {
       continue;
     }
-    if (!Object.prototype.hasOwnProperty.call(days, row.day)) {
-      defineProp(days, row.day, createEmptyDayBucket());
-    }
-    const dayBucket = days[row.day];
+    const dayBucket = ensureBucketEntry(days, row.day);
 
     if (filterForwarded && row.via !== "") {
       dayBucket.excludedForwarded += 1;
@@ -578,18 +698,14 @@ export function buildMonthlySnapshotData({
     days: sortBucketMap(days),
   };
 
-  if (!bounds && includeHours) {
+  if (buildHours) {
     const hours = Object.create(null);
-    const hourSource = hourRows ?? rows;
-    for (const row of hourSource) {
+    for (const row of hourRows) {
       const utcHourKey = toUtcHourKey(row?.t);
       if (utcHourKey.slice(0, 7) !== month) {
         continue;
       }
-      if (!Object.prototype.hasOwnProperty.call(hours, utcHourKey)) {
-        defineProp(hours, utcHourKey, createEmptyDayBucket());
-      }
-      addRowToUsageBucket(hours[utcHourKey], row, filterForwarded);
+      addRowToUsageBucket(ensureBucketEntry(hours, utcHourKey), row, filterForwarded);
     }
     snapshot.hours = sortBucketMap(hours);
   }
@@ -742,15 +858,14 @@ function mergeBreakdownMap(targetMap, sourceMap) {
     if (!Object.prototype.hasOwnProperty.call(targetMap, key)) {
       defineProp(targetMap, key, createEmptyBucket());
     }
-    addMetrics(targetMap[key], {
-      calls: bucket.calls || 0,
-      errors: bucket.errors || 0,
-      input: bucket.input || 0,
-      output: bucket.output || 0,
-      cacheRead: bucket.cacheRead || 0,
-      cacheWrite: bucket.cacheWrite || 0,
-      cost: bucket.cost || 0,
-    });
+    const dst = targetMap[key];
+    dst.calls += bucket.calls || 0;
+    dst.errors += bucket.errors || 0;
+    dst.input += bucket.input || 0;
+    dst.output += bucket.output || 0;
+    dst.cacheRead += bucket.cacheRead || 0;
+    dst.cacheWrite += bucket.cacheWrite || 0;
+    dst.cost = roundCost(dst.cost + (bucket.cost || 0));
   }
 }
 
@@ -831,18 +946,22 @@ function snapshotTrendModelName(key, providers) {
 }
 
 function mergeSnapshotTrendModels(models, day) {
+  const byModel = day.byModel;
+  if (!byModel || typeof byModel !== "object") {
+    return;
+  }
   const providers = day.byProvider || {};
-  for (const [key, metrics] of Object.entries(day.byModel || {})) {
+  for (const key of Object.keys(byModel)) {
+    const metrics = byModel[key];
     if (!metrics || typeof metrics !== "object") {
       continue;
     }
     const name = snapshotTrendModelName(key, providers);
-    const totalTokens = computeTotalTokens({
-      input: Number(metrics.input) || 0,
-      output: Number(metrics.output) || 0,
-      cacheRead: Number(metrics.cacheRead) || 0,
-      cacheWrite: Number(metrics.cacheWrite) || 0,
-    });
+    const totalTokens =
+      (Number(metrics.input) || 0)
+      + (Number(metrics.output) || 0)
+      + (Number(metrics.cacheRead) || 0)
+      + (Number(metrics.cacheWrite) || 0);
     addTrendModel(models, name, {
       totalTokens,
       calls: Number(metrics.calls) || 0,
@@ -926,18 +1045,6 @@ function buildTrendSeries({
   };
 }
 
-function readBucketDelta(bucket) {
-  return {
-    calls: bucket.calls || 0,
-    errors: bucket.errors || 0,
-    input: bucket.input || 0,
-    output: bucket.output || 0,
-    cacheRead: bucket.cacheRead || 0,
-    cacheWrite: bucket.cacheWrite || 0,
-    cost: bucket.cost || 0,
-  };
-}
-
 /**
  * Aggregate local and cached remote device snapshots across a date range and
  * optional device filter.
@@ -952,18 +1059,8 @@ export function aggregateDevices({
 } = {}) {
   const bounds = getDateRangeBounds(range, todayDay);
   const effectiveTimeZone = timeZone || "UTC";
-  let hourFormatter;
-  const hourProjectionCache = new Map();
-  const projectUtcHour = (utcHourKey) => {
-    let projected = hourProjectionCache.get(utcHourKey);
-    if (!projected) {
-      hourFormatter ??= createHourFormatter(effectiveTimeZone);
-      const parts = formatHourPartsWith(hourFormatter, `${utcHourKey}:00:00Z`);
-      projected = { day: parts.day, hour: parts.hour };
-      hourProjectionCache.set(utcHourKey, projected);
-    }
-    return projected;
-  };
+  const minUtcHour = bounds.startDay ? `${shiftCalendarDay(bounds.startDay, -1)}T00` : null;
+  const maxUtcHour = bounds.endDay ? `${shiftCalendarDay(bounds.endDay, 1)}T23` : null;
 
   const combinedTotals = {
     ...createEmptyBucket(),
@@ -1026,24 +1123,49 @@ export function aggregateDevices({
         return;
       }
 
-      const delta = readBucketDelta(bucket);
+      const calls = bucket.calls || 0;
+      const errors = bucket.errors || 0;
+      const input = bucket.input || 0;
+      const output = bucket.output || 0;
+      const cacheRead = bucket.cacheRead || 0;
+      const cacheWrite = bucket.cacheWrite || 0;
+      const cost = bucket.cost || 0;
       const excluded = bucket.excludedForwarded || 0;
 
-      addMetrics(deviceTotals, delta);
+      deviceTotals.calls += calls;
+      deviceTotals.errors += errors;
+      deviceTotals.input += input;
+      deviceTotals.output += output;
+      deviceTotals.cacheRead += cacheRead;
+      deviceTotals.cacheWrite += cacheWrite;
+      deviceTotals.cost = roundCost(deviceTotals.cost + cost);
       deviceTotals.excludedForwarded += excluded;
 
       if (!included) {
         return;
       }
 
-      addMetrics(combinedTotals, delta);
+      combinedTotals.calls += calls;
+      combinedTotals.errors += errors;
+      combinedTotals.input += input;
+      combinedTotals.output += output;
+      combinedTotals.cacheRead += cacheRead;
+      combinedTotals.cacheWrite += cacheWrite;
+      combinedTotals.cost = roundCost(combinedTotals.cost + cost);
       combinedTotals.excludedForwarded += excluded;
 
       if (!Object.prototype.hasOwnProperty.call(dailyMap, dayKey)) {
         defineProp(dailyMap, dayKey, { ...createEmptyBucket(), excludedForwarded: 0 });
       }
-      addMetrics(dailyMap[dayKey], delta);
-      dailyMap[dayKey].excludedForwarded += excluded;
+      const dailyEntry = dailyMap[dayKey];
+      dailyEntry.calls += calls;
+      dailyEntry.errors += errors;
+      dailyEntry.input += input;
+      dailyEntry.output += output;
+      dailyEntry.cacheRead += cacheRead;
+      dailyEntry.cacheWrite += cacheWrite;
+      dailyEntry.cost = roundCost(dailyEntry.cost + cost);
+      dailyEntry.excludedForwarded += excluded;
 
       if (range === "today") {
         if (projectedHour !== null) {
@@ -1052,7 +1174,14 @@ export function aggregateDevices({
             hourEntry = { metrics: createEmptyBucket(), models: new Map() };
             remoteHourBuckets.set(projectedHour, hourEntry);
           }
-          addMetrics(hourEntry.metrics, delta);
+          const hm = hourEntry.metrics;
+          hm.calls += calls;
+          hm.errors += errors;
+          hm.input += input;
+          hm.output += output;
+          hm.cacheRead += cacheRead;
+          hm.cacheWrite += cacheWrite;
+          hm.cost = roundCost(hm.cost + cost);
           if (bucket.byModel) {
             mergeSnapshotTrendModels(hourEntry.models, bucket);
           }
@@ -1079,16 +1208,43 @@ export function aggregateDevices({
         if (included && range === "today") {
           hasHourlySource = true;
         }
-        for (const hourKey of Object.keys(snapshot.hours)) {
+        let minHourKey = null;
+        let maxHourKey = null;
+        const hours = snapshot.hours;
+        for (const hourKey of Object.keys(hours)) {
+          if (minUtcHour && (hourKey < minUtcHour || hourKey > maxUtcHour)) {
+            if (isValidUtcHourKey(hourKey)) {
+              const hourBucket = hours[hourKey];
+              if (hourBucket && typeof hourBucket === "object") {
+                if (minHourKey === null || hourKey < minHourKey) {
+                  minHourKey = hourKey;
+                }
+                if (maxHourKey === null || hourKey > maxHourKey) {
+                  maxHourKey = hourKey;
+                }
+              }
+            }
+            continue;
+          }
           if (!isValidUtcHourKey(hourKey)) {
             continue;
           }
-          const hourBucket = snapshot.hours[hourKey];
+          const hourBucket = hours[hourKey];
           if (!hourBucket || typeof hourBucket !== "object") {
             continue;
           }
-          const projected = projectUtcHour(hourKey);
+          const projected = getCachedUtcHourProjection(hourKey, effectiveTimeZone);
           recordBucket(projected.day, hourBucket, projected.hour);
+        }
+        if (minHourKey !== null) {
+          const firstDay = getCachedUtcHourProjection(minHourKey, effectiveTimeZone).day;
+          if (coverageFirstDay === null || firstDay < coverageFirstDay) {
+            coverageFirstDay = firstDay;
+          }
+          const lastDay = getCachedUtcHourProjection(maxHourKey, effectiveTimeZone).day;
+          if (coverageLastDay === null || lastDay > coverageLastDay) {
+            coverageLastDay = lastDay;
+          }
         }
         continue;
       }

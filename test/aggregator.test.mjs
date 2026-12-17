@@ -498,9 +498,18 @@ describe("aggregator", () => {
     const other = buildMonthlySnapshot({
       deviceId: "aaaaaaaaaaaaaaaa",
       month: "2026-11",
-      rows: [{ ...baseRow, id: "other", month: "2026-10" }],
+      rows: [{ ...baseRow, id: "other", t: "2026-10-15T00:00:00.000Z", day: "2026-10-15", month: "2026-10" }],
     });
     assert.equal(Object.keys(other.snapshot.days).length, 0);
+    assert.equal(Object.keys(other.snapshot.hours).length, 0);
+
+    const otherNoHours = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-11",
+      rows: [{ ...baseRow, id: "other_no_h", month: "2026-10" }],
+      includeHours: false,
+    });
+    assert.equal(Object.keys(otherNoHours.snapshot.days).length, 0);
 
     const sparseDevices = [
       { deviceId: "no-months" },
@@ -1151,6 +1160,7 @@ describe("aggregator", () => {
   });
 
   it("builds additive UTC hourly snapshots and keeps computeMonthContentHash unchanged", () => {
+    assert.equal(isValidUtcHourKey("2026-13-01T00"), false);
     assert.equal(isValidUtcHourKey("2026-12-16T17"), true);
     assert.equal(isValidUtcHourKey("2026-12-16T00"), true);
     assert.equal(isValidUtcHourKey("2026-12-16T23"), true);
@@ -1439,5 +1449,71 @@ describe("aggregator", () => {
     assert.equal(sparseRemote.totals.calls, 1);
     assert.equal(sparseRemote.totals.excludedForwarded, 2);
     assert.equal(sparseRemote.trend.points[2].totalTokens, 15);
+
+    // Exercise leap-year calendar validation, cross-month single-pass forwarding,
+    // and bounded timezone projection cache eviction across >16 zones.
+    assert.equal(isValidCalendarDay("2024-02-29"), true);
+    assert.equal(isValidCalendarDay("2026-02-29"), false);
+    assert.equal(isValidCalendarDay("2026-00-10"), false);
+    const crossSinglePass = buildMonthlySnapshot({
+      deviceId: "7777777777777777",
+      month: "2026-12",
+      rows: [
+        normalizeFeedRow({
+          id: "c_day_only_fwd",
+          t: "2026-11-30T17:00:00Z",
+          via: "peer",
+          status: 200,
+        }, { timeZone: "Asia/Shanghai" }),
+        normalizeFeedRow({
+          id: "c_hour_only_fwd",
+          t: "2026-12-31T20:00:00Z",
+          via: "peer",
+          status: 200,
+        }, { timeZone: "Asia/Shanghai" }),
+        normalizeFeedRow({
+          id: "c_hour_only_ok",
+          t: "2026-12-31T21:00:00Z",
+          in: 12,
+          out: 8,
+          status: 200,
+        }, { timeZone: "Asia/Shanghai" }),
+      ],
+    }).snapshot;
+    assert.equal(crossSinglePass.days["2026-12-01"].excludedForwarded, 1);
+    assert.equal(crossSinglePass.hours["2026-12-31T20"].excludedForwarded, 1);
+    assert.equal(crossSinglePass.hours["2026-12-31T21"].input, 12);
+
+    const zones = [
+      "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+      "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Moscow",
+      "Asia/Dubai", "Asia/Kolkata", "Asia/Bangkok", "Asia/Tokyo",
+      "Asia/Seoul", "Australia/Sydney", "Pacific/Auckland", "America/Sao_Paulo",
+      "Africa/Johannesburg",
+    ];
+    for (const tz of zones) {
+      const res = aggregateDevices({
+        devices: [{ deviceId: "1111111111111111", isLocal: false, months: [serverSnap] }],
+        range: "today",
+        todayDay: "2026-12-16",
+        timeZone: tz,
+      });
+      assert.equal(res.trend.points.length, 24);
+    }
+
+    // Exercise per-zone hour-projection cache eviction (>4096 distinct UTC hour keys).
+    const manyHours = Object.create(null);
+    for (let i = 0; i < 4100; i += 1) {
+      const dt = new Date(Date.UTC(2026, 0, 1, i));
+      const key = dt.toISOString().slice(0, 13);
+      manyHours[key] = { calls: 1, input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+    }
+    const manyRes = aggregateDevices({
+      devices: [{ deviceId: "8888888888888888", isLocal: false, months: [{ month: "2026-01", days: {}, hours: manyHours }] }],
+      range: "all",
+      todayDay: "2026-12-31",
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(manyRes.totals.calls, 4100);
   });
 });

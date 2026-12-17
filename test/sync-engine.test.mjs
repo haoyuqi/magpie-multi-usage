@@ -4281,6 +4281,13 @@ describe("UTC hourly cross-month publishing, upgrade backfill, and timezone aggr
         assert.equal(await fs.readFile(path.join(paths.localMonthsDir, "2026-10.json"), "utf8"), octLedgerText);
         assert.equal(await fs.readFile(path.join(paths.localMonthsDir, "2026-12.json"), "utf8"), decLedgerText);
 
+        // Read-only inspectState() and getSummary({ range: "all" }) omit `hours` on local snapshots.
+        const inspected = await engine.inspectState({ range: "all", persistFallback: false });
+        assert.equal(inspected.localSnapshots.length, 2);
+        assert.equal(inspected.localSnapshots.every((s) => s.hours === undefined), true);
+        const allSummary = await engine.getSummary({ range: "all", todayDay: "2026-12-01" });
+        assert.equal(allSummary.totals.totalTokens, 360);
+
         // Verify pushed manifest & cross-month snapshots on relay.
         const stateAfterFirst = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
         const [targetKey, pushedTarget] = Object.entries(stateAfterFirst.pushedTargets)[0];

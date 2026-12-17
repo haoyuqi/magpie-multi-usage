@@ -216,7 +216,9 @@ export async function openVerifiedRegularFile(filePath, options = {}) {
 export async function readJsonVerified(filePath, options = {}) {
   let raw;
   try {
-    await verifyTrustedAncestors(path.dirname(path.resolve(filePath)), options);
+    if (!options.skipAncestorCheck) {
+      await verifyTrustedAncestors(path.dirname(path.resolve(filePath)), options);
+    }
     raw = await openVerifiedRegularFile(filePath, options);
   } catch (error) {
     if (error?.code === "ENOENT") {
@@ -229,7 +231,10 @@ export async function readJsonVerified(filePath, options = {}) {
   }
 
   try {
-    return { status: "ok", value: JSON.parse(raw) };
+    const value = JSON.parse(raw);
+    return options.includeRawSha256
+      ? { status: "ok", value, rawSha256: sha256Hex(raw) }
+      : { status: "ok", value };
   } catch (error) {
     return { status: "error", code: "PARSE_ERROR", error };
   }
@@ -713,32 +718,54 @@ export async function withFileLock(lockPath, fn, options = {}) {
   }
 }
 
-/**
- * Recursively canonicalize JSON values with lexicographically sorted object keys,
- * preserving reserved own keys such as "__proto__" without prototype mutation.
- */
-function canonicalizeValue(value) {
+const SAFE_JSON_KEY_RE = /^[A-Za-z0-9_./-]+$/;
+
+function serializeCanonical(value) {
+  if (value === null) {
+    return "null";
+  }
+  const type = typeof value;
+  if (type === "number") {
+    return Number.isFinite(value) ? String(value) : "null";
+  }
+  if (type === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (type !== "object") {
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  if (value !== null && typeof value === "object") {
-    const sorted = Object.create(null);
-    for (const key of Object.keys(value).sort()) {
-      const next = value[key];
-      if (next !== undefined) {
-        sorted[key] = canonicalizeValue(next);
-      }
+    const parts = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      parts[i] = serializeCanonical(value[i]) ?? "null";
     }
-    return sorted;
+    return `[${parts.join(",")}]`;
   }
-  return value;
+  const keys = Object.keys(value);
+  for (let i = 1; i < keys.length; i += 1) {
+    if (keys[i - 1] > keys[i]) {
+      keys.sort();
+      break;
+    }
+  }
+  const parts = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const encoded = serializeCanonical(value[key]);
+    if (encoded !== undefined) {
+      const encodedKey = SAFE_JSON_KEY_RE.test(key) ? `"${key}"` : JSON.stringify(key);
+      parts.push(`${encodedKey}:${encoded}`);
+    }
+  }
+  return `{${parts.join(",")}}`;
 }
 
 /**
- * Produce deterministic JSON string output independent of object key order.
+ * Produce deterministic JSON string output independent of object key order,
+ * preserving reserved own keys such as "__proto__".
  */
 export function canonicalJson(value) {
-  return JSON.stringify(canonicalizeValue(value));
+  return serializeCanonical(value);
 }
 
 /**

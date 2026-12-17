@@ -50,8 +50,10 @@ import { PLUGIN_VERSION } from "./version.mjs";
 
 const REMOTE_PULL_CONCURRENCY = 3;
 const GEN_ID_PATTERN = /^[a-zA-Z0-9_-]{4,64}$/;
+const MAX_VERIFIED_MONTH_CACHE = 512;
 
 const sharedEngines = new Map();
+const verifiedMonthHashes = new Map();
 
 function sanitizeErrorForUi(error, secretToken = "") {
   let msg = error?.message ? String(error.message) : String(error || "Unknown error");
@@ -279,32 +281,56 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
     return { status: "corrupt", error: "Cached manifest has an invalid structure." };
   }
 
-  const snapshots = [];
-  const snapshotsByMonth = new Map();
-
-  for (const monthKey of Object.keys(manifest.months).sort()) {
+  const monthKeys = Object.keys(manifest.months).sort();
+  for (const monthKey of monthKeys) {
     if (!isValidCalendarMonth(monthKey)) {
       return { status: "corrupt", error: `Cached manifest contains invalid month ${monthKey}.` };
     }
+  }
+
+  const loadedMonths = await Promise.all(monthKeys.map(async (monthKey) => {
     const monthMeta = manifest.months[monthKey];
     const expectedHash = monthMeta?.sha256;
     const expectedHoursHash = monthMeta?.hoursSha256;
     const monthPath = assertContainedPath(genDir, path.join(genDir, `${monthKey}.json`));
-    const monthRead = await readJsonVerified(monthPath);
+    const monthRead = await readJsonVerified(monthPath, { includeRawSha256: true, skipAncestorCheck: true });
     if (monthRead.status !== "ok") {
-      return { status: "corrupt", error: `Cached month ${monthKey} is missing or unreadable.` };
+      return { ok: false, error: `Cached month ${monthKey} is missing or unreadable.` };
     }
-    if (expectedHash && computeMonthContentHash(monthRead.value) !== expectedHash) {
-      return { status: "corrupt", error: `Cached month ${monthKey} failed integrity verification.` };
-    }
-    if (expectedHoursHash) {
-      const actualHoursHash = computeMonthHoursHash(monthRead.value);
-      if (!actualHoursHash || actualHoursHash !== expectedHoursHash) {
-        return { status: "corrupt", error: `Cached month ${monthKey} failed hourly integrity verification.` };
+    const cachedHashes = verifiedMonthHashes.get(monthRead.rawSha256);
+    const cacheHit = Boolean(
+      cachedHashes
+      && (!expectedHash || cachedHashes.sha256 === expectedHash)
+      && (!expectedHoursHash || cachedHashes.hoursSha256 === expectedHoursHash),
+    );
+    if (!cacheHit) {
+      const actualHash = computeMonthContentHash(monthRead.value);
+      if (expectedHash && actualHash !== expectedHash) {
+        return { ok: false, error: `Cached month ${monthKey} failed integrity verification.` };
       }
+      const actualHoursHash = computeMonthHoursHash(monthRead.value);
+      if (expectedHoursHash && (!actualHoursHash || actualHoursHash !== expectedHoursHash)) {
+        return { ok: false, error: `Cached month ${monthKey} failed hourly integrity verification.` };
+      }
+      if (verifiedMonthHashes.size >= MAX_VERIFIED_MONTH_CACHE) {
+        verifiedMonthHashes.clear();
+      }
+      verifiedMonthHashes.set(monthRead.rawSha256, {
+        sha256: actualHash,
+        hoursSha256: actualHoursHash,
+      });
     }
-    snapshots.push(monthRead.value);
-    snapshotsByMonth.set(monthKey, monthRead.value);
+    return { ok: true, monthKey, snapshot: monthRead.value };
+  }));
+
+  const snapshots = [];
+  const snapshotsByMonth = new Map();
+  for (const entry of loadedMonths) {
+    if (!entry.ok) {
+      return { status: "corrupt", error: entry.error };
+    }
+    snapshots.push(entry.snapshot);
+    snapshotsByMonth.set(entry.monthKey, entry.snapshot);
   }
 
   return {
@@ -391,14 +417,14 @@ export function createSyncEngine({
     });
   }
 
-  async function buildLocalSnapshots({ config, identity, revision, hourlyDay, bounds }) {
+  async function buildLocalSnapshots({ config, identity, revision, hourlyDay, bounds, includeHours = false }) {
     const months = await listLocalMonths(resolvedDataDir);
     const snapshots = [];
     const hourMonth = hourlyDay?.slice(0, 7);
     const timestampIso = new Date(now()).toISOString();
     let hourRows = null;
 
-    if (bounds) {
+    if (!includeHours) {
       for (const month of months) {
         const rows = await loadLocalMonthRows(resolvedDataDir, month);
         if (month === hourMonth) {
@@ -425,9 +451,6 @@ export function createSyncEngine({
 
     for (const month of months) {
       const rows = await loadLocalMonthRows(resolvedDataDir, month);
-      if (hourlyDay && month === hourMonth) {
-        hourRows = rows.filter((row) => row?.day === hourlyDay);
-      }
       for (const row of rows) {
         if (row && typeof row.month === "string" && isValidCalendarMonth(row.month)) {
           let dayList = dayRowsByMonth.get(row.month);
@@ -662,6 +685,7 @@ export function createSyncEngine({
         config,
         identity: effectiveIdentity,
         revision: nextRevision,
+        includeHours: true,
       });
       const manifest = buildDeviceManifest({
         deviceId: effectiveIdentity.deviceId,
@@ -954,7 +978,7 @@ export function createSyncEngine({
         const monthFile = assertContainedPath(stagingDir, path.join(stagingDir, `${monthKey}.json`));
         await verifyPluginStorage();
         await verifyTrustedAncestors(path.dirname(monthFile));
-        await writeJsonAtomic(monthFile, snapshot, { mode: 0o600 });
+        await writeJsonAtomic(monthFile, snapshot, { mode: 0o600, pretty: false });
         nextMonthHashes[monthKey] = expectedHash;
         if (expectedHoursHash) {
           nextMonthHoursHashes[monthKey] = expectedHoursHash;
@@ -1457,8 +1481,8 @@ export function createSyncEngine({
     ]);
     candidateIds.delete(selfDeviceId);
 
-    const remoteDevices = [];
-    for (const deviceId of Array.from(candidateIds).sort()) {
+    const sortedIds = Array.from(candidateIds).sort();
+    const remoteDevices = await Promise.all(sortedIds.map(async (deviceId) => {
       const meta = remoteMetaMap[deviceId] || {};
       const deviceDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
       const committed = await readCommittedDeviceGeneration(deviceDir).catch((error) => ({
@@ -1473,7 +1497,7 @@ export function createSyncEngine({
           || meta.status === "stale"
           || (meta.monthHashes && Object.keys(meta.monthHashes).length > 0),
         );
-        remoteDevices.push({
+        return {
           deviceId,
           displayName: typeof meta.displayName === "string" && meta.displayName ? meta.displayName : deviceId,
           isLocal: false,
@@ -1482,12 +1506,11 @@ export function createSyncEngine({
           lastError: meta.lastError || (committed.status === "corrupt" ? committed.error : null),
           months: [],
           verified: false,
-        });
-        continue;
+        };
       }
 
       const manifest = committed.manifest;
-      remoteDevices.push({
+      return {
         deviceId,
         displayName: typeof manifest.displayName === "string" && manifest.displayName
           ? manifest.displayName
@@ -1498,8 +1521,8 @@ export function createSyncEngine({
         lastError: meta.lastError || null,
         months: committed.snapshots,
         verified: true,
-      });
-    }
+      };
+    }));
 
     return remoteDevices;
   }
@@ -1607,15 +1630,18 @@ export function createSyncEngine({
 
     const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
     const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
-    const localBuilt = effectiveIdentity.deviceId
-      ? await buildLocalSnapshots({
-          config,
-          identity: effectiveIdentity,
-          revision: pushRev,
-          hourlyDay: range === "today" ? effectiveToday : undefined,
-          bounds: summaryOnly && range !== "all" ? getDateRangeBounds(range, effectiveToday) : undefined,
-        })
-      : { snapshots: [], hourRows: [] };
+    const [localBuilt, remoteDevices] = await Promise.all([
+      effectiveIdentity.deviceId
+        ? buildLocalSnapshots({
+            config,
+            identity: effectiveIdentity,
+            revision: pushRev,
+            hourlyDay: range === "today" ? effectiveToday : undefined,
+            bounds: summaryOnly && range !== "all" ? getDateRangeBounds(range, effectiveToday) : undefined,
+          })
+        : Promise.resolve({ snapshots: [], hourRows: [] }),
+      loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state),
+    ]);
 
     const localDevice = {
       deviceId: effectiveIdentity.deviceId || "uninitialized",
@@ -1630,8 +1656,6 @@ export function createSyncEngine({
       hourRows: localBuilt.hourRows || [],
       verified: localSyncStatus.status !== "error",
     };
-
-    const remoteDevices = await loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state);
 
     const aggregated = aggregateDevices({
       devices: [localDevice, ...remoteDevices],
