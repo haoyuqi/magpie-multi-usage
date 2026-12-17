@@ -1455,8 +1455,12 @@ export function createSyncEngine({
       }));
     }
     if (pushDue) {
-      lastScheduledPushMs = tickMs;
-      operations.push(engine.pushLocal({ automatic: true }));
+      operations.push(engine.pushLocal({ automatic: true }).then((result) => {
+        if (result?.reason !== "debounced") {
+          lastScheduledPushMs = tickMs;
+        }
+        return result;
+      }));
     }
     await Promise.allSettled(operations);
   }

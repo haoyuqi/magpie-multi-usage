@@ -4080,4 +4080,113 @@ describe("legacy fallback auto-publish guard", () => {
       }
     });
   });
+
+  it("does not advance lastScheduledPushMs when a scheduled tick is debounced so cooldown expiry pushes immediately", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Starve Guard" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, {
+        repo: "owner/starve-guard",
+        branch: "main",
+        pushEnabled: true,
+        autoSyncIntervalMin: 3,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_starve_guard_123");
+
+      let seq = 0;
+      const feedRows = [
+        {
+          id: "row_1",
+          seq: ++seq,
+          t: "2026-11-28T03:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 20,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.01,
+          status: 200,
+        },
+      ];
+      const magpieServer = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        const cursor = url.searchParams.get("cursor") || "start";
+        const offset = cursor === "start" ? 0 : Number(cursor.replace(/^c_/, "")) || 0;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          rows: feedRows.slice(offset),
+          deleted: [],
+          next_cursor: `c_${feedRows.length}`,
+          has_more: false,
+        }));
+      });
+      await new Promise((resolve) => magpieServer.listen(0, "127.0.0.1", resolve));
+      const gatewayBaseUrl = `http://127.0.0.1:${magpieServer.address().port}`;
+
+      const fakeGitHub = createFakeGitHubServer({
+        expectedToken: "github_pat_starve_guard_123",
+        repos: { "owner/starve-guard": { id: 888, private: true } },
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      try {
+        let clock = Date.parse("2026-11-28T03:00:00Z");
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          gatewayBaseUrl,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => clock,
+          env: {},
+        });
+
+        // t = 0s: baseline scheduled tick + hook push starts 300s cooldown.
+        await engine.runScheduledSync();
+        const initialPush = await engine.scheduleDebouncedPush();
+        assert.equal(initialPush.pushed, true);
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, 1);
+
+        // New usage arrives; t = 180s scheduled tick is debounced by pushIntervalSec = 300s.
+        feedRows.push({
+          id: "row_2",
+          seq: ++seq,
+          t: "2026-11-28T03:02:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 200,
+          out: 40,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.02,
+          status: 200,
+        });
+        clock += 180_000;
+        await engine.runScheduledSync();
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, 1);
+
+        // t = 300s: cooldown just expired; scheduled tick must publish immediately without waiting until t = 360s.
+        clock += 120_000;
+        await engine.runScheduledSync();
+        assert.equal(
+          fakeGitHub.operations.filter((op) => op.method === "PATCH").length,
+          2,
+          "scheduled push must run as soon as pushIntervalSec expires at t=300s",
+        );
+      } finally {
+        await fakeGitHub.close();
+        await new Promise((resolve) => magpieServer.close(resolve));
+      }
+    });
+  });
 });
