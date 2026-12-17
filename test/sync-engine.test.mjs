@@ -3560,6 +3560,149 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       assert.equal(listCalls, 3);
     });
   });
+
+  it("bypasses HEAD short-circuit when local selfDeviceId changes and guards unexpected unchanged responses", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      const idA = "aaaa1111aaaa1111";
+      const idB = "bbbb2222bbbb2222";
+      const idC = "cccc3333cccc3333";
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: idA, name: "Node A" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, { repo: "owner/id-switch", pushEnabled: false });
+      await saveGitHubToken(dataDir, "github_pat_id_switch_token_123");
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/id-switch": { id: 707, private: true } },
+      });
+      seedRemoteDevice(fakeGitHub, "owner/id-switch", {
+        deviceId: idA,
+        displayName: "Remote A",
+        revision: 1,
+        rows: [
+          {
+            id: "a_1",
+            t: "2026-11-28T01:00:00Z",
+            agent: "codex",
+            provider: "openai",
+            model: "gpt-5",
+            in: 100,
+            out: 25,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.01,
+            status: 200,
+          },
+        ],
+      });
+      seedRemoteDevice(fakeGitHub, "owner/id-switch", {
+        deviceId: idB,
+        displayName: "Remote B",
+        revision: 1,
+        rows: [
+          {
+            id: "b_1",
+            t: "2026-11-28T02:00:00Z",
+            agent: "codex",
+            provider: "openai",
+            model: "gpt-5",
+            in: 200,
+            out: 50,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.02,
+            status: 200,
+          },
+        ],
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => Date.parse("2026-12-06T00:00:00Z"),
+        });
+
+        // Pull 1 runs as idA: idA is excluded from remoteTargets[targetKey].devices, idB is cached.
+        const pull1 = await engine.pullRemote();
+        assert.equal(pull1.ok, true);
+        assert.equal(pull1.devices[idA], undefined);
+        assert.equal(pull1.devices[idB].status, "ok");
+
+        // Switch unpinned local identity to idC while remote HEAD stays unchanged.
+        await fs.writeFile(
+          path.join(magpieDir, "usage-computer.json"),
+          JSON.stringify({ id: idC, name: "Node C" }),
+          { mode: 0o600 },
+        );
+
+        // Pull 2 MUST NOT short-circuit because selfDeviceId changed from idA to idC; it must pull idA!
+        const pull2 = await engine.pullRemote();
+        assert.equal(pull2.ok, true);
+        assert.equal(Boolean(pull2.unchanged), false);
+        assert.equal(pull2.devices[idA]?.status, "ok");
+        assert.equal(pull2.devices[idB]?.status, "ok");
+
+        const summary = await engine.getSummary({ range: "all", todayDay: "2026-11-28" });
+        assert.equal(summary.devices.some((d) => d.deviceId === idA), true);
+        assert.equal(summary.devices.some((d) => d.deviceId === idB), true);
+
+        // Pull 3 with idC unchanged now safely short-circuits.
+        const pull3 = await engine.pullRemote();
+        assert.equal(pull3.ok, true);
+        assert.equal(pull3.unchanged, true);
+      } finally {
+        await fakeGitHub.close();
+      }
+
+      // Defensive guard: a custom store returning unchanged: true when shortCircuitReady === false
+      // must fall back to full authoritative listing without touching knownTargetRecord.devices.
+      const guardDir = path.join(dir, "guard-data");
+      await saveConfig(guardDir, { repo: "owner/guard-unchanged", pushEnabled: false });
+      await saveGitHubToken(guardDir, "github_pat_guard_token_123");
+      let calls = 0;
+      const guardEngine = createSyncEngine({
+        dataDir: guardDir,
+        magpieConfigDir: magpieDir,
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async ({ verified } = {}) => {
+            calls += 1;
+            if (!verified) {
+              return {
+                authoritative: true,
+                unchanged: true,
+                emptyRepo: false,
+                headCommitSha: "f".repeat(40),
+                deviceIds: null,
+                target,
+              };
+            }
+            return {
+              authoritative: true,
+              unchanged: false,
+              emptyRepo: false,
+              headCommitSha: "f".repeat(40),
+              deviceIds: [],
+              target,
+            };
+          },
+        })),
+      });
+      const guarded = await guardEngine.pullRemote();
+      assert.equal(guarded.ok, true);
+      assert.equal(Boolean(guarded.unchanged), false);
+      assert.equal(calls, 2);
+    });
+  });
 });
 
 async function seedRelayConfig(dataDir, token = "github_pat_stub_token_1234") {

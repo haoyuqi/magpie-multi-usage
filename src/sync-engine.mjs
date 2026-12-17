@@ -913,7 +913,12 @@ export function createSyncEngine({
   }
 
   async function canShortCircuitRemotePull({ targetKey, targetRecord, selfDeviceId }) {
-    if (!targetKey || targetRecord?.authoritative !== true || !isGitCommitSha(targetRecord.lastHeadCommitSha)) {
+    if (
+      !targetKey
+      || targetRecord?.authoritative !== true
+      || !isGitCommitSha(targetRecord.lastHeadCommitSha)
+      || targetRecord.selfDeviceId !== selfDeviceId
+    ) {
       return false;
     }
     if (!targetRecord.devices || typeof targetRecord.devices !== "object") {
@@ -1049,7 +1054,10 @@ export function createSyncEngine({
               : {},
           );
           authoritative = listed.authoritative === true;
-          if (listed.unchanged === true && buildTargetKey(listed.target, relayApiBaseUrl) !== knownTargetKey) {
+          if (
+            listed.unchanged === true
+            && (!shortCircuitReady || buildTargetKey(listed.target, relayApiBaseUrl) !== knownTargetKey)
+          ) {
             listed = await store.listAuthoritativeDeviceIds({ verified: listed.target });
             authoritative = listed.authoritative === true;
           }
@@ -1111,7 +1119,7 @@ export function createSyncEngine({
     }
 
     const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
-    if (listed.unchanged === true) {
+    if (shortCircuitReady && listed.unchanged === true) {
       const perDeviceOutcome = {};
       let devicesOk = 0;
       for (const [deviceId, meta] of Object.entries(knownTargetRecord.devices)) {
@@ -1142,6 +1150,7 @@ export function createSyncEngine({
             authoritative: true,
             lastHeadCommitSha: listed.headCommitSha,
             refEtag: listed.refEtag ?? knownTargetRecord.refEtag,
+            selfDeviceId: knownEffectiveIdentity.deviceId,
           },
         },
         lastPullAt: attemptIso,
@@ -1259,7 +1268,9 @@ export function createSyncEngine({
           branch: verifiedTarget.branch,
           prefix: verifiedTarget.prefix,
           ...(canPrune || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
-          ...(saveHeadCommitSha ? { lastHeadCommitSha: saveHeadCommitSha, refEtag: saveRefEtag } : {}),
+          ...(saveHeadCommitSha
+            ? { lastHeadCommitSha: saveHeadCommitSha, refEtag: saveRefEtag, selfDeviceId: effectiveIdentity.deviceId }
+            : {}),
           devices: nextRemoteDevices,
         },
       },
