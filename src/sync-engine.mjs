@@ -7,9 +7,11 @@ import {
   buildDeviceManifest,
   buildMonthlySnapshotData,
   computeMonthContentHash,
+  computeMonthHoursHash,
   formatLocalDateParts,
   getDateRangeBounds,
   isValidCalendarMonth,
+  toUtcHourKey,
 } from "./aggregator.mjs";
 import {
   assertContainedPath,
@@ -284,7 +286,9 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
     if (!isValidCalendarMonth(monthKey)) {
       return { status: "corrupt", error: `Cached manifest contains invalid month ${monthKey}.` };
     }
-    const expectedHash = manifest.months[monthKey]?.sha256;
+    const monthMeta = manifest.months[monthKey];
+    const expectedHash = monthMeta?.sha256;
+    const expectedHoursHash = monthMeta?.hoursSha256;
     const monthPath = assertContainedPath(genDir, path.join(genDir, `${monthKey}.json`));
     const monthRead = await readJsonVerified(monthPath);
     if (monthRead.status !== "ok") {
@@ -292,6 +296,12 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
     }
     if (expectedHash && computeMonthContentHash(monthRead.value) !== expectedHash) {
       return { status: "corrupt", error: `Cached month ${monthKey} failed integrity verification.` };
+    }
+    if (expectedHoursHash) {
+      const actualHoursHash = computeMonthHoursHash(monthRead.value);
+      if (!actualHoursHash || actualHoursHash !== expectedHoursHash) {
+        return { status: "corrupt", error: `Cached month ${monthKey} failed hourly integrity verification.` };
+      }
     }
     snapshots.push(monthRead.value);
     snapshotsByMonth.set(monthKey, monthRead.value);
@@ -385,22 +395,71 @@ export function createSyncEngine({
     const months = await listLocalMonths(resolvedDataDir);
     const snapshots = [];
     const hourMonth = hourlyDay?.slice(0, 7);
+    const timestampIso = new Date(now()).toISOString();
     let hourRows = null;
+
+    if (bounds) {
+      for (const month of months) {
+        const rows = await loadLocalMonthRows(resolvedDataDir, month);
+        if (month === hourMonth) {
+          hourRows = rows.filter((row) => row?.day === hourlyDay);
+        }
+        const snapshot = buildMonthlySnapshotData({
+          deviceId: identity.deviceId,
+          month,
+          rows,
+          revision,
+          updatedAt: timestampIso,
+          filterForwarded: config.filterForwarded,
+          includeHours: false,
+        }, bounds);
+        if (Object.keys(snapshot.days).length > 0) {
+          snapshots.push(snapshot);
+        }
+      }
+      return { snapshots, hourRows };
+    }
+
+    const dayRowsByMonth = new Map();
+    const hourRowsByUtcMonth = new Map();
 
     for (const month of months) {
       const rows = await loadLocalMonthRows(resolvedDataDir, month);
-      if (month === hourMonth) {
+      if (hourlyDay && month === hourMonth) {
         hourRows = rows.filter((row) => row?.day === hourlyDay);
       }
+      for (const row of rows) {
+        if (row && typeof row.month === "string" && isValidCalendarMonth(row.month)) {
+          let dayList = dayRowsByMonth.get(row.month);
+          if (!dayList) {
+            dayList = [];
+            dayRowsByMonth.set(row.month, dayList);
+          }
+          dayList.push(row);
+        }
+        const utcMonth = toUtcHourKey(row?.t).slice(0, 7);
+        let hourList = hourRowsByUtcMonth.get(utcMonth);
+        if (!hourList) {
+          hourList = [];
+          hourRowsByUtcMonth.set(utcMonth, hourList);
+        }
+        hourList.push(row);
+      }
+    }
+
+    const allMonths = Array.from(new Set([...dayRowsByMonth.keys(), ...hourRowsByUtcMonth.keys()])).sort();
+    for (const month of allMonths) {
       const snapshot = buildMonthlySnapshotData({
         deviceId: identity.deviceId,
         month,
-        rows,
+        rows: dayRowsByMonth.get(month) || [],
+        hourRows: hourRowsByUtcMonth.get(month) || [],
         revision,
-        updatedAt: new Date(now()).toISOString(),
+        updatedAt: timestampIso,
         filterForwarded: config.filterForwarded,
-      }, bounds);
-      if (Object.keys(snapshot.days).length > 0) {
+        includeHours: true,
+      });
+      if (Object.keys(snapshot.days).length > 0 || Object.keys(snapshot.hours || {}).length > 0) {
         snapshots.push(snapshot);
       }
     }
@@ -591,6 +650,9 @@ export function createSyncEngine({
       const previousHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.months
         ? pushedRecord.months
         : {};
+      const previousHoursHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.monthHoursHashes
+        ? pushedRecord.monthHoursHashes
+        : {};
       const previousRevision = pushedRecord?.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
         ? pushedRecord.revision
         : 0;
@@ -613,9 +675,17 @@ export function createSyncEngine({
       const monthHashes = Object.fromEntries(
         Object.entries(manifest.months).map(([month, { sha256 }]) => [month, sha256]),
       );
+      const monthHoursHashes = Object.fromEntries(
+        Object.entries(manifest.months)
+          .filter(([, meta]) => Boolean(meta.hoursSha256))
+          .map(([month, { hoursSha256 }]) => [month, hoursSha256]),
+      );
 
       const changedMonths = snapshots
-        .filter((snap) => previousHashes[snap.month] !== monthHashes[snap.month])
+        .filter((snap) => (
+          previousHashes[snap.month] !== monthHashes[snap.month]
+          || previousHoursHashes[snap.month] !== monthHoursHashes[snap.month]
+        ))
         .map((snap) => ({ month: snap.month, snapshot: snap }));
 
       const removedMonths = Object.keys(previousHashes).filter((m) => !Object.prototype.hasOwnProperty.call(monthHashes, m));
@@ -629,6 +699,7 @@ export function createSyncEngine({
         nextRevision,
         manifest,
         monthHashes,
+        monthHoursHashes,
         changedMonths,
         removedMonths,
         upToDate,
@@ -701,14 +772,13 @@ export function createSyncEngine({
       }
     }
 
-    const { effectiveIdentity, nextRevision, manifest, monthHashes, changedMonths, removedMonths } = plan;
+    const { effectiveIdentity, nextRevision, manifest, monthHashes, monthHoursHashes, changedMonths, removedMonths } = plan;
     if (effectiveIdentity.pinned) {
       log.warn("identity.switched", {
         previousDeviceId: effectiveIdentity.deviceId,
         nextDeviceId: effectiveIdentity.resolvedDeviceId,
       });
     }
-
     try {
       const published = await store.publishDevice({
         deviceId: effectiveIdentity.deviceId,
@@ -736,6 +806,7 @@ export function createSyncEngine({
             displayName: effectiveIdentity.displayName,
             revision: nextRevision,
             months: monthHashes,
+            monthHoursHashes,
             lastCommitSha: published.commitSha,
           },
         },
@@ -849,14 +920,19 @@ export function createSyncEngine({
 
       const downloadedMonths = [];
       const nextMonthHashes = {};
+      const nextMonthHoursHashes = {};
 
       for (const monthKey of Object.keys(manifest.months || {}).sort()) {
-        const expectedHash = manifest.months[monthKey].sha256;
+        const monthMeta = manifest.months[monthKey];
+        const expectedHash = monthMeta.sha256;
+        const expectedHoursHash = monthMeta.hoursSha256 || "";
         let snapshot = null;
 
         if (hasValidCommittedCache && committed.snapshotsByMonth.has(monthKey)) {
           const prevSnap = committed.snapshotsByMonth.get(monthKey);
-          if (computeMonthContentHash(prevSnap) === expectedHash) {
+          const contentOk = computeMonthContentHash(prevSnap) === expectedHash;
+          const hoursOk = !expectedHoursHash || computeMonthHoursHash(prevSnap) === expectedHoursHash;
+          if (contentOk && hoursOk) {
             snapshot = prevSnap;
           }
         }
@@ -864,6 +940,7 @@ export function createSyncEngine({
         if (!snapshot) {
           const fetched = await store.fetchDeviceMonth(deviceId, monthKey, {
             expectedSha256: expectedHash,
+            expectedHoursSha256: expectedHoursHash,
             verified: verifiedTarget,
             ref,
           });
@@ -879,6 +956,9 @@ export function createSyncEngine({
         await verifyTrustedAncestors(path.dirname(monthFile));
         await writeJsonAtomic(monthFile, snapshot, { mode: 0o600 });
         nextMonthHashes[monthKey] = expectedHash;
+        if (expectedHoursHash) {
+          nextMonthHoursHashes[monthKey] = expectedHoursHash;
+        }
       }
 
       await verifyPluginStorage();
@@ -925,6 +1005,7 @@ export function createSyncEngine({
           etag: manifestRes.etag,
           revision: manifest.revision,
           monthHashes: nextMonthHashes,
+          monthHoursHashes: nextMonthHoursHashes,
           status: "ok",
           lastSyncedAt: attemptIso,
           lastAttemptAt: attemptIso,

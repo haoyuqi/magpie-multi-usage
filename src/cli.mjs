@@ -1220,10 +1220,12 @@ export async function runCli(argv, deps = {}) {
               if (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
                 continue;
               }
+              const expectedHoursSha256 = manifestRes.manifest.months[m]?.hoursSha256 || "";
               const fetchedMonth = await store.fetchDeviceMonth(remoteId, m, {
                 verified: remoteListing.target,
                 ref: pinnedRef,
                 expectedSha256,
+                expectedHoursSha256,
               });
               if (fetchedMonth?.status === "ok" && fetchedMonth.snapshot) {
                 months.push(fetchedMonth.snapshot);

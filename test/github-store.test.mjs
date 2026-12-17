@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
-import { createGitHubRelayStore, GitHubStoreError, isGitCommitSha } from "../src/github-store.mjs";
+import {
+  buildDeviceManifest,
+  buildMonthlySnapshot,
+  computeMonthContentHash,
+  computeMonthHoursHash,
+  normalizeFeedRow,
+} from "../src/aggregator.mjs";
+import {
+  createGitHubRelayStore,
+  GitHubStoreError,
+  isGitCommitSha,
+  validateRemoteManifest,
+  validateRemoteMonthSnapshot,
+} from "../src/github-store.mjs";
 import { createFakeGitHubServer } from "./helpers/fake-github.mjs";
 import { createScriptedGitHub, encodeContentsEnvelope, repoMetadata } from "./helpers/scripted-github.mjs";
 
@@ -1452,6 +1464,145 @@ describe("github-store failpoint matrix", () => {
     }
   });
 
+  it("validates manifest hoursSha256 and snapshot hours with backward-compatible content hashing", async () => {
+    const deviceId = "aaaaaaaaaaaaaaaa";
+    const month = "2026-10";
+    const snapWithHours = buildMonthlySnapshot({
+      deviceId,
+      month,
+      rows: [normalizeFeedRow({
+        id: "hr_1",
+        t: "2026-10-20T10:00:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 100,
+        out: 50,
+        cache_read: 20,
+        cache_write: 5,
+        cost: 0.01,
+        status: 200,
+      }, { timeZone: "UTC" })],
+      updatedAt: "2026-10-20T10:05:00.000Z",
+    }).snapshot;
+    const legacySnap = buildMonthlySnapshot({
+      deviceId,
+      month,
+      rows: [normalizeFeedRow({
+        id: "hr_1",
+        t: "2026-10-20T10:00:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 100,
+        out: 50,
+        cache_read: 20,
+        cache_write: 5,
+        cost: 0.01,
+        status: 200,
+      }, { timeZone: "UTC" })],
+      updatedAt: "2026-10-20T10:05:00.000Z",
+      includeHours: false,
+    }).snapshot;
+
+    const sha256 = computeMonthContentHash(snapWithHours);
+    const hoursSha256 = computeMonthHoursHash(snapWithHours);
+    assert.equal(sha256, computeMonthContentHash(legacySnap));
+    assert.match(hoursSha256, /^[0-9a-f]{64}$/);
+
+    // Manifest accepts both legacy (no hoursSha256) and new (with valid hoursSha256).
+    const legacyManifest = { schemaVersion: 1, deviceId, months: { [month]: { sha256, days: 1, calls: 1 } } };
+    assert.equal(validateRemoteManifest(legacyManifest, deviceId), legacyManifest);
+    const newManifest = buildDeviceManifest({ deviceId, snapshots: [snapWithHours] });
+    assert.equal(validateRemoteManifest(newManifest, deviceId), newManifest);
+
+    for (const badHoursHash of [null, 123, "short", "z".repeat(64)]) {
+      assert.throws(
+        () => validateRemoteManifest({
+          schemaVersion: 1,
+          deviceId,
+          months: { [month]: { sha256, hoursSha256: badHoursHash } },
+        }, deviceId),
+        { code: "GITHUB_INVALID_PAYLOAD" },
+      );
+    }
+
+    // Legacy 0.5.7 reader (expectedSha256 only) accepts snapshots containing hours.
+    assert.equal(validateRemoteMonthSnapshot(snapWithHours, deviceId, month, sha256), snapWithHours);
+    // New reader checks both sha256 and hoursSha256, and allows days: {} when hours is populated.
+    assert.equal(validateRemoteMonthSnapshot(snapWithHours, deviceId, month, sha256, hoursSha256), snapWithHours);
+    const hoursOnlySnap = { ...clone(snapWithHours), days: {} };
+    assert.equal(
+      validateRemoteMonthSnapshot(hoursOnlySnap, deviceId, month, computeMonthContentHash(hoursOnlySnap), hoursSha256),
+      hoursOnlySnap,
+    );
+
+    // Rejects tampered hours or missing hours when expectedHoursSha256 is given.
+    const tamperedHours = clone(snapWithHours);
+    tamperedHours.hours["2026-10-20T10"].input = 9999;
+    assert.throws(
+      () => validateRemoteMonthSnapshot(tamperedHours, deviceId, month, sha256, hoursSha256),
+      { code: "GITHUB_HASH_MISMATCH" },
+    );
+    assert.throws(
+      () => validateRemoteMonthSnapshot(legacySnap, deviceId, month, sha256, hoursSha256),
+      { code: "GITHUB_HASH_MISMATCH" },
+    );
+
+    // Rejects malformed hours keys, buckets, metrics, and breakdowns.
+    const badHourVariants = [
+      { ...clone(snapWithHours), hours: null },
+      { ...clone(snapWithHours), hours: [] },
+      { ...clone(snapWithHours), hours: { "2026-10-20T24": clone(snapWithHours.hours["2026-10-20T10"]) } },
+      { ...clone(snapWithHours), hours: { "2026-02-31T10": clone(snapWithHours.hours["2026-10-20T10"]) } },
+      { ...clone(snapWithHours), hours: { "2026-11-01T10": clone(snapWithHours.hours["2026-10-20T10"]) } },
+      { ...clone(snapWithHours), hours: { "2026-10-20T10": null } },
+      {
+        ...clone(snapWithHours),
+        hours: { "2026-10-20T10": { ...clone(snapWithHours.hours["2026-10-20T10"]), input: -5 } },
+      },
+      {
+        ...clone(snapWithHours),
+        hours: { "2026-10-20T10": { ...clone(snapWithHours.hours["2026-10-20T10"]), byModel: [] } },
+      },
+    ];
+    for (const badSnap of badHourVariants) {
+      assert.throws(
+        () => validateRemoteMonthSnapshot(badSnap, deviceId, month),
+        { code: "GITHUB_INVALID_PAYLOAD" },
+      );
+    }
+
+    // End-to-end fetchDeviceMonth enforces expectedHoursSha256 over HTTP.
+    let contents = { status: 200, body: encodeContentsEnvelope(tamperedHours) };
+    const fake = createScriptedGitHub((op) => {
+      if (op.path === "/repos/owner/repo") {
+        return { status: 200, body: repoMetadata() };
+      }
+      if (op.path.startsWith("/repos/owner/repo/contents/")) {
+        return contents;
+      }
+      return { status: 404, body: {} };
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/repo", token: "ghp_hours", apiBaseUrl });
+      await assert.rejects(
+        () => store.fetchDeviceMonth(deviceId, month, { expectedSha256: sha256, expectedHoursSha256: hoursSha256 }),
+        { code: "GITHUB_HASH_MISMATCH" },
+      );
+      contents = { status: 200, body: encodeContentsEnvelope(snapWithHours) };
+      const fetched = await store.fetchDeviceMonth(deviceId, month, {
+        expectedSha256: sha256,
+        expectedHoursSha256: hoursSha256,
+      });
+      assert.equal(fetched.status, "ok");
+      assert.equal(fetched.snapshot.hours["2026-10-20T10"].input, 100);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("reuses pre-verified target on attempt 0, creates blobs concurrently in deterministic tree order, and re-verifies on CAS retry", async () => {
     let metaCalls = 0;
     let patchCalls = 0;
@@ -1565,6 +1716,7 @@ describe("github-store failpoint matrix", () => {
       await fake.close();
     }
   });
+
   it("short-circuits listAuthoritativeDeviceIds on 304 and matching headCommitSha while preserving private-repo gate", async () => {
     const fake = createFakeGitHubServer({
       expectedToken: TOKEN,

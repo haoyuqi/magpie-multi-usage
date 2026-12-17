@@ -1,7 +1,9 @@
 import {
   computeMonthContentHash,
+  computeMonthHoursHash,
   isValidCalendarDay,
   isValidCalendarMonth,
+  isValidUtcHourKey,
   SCHEMA_VERSION,
 } from "./aggregator.mjs";
 import { DEFAULT_GITHUB_API_BASE_URL, normalizeBranch, normalizePrefix, normalizeRepo } from "./config.mjs";
@@ -165,11 +167,45 @@ export function validateRemoteManifest(manifest, expectedDeviceId) {
         stage: "fetch_manifest",
       });
     }
+    if (
+      entry.hoursSha256 !== undefined &&
+      (typeof entry.hoursSha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.hoursSha256))
+    ) {
+      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid month hoursSha256 metadata for ${monthKey}.`, {
+        stage: "fetch_manifest",
+      });
+    }
   }
   return manifest;
 }
 
-export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expectedMonth, expectedSha256 = "") {
+function validateUsageBucket(bucket, label) {
+  if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) {
+    throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid bucket at ${label}.`, {
+      stage: "fetch_month",
+    });
+  }
+  for (const field of DAY_NUMERIC_FIELDS) {
+    if (bucket[field] !== undefined && !isNonNegativeFinite(bucket[field])) {
+      throw new GitHubStoreError(
+        "GITHUB_INVALID_PAYLOAD",
+        `Invalid numeric value at ${label}.${field}.`,
+        { stage: "fetch_month" },
+      );
+    }
+  }
+  validateBreakdownMap(bucket.byModel, `${label}.byModel`);
+  validateBreakdownMap(bucket.byAgent, `${label}.byAgent`);
+  validateBreakdownMap(bucket.byProvider, `${label}.byProvider`);
+}
+
+export function validateRemoteMonthSnapshot(
+  snapshot,
+  expectedDeviceId,
+  expectedMonth,
+  expectedSha256 = "",
+  expectedHoursSha256 = "",
+) {
   if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Remote month snapshot must be a JSON object.", {
       stage: "fetch_month",
@@ -202,29 +238,28 @@ export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expected
     });
   }
   for (const dayKey of Object.keys(snapshot.days)) {
-    const bucket = snapshot.days[dayKey];
     if (!isValidCalendarDay(dayKey) || dayKey.slice(0, 7) !== expectedMonth) {
       throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid day key in snapshot: ${dayKey}.`, {
         stage: "fetch_month",
       });
     }
-    if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) {
-      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid day bucket for ${dayKey}.`, {
+    validateUsageBucket(snapshot.days[dayKey], `days.${dayKey}`);
+  }
+
+  if (snapshot.hours !== undefined) {
+    if (snapshot.hours === null || typeof snapshot.hours !== "object" || Array.isArray(snapshot.hours)) {
+      throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Remote snapshot hours must be an object.", {
         stage: "fetch_month",
       });
     }
-    for (const field of DAY_NUMERIC_FIELDS) {
-      if (bucket[field] !== undefined && !isNonNegativeFinite(bucket[field])) {
-        throw new GitHubStoreError(
-          "GITHUB_INVALID_PAYLOAD",
-          `Invalid numeric value at days.${dayKey}.${field}.`,
-          { stage: "fetch_month" },
-        );
+    for (const hourKey of Object.keys(snapshot.hours)) {
+      if (!isValidUtcHourKey(hourKey) || hourKey.slice(0, 7) !== expectedMonth) {
+        throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", `Invalid hour key in snapshot: ${hourKey}.`, {
+          stage: "fetch_month",
+        });
       }
+      validateUsageBucket(snapshot.hours[hourKey], `hours.${hourKey}`);
     }
-    validateBreakdownMap(bucket.byModel, `days.${dayKey}.byModel`);
-    validateBreakdownMap(bucket.byAgent, `days.${dayKey}.byAgent`);
-    validateBreakdownMap(bucket.byProvider, `days.${dayKey}.byProvider`);
   }
 
   if (expectedSha256) {
@@ -233,6 +268,17 @@ export function validateRemoteMonthSnapshot(snapshot, expectedDeviceId, expected
       throw new GitHubStoreError(
         "GITHUB_HASH_MISMATCH",
         `Content hash mismatch for ${expectedDeviceId}/${expectedMonth}.json.`,
+        { stage: "fetch_month" },
+      );
+    }
+  }
+
+  if (expectedHoursSha256) {
+    const actualHoursHash = computeMonthHoursHash(snapshot);
+    if (!actualHoursHash || actualHoursHash !== expectedHoursSha256) {
+      throw new GitHubStoreError(
+        "GITHUB_HASH_MISMATCH",
+        `Hours hash mismatch for ${expectedDeviceId}/${expectedMonth}.json.`,
         { stage: "fetch_month" },
       );
     }
@@ -994,7 +1040,11 @@ export function createGitHubRelayStore({
       };
     },
 
-    async fetchDeviceMonth(deviceId, month, { etag = null, expectedSha256 = "", verified, ref } = {}) {
+    async fetchDeviceMonth(
+      deviceId,
+      month,
+      { etag = null, expectedSha256 = "", expectedHoursSha256 = "", verified, ref } = {},
+    ) {
       if (!DEVICE_ID_PATTERN.test(deviceId)) {
         throw new GitHubStoreError("INVALID_DEVICE_ID", `Invalid deviceId: ${String(deviceId)}`, {
           stage: "fetch_month",
@@ -1033,7 +1083,13 @@ export function createGitHubRelayStore({
       }
 
       const rawSnapshot = await decodeContentsEnvelope(envelope, `${deviceId}/${month}.json`, "fetch_month");
-      const snapshot = validateRemoteMonthSnapshot(rawSnapshot, deviceId, month, expectedSha256);
+      const snapshot = validateRemoteMonthSnapshot(
+        rawSnapshot,
+        deviceId,
+        month,
+        expectedSha256,
+        expectedHoursSha256,
+      );
 
       return {
         status: "ok",

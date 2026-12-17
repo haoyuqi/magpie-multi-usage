@@ -8,6 +8,7 @@ import {
   buildMonthlySnapshot,
   computeCacheHitRatio,
   computeMonthContentHash,
+  computeMonthHoursHash,
   createFeedRowNormalizer,
   formatLocalDateParts,
   formatLocalHourParts,
@@ -15,7 +16,9 @@ import {
   isErrorRow,
   isValidCalendarDay,
   isValidCalendarMonth,
+  isValidUtcHourKey,
   normalizeFeedRow,
+  toUtcHourKey,
 } from "../src/aggregator.mjs";
 
 describe("aggregator", () => {
@@ -1011,6 +1014,7 @@ describe("aggregator", () => {
         cost: 0.02,
         status: 200,
       }, { timeZone: "UTC" })],
+      includeHours: false,
     }).snapshot;
 
     const local = {
@@ -1144,5 +1148,296 @@ describe("aggregator", () => {
     });
     assert.equal(filteredOut.trend.availability, "unavailable");
     assert.equal(filteredOut.trend.points.length, 0);
+  });
+
+  it("builds additive UTC hourly snapshots and keeps computeMonthContentHash unchanged", () => {
+    assert.equal(isValidUtcHourKey("2026-12-16T17"), true);
+    assert.equal(isValidUtcHourKey("2026-12-16T00"), true);
+    assert.equal(isValidUtcHourKey("2026-12-16T23"), true);
+    assert.equal(isValidUtcHourKey("2026-12-16T24"), false);
+    assert.equal(isValidUtcHourKey("2026-02-31T12"), false);
+    assert.equal(isValidUtcHourKey(2026121617), false);
+
+    assert.equal(toUtcHourKey("2026-12-16T17:45:00Z"), "2026-12-16T17");
+    assert.equal(toUtcHourKey(new Date("2026-12-16T17:45:00Z")), "2026-12-16T17");
+    assert.equal(toUtcHourKey("2026-12-17T01:45:00+08:00"), "2026-12-16T17");
+    assert.throws(() => toUtcHourKey(null), { code: "INVALID_TIMESTAMP" });
+    assert.throws(() => toUtcHourKey(""), { code: "INVALID_TIMESTAMP" });
+    assert.throws(() => toUtcHourKey("not-a-timestamp"), { code: "INVALID_TIMESTAMP" });
+
+    const rows = [
+      normalizeFeedRow({
+        id: "h_1",
+        t: "2026-12-16T17:10:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 100,
+        out: 50,
+        cache_read: 20,
+        cache_write: 10,
+        cost: 0.05,
+        status: 200,
+      }, { timeZone: "UTC" }),
+      normalizeFeedRow({
+        id: "h_fwd",
+        t: "2026-12-16T18:10:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 999,
+        out: 999,
+        via: "peer",
+        status: 200,
+      }, { timeZone: "UTC" }),
+    ];
+
+    const withHours = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-12",
+      rows,
+    });
+    const withoutHours = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-12",
+      rows,
+      includeHours: false,
+    });
+
+    assert.equal(withHours.sha256, withoutHours.sha256);
+    assert.equal(computeMonthContentHash(withHours.snapshot), withoutHours.sha256);
+    assert.equal(computeMonthHoursHash(withoutHours.snapshot), null);
+    assert.equal(withoutHours.hoursSha256, undefined);
+    assert.match(withHours.hoursSha256, /^[0-9a-f]{64}$/);
+    assert.equal(Object.getPrototypeOf(withHours.snapshot.hours), null);
+    assert.deepEqual(Object.keys(withHours.snapshot.hours), ["2026-12-16T17", "2026-12-16T18"]);
+    assert.equal(withHours.snapshot.hours["2026-12-16T17"].calls, 1);
+    assert.equal(withHours.snapshot.hours["2026-12-16T18"].calls, 0);
+    assert.equal(withHours.snapshot.hours["2026-12-16T18"].excludedForwarded, 1);
+
+    // UTC boundary month: hours-only snapshot (days: {}) still appears in manifest.
+    const boundarySnap = buildMonthlySnapshot({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      month: "2026-11",
+      rows: [],
+      hourRows: [
+        normalizeFeedRow({
+          id: "b_1",
+          t: "2026-11-30T17:00:00Z",
+          in: 40,
+          out: 10,
+          cost: 0.01,
+          status: 200,
+        }, { timeZone: "Asia/Shanghai" }),
+      ],
+    }).snapshot;
+    assert.deepEqual(Object.keys(boundarySnap.days), []);
+    assert.deepEqual(Object.keys(boundarySnap.hours), ["2026-11-30T17"]);
+
+    const manifest = buildDeviceManifest({
+      deviceId: "aaaaaaaaaaaaaaaa",
+      snapshots: [boundarySnap, withHours.snapshot],
+    });
+    assert.equal(manifest.months["2026-11"].days, 0);
+    assert.equal(manifest.months["2026-11"].calls, 1);
+    assert.equal(manifest.months["2026-11"].hoursSha256, computeMonthHoursHash(boundarySnap));
+    assert.equal(manifest.months["2026-12"].hoursSha256, withHours.hoursSha256);
+    assert.deepEqual(manifest.coverage, { firstDay: "2026-12-16", lastDay: "2026-12-16" });
+  });
+
+  it("projects remote UTC hourly buckets across timezones, month boundaries, DST, and half-hour zones", () => {
+    // UTC server pushes 2026-12-16T17:00Z, remote laptop pushes 2026-12-16T18:00Z.
+    const serverSnap = buildMonthlySnapshot({
+      deviceId: "1111111111111111",
+      month: "2026-12",
+      rows: [normalizeFeedRow({
+        id: "srv_1",
+        t: "2026-12-16T17:00:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 100,
+        out: 20,
+        cost: 0.02,
+        status: 200,
+      }, { timeZone: "UTC" })],
+    }).snapshot;
+    const laptopSnap = buildMonthlySnapshot({
+      deviceId: "2222222222222222",
+      month: "2026-12",
+      rows: [normalizeFeedRow({
+        id: "lap_1",
+        t: "2026-12-16T18:00:00Z",
+        agent: "codex",
+        provider: "openai",
+        model: "gpt-5",
+        in: 200,
+        out: 40,
+        cost: 0.04,
+        status: 200,
+      }, { timeZone: "Asia/Shanghai" })],
+    }).snapshot;
+
+    const remoteDevices = [
+      { deviceId: "1111111111111111", displayName: "UTC Server", isLocal: false, status: "ok", months: [serverSnap] },
+      { deviceId: "2222222222222222", displayName: "Shanghai Laptop", isLocal: false, status: "ok", months: [laptopSnap] },
+    ];
+
+    // Viewed in Asia/Shanghai (+08:00): BOTH land on 2026-12-17 at 01:00 and 02:00.
+    const shanghaiToday = aggregateDevices({
+      devices: remoteDevices,
+      range: "today",
+      todayDay: "2026-12-17",
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(shanghaiToday.totals.totalTokens, 360);
+    assert.equal(shanghaiToday.trend.availability, "ok");
+    assert.equal(shanghaiToday.trend.points.length, 24);
+    assert.equal(shanghaiToday.trend.dailyOnly, null);
+    assert.equal(shanghaiToday.trend.points[1].totalTokens, 120);
+    assert.deepEqual(shanghaiToday.trend.points[1].models, [{ name: "claude-sonnet-4", totalTokens: 120, calls: 1, cost: 0.02 }]);
+    assert.equal(shanghaiToday.trend.points[2].totalTokens, 240);
+    assert.deepEqual(shanghaiToday.trend.points[2].models, [{ name: "gpt-5", totalTokens: 240, calls: 1, cost: 0.04 }]);
+
+    // Remote-only selection WITH hours renders a full 24-hour chart.
+    const remoteOnlyToday = aggregateDevices({
+      devices: remoteDevices,
+      range: "today",
+      deviceFilter: "1111111111111111",
+      todayDay: "2026-12-17",
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(remoteOnlyToday.trend.points.length, 24);
+    assert.equal(remoteOnlyToday.trend.points[1].totalTokens, 120);
+    assert.equal(remoteOnlyToday.trend.dailyOnly, null);
+    assert.equal(
+      remoteOnlyToday.devices.find((d) => d.deviceId === "2222222222222222").totals.totalTokens,
+      240,
+    );
+
+    // Viewed in UTC: BOTH land on 2026-12-16 at 17:00 and 18:00.
+    const utcToday = aggregateDevices({
+      devices: remoteDevices,
+      range: "today",
+      todayDay: "2026-12-16",
+      timeZone: "UTC",
+    });
+    assert.equal(utcToday.totals.totalTokens, 360);
+    assert.equal(utcToday.trend.points[17].totalTokens, 120);
+    assert.equal(utcToday.trend.points[18].totalTokens, 240);
+    assert.equal(utcToday.trend.dailyOnly, null);
+
+    // Month boundary: 2026-11-30T17:00:00Z stored in 2026-11.json hours, viewed in Asia/Shanghai -> 2026-12-01 01:00.
+    const boundaryNov = buildMonthlySnapshot({
+      deviceId: "3333333333333333",
+      month: "2026-11",
+      rows: [],
+      hourRows: [normalizeFeedRow({
+        id: "bnd_1",
+        t: "2026-11-30T17:00:00Z",
+        provider: "openai",
+        model: "gpt-5",
+        in: 80,
+        out: 20,
+        cost: 0.01,
+        status: 200,
+      }, { timeZone: "Asia/Shanghai" })],
+    }).snapshot;
+    const boundaryToday = aggregateDevices({
+      devices: [{ deviceId: "3333333333333333", isLocal: false, months: [boundaryNov] }],
+      range: "today",
+      todayDay: "2026-12-01",
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(boundaryToday.totals.totalTokens, 100);
+    assert.equal(boundaryToday.trend.points[1].totalTokens, 100);
+    assert.deepEqual(boundaryToday.devices[0].coverage, { firstDay: "2026-12-01", lastDay: "2026-12-01" });
+
+    const boundaryWeek = aggregateDevices({
+      devices: [{ deviceId: "3333333333333333", isLocal: false, months: [boundaryNov] }],
+      range: "7d",
+      todayDay: "2026-12-01",
+      timeZone: "Asia/Shanghai",
+    });
+    assert.equal(boundaryWeek.trend.points[6].day, "2026-12-01");
+    assert.equal(boundaryWeek.trend.points[6].totalTokens, 100);
+
+    // DST fall-back, spring-forward, and half-hour zone (Australia/Lord_Howe).
+    const nyFallBack = buildMonthlySnapshot({
+      deviceId: "4444444444444444",
+      month: "2026-11",
+      rows: [
+        normalizeFeedRow({ id: "ny_f1", t: "2026-11-01T05:15:00Z", in: 10, out: 1, status: 200 }, { timeZone: "UTC" }),
+        normalizeFeedRow({ id: "ny_f2", t: "2026-11-01T06:15:00Z", in: 20, out: 2, status: 200 }, { timeZone: "UTC" }),
+      ],
+    }).snapshot;
+    const nyFallSummary = aggregateDevices({
+      devices: [{ deviceId: "4444444444444444", isLocal: false, months: [nyFallBack] }],
+      range: "today",
+      todayDay: "2026-11-01",
+      timeZone: "America/New_York",
+    });
+    assert.equal(nyFallSummary.trend.points[1].calls, 2);
+    assert.equal(nyFallSummary.trend.points[1].totalTokens, 33);
+
+    const nySpring = buildMonthlySnapshot({
+      deviceId: "4444444444444444",
+      month: "2026-03",
+      rows: [
+        normalizeFeedRow({ id: "ny_s1", t: "2026-03-08T06:30:00Z", in: 5, out: 5, status: 200 }, { timeZone: "UTC" }),
+        normalizeFeedRow({ id: "ny_s2", t: "2026-03-08T07:30:00Z", in: 8, out: 2, status: 200 }, { timeZone: "UTC" }),
+      ],
+    }).snapshot;
+    const nySpringSummary = aggregateDevices({
+      devices: [{ deviceId: "4444444444444444", isLocal: false, months: [nySpring] }],
+      range: "today",
+      todayDay: "2026-03-08",
+      timeZone: "America/New_York",
+    });
+    assert.equal(nySpringSummary.trend.points[1].totalTokens, 10);
+    assert.equal(nySpringSummary.trend.points[2].totalTokens, 0);
+    assert.equal(nySpringSummary.trend.points[3].totalTokens, 10);
+
+    const lhSnap = buildMonthlySnapshot({
+      deviceId: "5555555555555555",
+      month: "2026-10",
+      rows: [
+        normalizeFeedRow({ id: "lh_1", t: "2026-10-03T13:15:00Z", in: 10, out: 5, status: 200 }, { timeZone: "UTC" }),
+        normalizeFeedRow({ id: "lh_2", t: "2026-10-03T14:15:00Z", in: 20, out: 5, status: 200 }, { timeZone: "UTC" }),
+      ],
+    }).snapshot;
+    const lhSummary = aggregateDevices({
+      devices: [{ deviceId: "5555555555555555", isLocal: false, months: [lhSnap] }],
+      range: "today",
+      todayDay: "2026-10-04",
+      timeZone: "Australia/Lord_Howe",
+    });
+    assert.equal(lhSummary.trend.points[0].totalTokens, 25);
+    assert.equal(lhSummary.devices[0].coverage.firstDay, "2026-10-03");
+    assert.equal(lhSummary.devices[0].coverage.lastDay, "2026-10-04");
+
+    // Sparse/malformed remote hours entries are skipped safely without crashing.
+    const sparseRemote = aggregateDevices({
+      devices: [{
+        deviceId: "6666666666666666",
+        isLocal: false,
+        months: [{
+          month: "2026-12",
+          days: {},
+          hours: {
+            "bad-hour": { calls: 99 },
+            "2026-12-17T00": null,
+            "2026-12-17T01": { calls: 0, excludedForwarded: 2 },
+            "2026-12-17T02": { calls: 1, input: 10, output: 5 },
+          },
+        }],
+      }],
+      range: "today",
+      todayDay: "2026-12-17",
+      timeZone: "UTC",
+    });
+    assert.equal(sparseRemote.totals.calls, 1);
+    assert.equal(sparseRemote.totals.excludedForwarded, 2);
+    assert.equal(sparseRemote.trend.points[2].totalTokens, 15);
   });
 });
