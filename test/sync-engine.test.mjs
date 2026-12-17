@@ -5,9 +5,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
 import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
+import { GitHubStoreError } from "../src/github-store.mjs";
 import {
   buildConfigScopeKey,
   createSyncEngine,
+  extractIngestCounts,
   getAutoPullDecision,
   getSharedSyncEngine,
   parseIsoTimestampMs,
@@ -2971,6 +2973,170 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
         assert.equal(events.some((e) => e.event === "pull.device_failed"), true);
         assert.equal(events.some((e) => e.event === "pull.completed"), true);
         assert.equal(events.some((e) => e.event === "scheduled.tick"), true);
+      } finally {
+        await new Promise((resolve) => gateway.close(resolve));
+      }
+    });
+  });
+
+  it("logs accurate ingest.completed counts at info/debug and attaches httpStatus and stage on push/pull failures", async () => {
+    assert.deepEqual(extractIngestCounts({ rowsIngested: 3, rowsDeleted: 1 }), { added: 3, deleted: 1 });
+    assert.deepEqual(extractIngestCounts({ added: 2, deleted: 4 }), { added: 2, deleted: 4 });
+    assert.deepEqual(extractIngestCounts({}), { added: 0, deleted: 0 });
+    assert.deepEqual(extractIngestCounts(null), { added: 0, deleted: 0 });
+
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await saveConfig(dataDir, { repo: "owner/diag-repo", branch: "main", pushEnabled: true });
+      await saveGitHubToken(dataDir, "github_pat_diag_token_123");
+
+      const events = [];
+      const mockLogger = {
+        log: (level, event, meta) => events.push({ level, event, meta }),
+        debug: (event, meta) => events.push({ level: "debug", event, meta }),
+        info: (event, meta) => events.push({ level: "info", event, meta }),
+        warn: (event, meta) => events.push({ level: "warn", event, meta }),
+        error: (event, meta) => events.push({ level: "error", event, meta }),
+      };
+
+      let feedStep = 0;
+      const gateway = http.createServer((_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        feedStep += 1;
+        if (feedStep === 1) {
+          res.end(JSON.stringify({
+            rows: [
+              { id: "row-1", t: "2026-12-06T01:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet-4", in: 10, out: 5, cost: 0.01, status: 200 },
+              { id: "row-2", t: "2026-12-06T02:00:00Z", agent: "claude", provider: "anthropic", model: "claude-sonnet-4", in: 20, out: 8, cost: 0.02, status: 200 },
+            ],
+            deleted: [],
+            next_cursor: "c1",
+            has_more: false,
+          }));
+          return;
+        }
+        if (feedStep === 2) {
+          res.end(JSON.stringify({
+            rows: [],
+            deleted: [{ id: "row-1" }],
+            next_cursor: "c2",
+            has_more: false,
+          }));
+          return;
+        }
+        res.end(JSON.stringify({ rows: [], deleted: [], next_cursor: "c2", has_more: false }));
+      });
+      await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+      const gwUrl = `http://127.0.0.1:${gateway.address().port}`;
+
+      let storeMode = "push_conflict";
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl: "https://github.example.invalid",
+          gatewayBaseUrl: gwUrl,
+          logger: mockLogger,
+          storeFactory: createStubStoreFactory({
+            verifyPrivateRepo: async () => {
+              if (storeMode === "verify_forbidden") {
+                throw new GitHubStoreError("GITHUB_FORBIDDEN", "forbidden", { status: 403, stage: "verify_repo" });
+              }
+              return { repo: "owner/diag-repo", repoId: "1", private: true, branch: "main", prefix: "devices", canPush: true };
+            },
+            publishDevice: async () => {
+              throw new GitHubStoreError("GITHUB_CONFLICT", "conflict", { status: 409, stage: "update_ref" });
+            },
+            listAuthoritativeDeviceIds: async () => {
+              if (storeMode === "pull_list_err") {
+                throw new GitHubStoreError("GITHUB_HTTP_ERROR", "bad gateway", { status: 502, stage: "get_tree" });
+              }
+              return {
+                authoritative: true,
+                emptyRepo: false,
+                deviceIds: ["dddddddddddddddd"],
+                target: { repo: "owner/diag-repo", repoId: "1", private: true, branch: "main", prefix: "devices" },
+              };
+            },
+            fetchDeviceManifest: async () => {
+              throw new GitHubStoreError("GITHUB_FORBIDDEN", "denied", { status: 403, stage: "fetch_manifest" });
+            },
+          }),
+        });
+
+        await engine.ingestLocal();
+        await engine.ingestLocal();
+        await engine.ingestLocal();
+
+        const ingestEvents = events.filter((e) => e.event === "ingest.completed");
+        assert.equal(ingestEvents.length, 3);
+        assert.equal(ingestEvents[0].level, "info");
+        assert.equal(ingestEvents[0].meta.added, 2);
+        assert.equal(ingestEvents[0].meta.deleted, 0);
+        assert.equal(ingestEvents[1].level, "info");
+        assert.equal(ingestEvents[1].meta.added, 0);
+        assert.equal(ingestEvents[1].meta.deleted, 1);
+        assert.equal(ingestEvents[2].level, "debug");
+        assert.equal(ingestEvents[2].meta.added, 0);
+        assert.equal(ingestEvents[2].meta.deleted, 0);
+
+        events.length = 0;
+        const pushConflict = await engine.pushLocal({ force: true, skipIngest: true });
+        assert.equal(pushConflict.ok, false);
+        const pushEvt1 = events.find((e) => e.event === "push.failed");
+        assert.equal(pushEvt1.meta.code, "GITHUB_CONFLICT");
+        assert.equal(pushEvt1.meta.httpStatus, 409);
+        assert.equal(pushEvt1.meta.stage, "update_ref");
+
+        events.length = 0;
+        storeMode = "verify_forbidden";
+        await engine.pushLocal({ force: true, skipIngest: true });
+        const pushEvt2 = events.find((e) => e.event === "push.failed");
+        assert.equal(pushEvt2.meta.code, "GITHUB_FORBIDDEN");
+        assert.equal(pushEvt2.meta.httpStatus, 403);
+        assert.equal(pushEvt2.meta.stage, "verify_repo");
+
+        events.length = 0;
+        storeMode = "pull_list_err";
+        const pullListErr = await engine.pullRemote();
+        assert.equal(pullListErr.ok, false);
+        const pullEvt = events.find((e) => e.event === "pull.failed");
+        assert.equal(pullEvt.meta.code, "GITHUB_HTTP_ERROR");
+        assert.equal(pullEvt.meta.httpStatus, 502);
+        assert.equal(pullEvt.meta.stage, "get_tree");
+
+        events.length = 0;
+        storeMode = "pull_device_err";
+        const pullDeviceErr = await engine.pullRemote();
+        assert.equal(pullDeviceErr.ok, false);
+        const devEvt = events.find((e) => e.event === "pull.device_failed");
+        assert.equal(devEvt.meta.deviceId, "dddddddddddddddd");
+        assert.equal(devEvt.meta.code, "GITHUB_FORBIDDEN");
+        assert.equal(devEvt.meta.httpStatus, 403);
+        assert.equal(devEvt.meta.stage, "fetch_manifest");
+
+        // Error without HTTP status/stage omits httpStatus and stage cleanly
+        events.length = 0;
+        const badBaseEngine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          env: { [GITHUB_API_BASE_ENV]: "http://user:pass@github.invalid" },
+          gatewayBaseUrl: gwUrl,
+          logger: mockLogger,
+        });
+        await badBaseEngine.pushLocal({ force: true, skipIngest: true });
+        await badBaseEngine.pullRemote();
+        const noMetaPush = events.find((e) => e.event === "push.failed");
+        const noMetaPull = events.find((e) => e.event === "pull.failed");
+        assert.equal(noMetaPush.meta.code, "GITHUB_API_BASE_INVALID");
+        assert.equal(noMetaPull.meta.code, "GITHUB_API_BASE_INVALID");
+        assert.equal("httpStatus" in noMetaPush.meta, false);
+        assert.equal("stage" in noMetaPush.meta, false);
+        assert.equal("httpStatus" in noMetaPull.meta, false);
+        assert.equal("stage" in noMetaPull.meta, false);
       } finally {
         await new Promise((resolve) => gateway.close(resolve));
       }

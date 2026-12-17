@@ -115,7 +115,20 @@ export const ALLOWED_ERROR_CODES = new Set([
   "GITHUB_TIMEOUT",
   "GITHUB_NETWORK_ERROR",
   "GITHUB_HTTP_ERROR",
+  "GITHUB_CONFLICT",
+  "GITHUB_FORBIDDEN",
   "GITHUB_INVALID_PAYLOAD",
+  "GITHUB_UNSUPPORTED_SCHEMA",
+  "GITHUB_DEVICE_MISMATCH",
+  "GITHUB_MONTH_MISMATCH",
+  "GITHUB_HASH_MISMATCH",
+  "GITHUB_REPO_NOT_CONFIGURED",
+  "GITHUB_TOKEN_MISSING",
+  "MISSING_FETCH",
+  "INVALID_DEVICE_ID",
+  "PATH_OUT_OF_SCOPE",
+  "INVALID_MONTH",
+  "GITHUB_INVALID_PREFIX_TARGET",
   "GITHUB_TREE_TRUNCATED",
   "BRANCH_NOT_FOUND",
   "REMOTE_LIST_FAILED",
@@ -173,6 +186,23 @@ const TOKEN_ACTION_VALUES = new Set(["kept", "saved", "cleared"]);
 const LOG_LEVEL_VALUES = new Set(["off", "error", "warn", "info", "debug"]);
 const IDENTITY_SOURCE_VALUES = new Set(["magpie", "fallback", "pinned", "uninitialized"]);
 const CLI_COMMAND_VALUES = new Set(["sync", "summary", "config", "devices", "unknown"]);
+const STAGE_VALUES = new Set([
+  "verify_repo",
+  "init_repo",
+  "get_ref",
+  "get_commit",
+  "get_tree",
+  "create_blob",
+  "create_tree",
+  "create_commit",
+  "update_ref",
+  "list_devices",
+  "fetch_manifest",
+  "fetch_month",
+  "fetch_blob",
+  "validate",
+  "unknown",
+]);
 
 export const EVENT_SCHEMAS = Object.freeze({
   "server.starting": Object.freeze({
@@ -263,7 +293,8 @@ export const EVENT_SCHEMAS = Object.freeze({
     component: "sync",
     level: "error",
     msg: "Remote publish cycle failed.",
-    meta: { code: "code", durationMs: "int" },
+    meta: { code: "code", durationMs: "int", httpStatus: "int", stage: "stage" },
+    optionalMeta: Object.freeze(["httpStatus", "stage"]),
   }),
   "pull.completed": Object.freeze({
     component: "sync",
@@ -275,13 +306,15 @@ export const EVENT_SCHEMAS = Object.freeze({
     component: "sync",
     level: "warn",
     msg: "Remote pull failed for a peer device.",
-    meta: { deviceId: "deviceId", code: "code" },
+    meta: { deviceId: "deviceId", code: "code", httpStatus: "int", stage: "stage" },
+    optionalMeta: Object.freeze(["httpStatus", "stage"]),
   }),
   "pull.failed": Object.freeze({
     component: "sync",
     level: "error",
     msg: "Remote pull cycle failed.",
-    meta: { code: "code", durationMs: "int" },
+    meta: { code: "code", durationMs: "int", httpStatus: "int", stage: "stage" },
+    optionalMeta: Object.freeze(["httpStatus", "stage"]),
   }),
   "scheduled.tick": Object.freeze({
     component: "sync",
@@ -408,6 +441,8 @@ function coerceTypedMetaValue(type, raw, { strict = false, extraSecrets = [] } =
       return typeof raw === "string" && IDENTITY_SOURCE_VALUES.has(raw) ? raw : (strict ? null : "uninitialized");
     case "command":
       return typeof raw === "string" && CLI_COMMAND_VALUES.has(raw) ? raw : (strict ? null : "unknown");
+    case "stage":
+      return typeof raw === "string" && STAGE_VALUES.has(raw) ? raw : (strict ? null : "unknown");
     case "code":
       return sanitizeCodeForLog(redactLogText(raw, extraSecrets));
     case "deviceId": {
@@ -422,9 +457,19 @@ function coerceTypedMetaValue(type, raw, { strict = false, extraSecrets = [] } =
 
 function buildSanitizedMeta(schema, rawMeta, extraSecrets = []) {
   const cleaned = redactLogValue(rawMeta && typeof rawMeta === "object" ? rawMeta : {}, extraSecrets);
+  const optional = schema.optionalMeta;
   const out = {};
   for (const [key, type] of Object.entries(schema.meta)) {
-    out[key] = coerceTypedMetaValue(type, cleaned[key], { strict: false, extraSecrets });
+    const raw = cleaned[key];
+    if (optional?.includes(key)) {
+      if (raw === undefined || raw === null) {
+        continue;
+      }
+      if (key === "httpStatus" && (!Number.isInteger(raw) || raw < 100 || raw > 599)) {
+        continue;
+      }
+    }
+    out[key] = coerceTypedMetaValue(type, raw, { strict: false, extraSecrets });
   }
   return out;
 }
@@ -479,13 +524,18 @@ export function parseAndValidateLogEntry(rawLine, extraSecrets = []) {
   }
 
   const rawMeta = redactLogValue(parsed.meta || {}, extraSecrets);
+  const optional = schema.optionalMeta;
   const meta = {};
   for (const [key, type] of Object.entries(schema.meta)) {
-    if (!Object.hasOwn(rawMeta, key)) {
+    const isOptional = Boolean(optional?.includes(key));
+    if (!Object.hasOwn(rawMeta, key) || (isOptional && rawMeta[key] === null)) {
+      if (isOptional) {
+        continue;
+      }
       return null;
     }
     const coerced = coerceTypedMetaValue(type, rawMeta[key], { strict: true, extraSecrets });
-    if (coerced === null) {
+    if (coerced === null || (key === "httpStatus" && (coerced < 100 || coerced > 599))) {
       return null;
     }
     meta[key] = coerced;

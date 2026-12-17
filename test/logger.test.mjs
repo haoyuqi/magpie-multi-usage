@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { withFileLock } from "../src/atomic-fs.mjs";
 import { getConfigPaths, LOG_FILE_ENV, LOG_LEVEL_ENV, saveConfig } from "../src/config.mjs";
 import {
+  ALLOWED_ERROR_CODES,
   clearLogFiles,
   createLogger,
   encodeBoundedLogLine,
@@ -970,6 +971,172 @@ describe("structured logger module", () => {
         archiveChangedRead.entries.map((entry) => entry.meta.port).sort((a, b) => a - b),
         [40, 41, 42],
       );
+    });
+  });
+
+  it("supports optional httpStatus and allowlisted stage on failure logs with backward-compatible reads", async () => {
+    for (const code of [
+      "GITHUB_CONFLICT",
+      "GITHUB_FORBIDDEN",
+      "GITHUB_UNSUPPORTED_SCHEMA",
+      "GITHUB_DEVICE_MISMATCH",
+      "GITHUB_MONTH_MISMATCH",
+      "GITHUB_HASH_MISMATCH",
+      "GITHUB_REPO_NOT_CONFIGURED",
+      "GITHUB_TOKEN_MISSING",
+      "MISSING_FETCH",
+      "INVALID_DEVICE_ID",
+      "PATH_OUT_OF_SCOPE",
+      "INVALID_MONTH",
+      "GITHUB_INVALID_PREFIX_TARGET",
+    ]) {
+      assert.equal(ALLOWED_ERROR_CODES.has(code), true, `Expected ALLOWED_ERROR_CODES to include ${code}`);
+    }
+
+    // Parse entries WITH httpStatus and stage on push.failed, pull.failed, pull.device_failed
+    const withDiag = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "error",
+      pid: 42,
+      component: "sync",
+      event: "push.failed",
+      msg: "forged",
+      meta: { code: "GITHUB_CONFLICT", durationMs: 15, httpStatus: 409, stage: "update_ref" },
+    }));
+    assert.deepEqual(withDiag.meta, {
+      code: "GITHUB_CONFLICT",
+      durationMs: 15,
+      httpStatus: 409,
+      stage: "update_ref",
+    });
+
+    const pullDiag = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "error",
+      pid: 42,
+      component: "sync",
+      event: "pull.failed",
+      msg: "x",
+      meta: { code: "GITHUB_FORBIDDEN", durationMs: 33, httpStatus: 403, stage: "get_tree" },
+    }));
+    assert.deepEqual(pullDiag.meta, {
+      code: "GITHUB_FORBIDDEN",
+      durationMs: 33,
+      httpStatus: 403,
+      stage: "get_tree",
+    });
+
+    const devDiag = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "warn",
+      pid: 42,
+      component: "sync",
+      event: "pull.device_failed",
+      msg: "x",
+      meta: { deviceId: "aaaaaaaaaaaaaaaa", code: "GITHUB_HTTP_ERROR", httpStatus: 502, stage: "fetch_month" },
+    }));
+    assert.deepEqual(devDiag.meta, {
+      deviceId: "aaaaaaaaaaaaaaaa",
+      code: "GITHUB_HTTP_ERROR",
+      httpStatus: 502,
+      stage: "fetch_month",
+    });
+
+    // Backward-compatible reads when httpStatus/stage are absent or explicitly null
+    const legacyPull = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "error",
+      pid: 42,
+      component: "sync",
+      event: "pull.failed",
+      msg: "x",
+      meta: { code: "GITHUB_TIMEOUT", durationMs: 10 },
+    }));
+    assert.deepEqual(legacyPull.meta, { code: "GITHUB_TIMEOUT", durationMs: 10 });
+
+    const nullOpt = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "error",
+      pid: 42,
+      component: "sync",
+      event: "push.failed",
+      msg: "x",
+      meta: { code: "GITHUB_TIMEOUT", durationMs: 10, httpStatus: null, stage: null },
+    }));
+    assert.deepEqual(nullOpt.meta, { code: "GITHUB_TIMEOUT", durationMs: 10 });
+
+    // Allowlist rejection on disk for unknown stage or invalid httpStatus
+    for (const badDiag of [
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, stage: "evil_unknown_stage" },
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, stage: 123 },
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, httpStatus: 99 },
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, httpStatus: 600 },
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, httpStatus: -1 },
+      { code: "GITHUB_HTTP_ERROR", durationMs: 1, httpStatus: "500" },
+    ]) {
+      assert.equal(
+        parseAndValidateLogEntry(JSON.stringify({
+          ts: "2026-12-06T00:00:00.000Z",
+          level: "error",
+          pid: 42,
+          component: "sync",
+          event: "push.failed",
+          msg: "x",
+          meta: badDiag,
+        })),
+        null,
+      );
+    }
+
+    await withTempDir(async (dir) => {
+      const homeDir = path.join(dir, "home");
+      const magpieDir = path.join(homeDir, ".config", "magpie");
+      const dataDir = path.join(dir, "data");
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await saveConfig(dataDir, { logLevel: "error", logMaxSizeMb: 1, logMaxFiles: 3 });
+
+      const logger = createLogger({ dataDir, magpieConfigDir: magpieDir, env: {}, homeDir });
+      // Valid optional fields preserved
+      logger.error("push.failed", { code: "GITHUB_CONFLICT", durationMs: 11, httpStatus: 409, stage: "update_ref" });
+      // Unknown stage sanitized/redacted; non-HTTP status omitted; null omitted
+      logger.error("pull.failed", { code: "GITHUB_HTTP_ERROR", durationMs: 22, httpStatus: 0, stage: "https://user:secret@evil/stage" });
+      logger.error("push.failed", { code: "GITHUB_TIMEOUT", durationMs: 33, httpStatus: 999, stage: null });
+      await logger.flush();
+
+      // Mix in an older on-disk line lacking httpStatus and stage
+      const logFile = getConfigPaths(dataDir).defaultLogFile;
+      await fs.appendFile(logFile, `${JSON.stringify({
+        ts: "2026-12-06T00:00:00.000Z",
+        level: "error",
+        pid: 99,
+        component: "sync",
+        event: "pull.failed",
+        msg: "old",
+        meta: { code: "REMOTE_LIST_FAILED", durationMs: 44 },
+      })}\n`);
+
+      const read = await readLogEntries({ dataDir, magpieConfigDir: magpieDir, env: {}, homeDir });
+      assert.equal(read.entries.length, 4);
+      assert.deepEqual(read.entries[0].meta, {
+        code: "GITHUB_CONFLICT",
+        durationMs: 11,
+        httpStatus: 409,
+        stage: "update_ref",
+      });
+      assert.deepEqual(read.entries[1].meta, {
+        code: "GITHUB_HTTP_ERROR",
+        durationMs: 22,
+        stage: "unknown",
+      });
+      assert.deepEqual(read.entries[2].meta, {
+        code: "GITHUB_TIMEOUT",
+        durationMs: 33,
+      });
+      assert.deepEqual(read.entries[3].meta, {
+        code: "REMOTE_LIST_FAILED",
+        durationMs: 44,
+      });
     });
   });
 });

@@ -1323,4 +1323,132 @@ describe("github-store failpoint matrix", () => {
       await scripted.close();
     }
   });
+
+  it("attaches allowlisted stage metadata to GitHubStoreError across all relay flows", async () => {
+    const baseErr = new GitHubStoreError("GITHUB_HTTP_ERROR", "fail");
+    assert.equal(baseErr.status, null);
+    assert.equal(baseErr.stage, null);
+
+    // Pre-network validation stage
+    const offlineStore = createGitHubRelayStore({
+      repo: "owner/repo",
+      token: "ghp_stage_validate",
+      apiBaseUrl: "http://127.0.0.1:1",
+    });
+    await assert.rejects(
+      () => offlineStore.publishDevice({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        manifest: { schemaVersion: 1, deviceId: "aaaaaaaaaaaaaaaa", revision: 1, months: {} },
+        changedMonths: [{ month: "2026-99", snapshot: {} }],
+      }),
+      (err) => err instanceof GitHubStoreError && err.code === "INVALID_MONTH" && err.stage === "validate",
+    );
+
+    // Publish pipeline stages: get_ref, get_commit, create_blob, create_tree, create_commit, update_ref
+    await assert.rejects(
+      () => runPublish({ meta: { status: 403, body: { message: "forbidden" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "verify_repo" && err.status === 403,
+    );
+    await assert.rejects(
+      () => runPublish({ ref: { status: 500, body: { message: "ref err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "get_ref" && err.status === 500,
+    );
+    await assert.rejects(
+      () => runPublish({ commit: { status: 500, body: { message: "commit err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "get_commit" && err.status === 500,
+    );
+    await assert.rejects(
+      () => runPublish({ blob: { status: 500, body: { message: "blob err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "create_blob" && err.status === 500,
+    );
+    await assert.rejects(
+      () => runPublish({ tree: { status: 500, body: { message: "tree err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "create_tree" && err.status === 500,
+    );
+    await assert.rejects(
+      () => runPublish({ newCommit: { status: 500, body: { message: "new commit err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "create_commit" && err.status === 500,
+    );
+    await assert.rejects(
+      () => runPublish({ patch: { status: 500, body: { message: "patch err" } } }),
+      (err) => err instanceof GitHubStoreError && err.stage === "update_ref" && err.status === 500,
+    );
+
+    // Read/list/fetch/init_repo/fetch_blob stages
+    let mode = "init_repo";
+    const fake = createScriptedGitHub((op) => {
+      if (op.path === "/repos/owner/repo") {
+        return { status: 200, body: repoMetadata() };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/ref/heads/main") {
+        if (mode === "init_repo") {
+          return { status: 409, body: { message: "Git Repository is empty." } };
+        }
+        return { status: 200, body: { object: { sha: "commit-1" } } };
+      }
+      if (op.method === "PUT" && op.path === "/repos/owner/repo/contents/devices/README.md") {
+        return { status: 403, body: { message: "denied" } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/commits/commit-1") {
+        return { status: 200, body: { tree: { sha: "tree-1" } } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/trees/tree-1") {
+        return { status: 502, body: { message: "bad gateway" } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/contents/devices") {
+        return { status: 503, body: { message: "unavailable" } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/contents/devices/aaaaaaaaaaaaaaaa/manifest.json") {
+        return { status: 403, body: { message: "forbidden" } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/contents/devices/aaaaaaaaaaaaaaaa/2026-10.json") {
+        if (mode === "fetch_blob") {
+          return { status: 200, body: { sha: "blob-123" } };
+        }
+        return { status: 500, body: { message: "month err" } };
+      }
+      if (op.method === "GET" && op.path === "/repos/owner/repo/git/blobs/blob-123") {
+        return { status: 500, body: { message: "blob err" } };
+      }
+      return { status: 404, body: {} };
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/repo", token: "ghp_stages", apiBaseUrl });
+
+      await assert.rejects(
+        () => store.publishDevice({
+          deviceId: "aaaaaaaaaaaaaaaa",
+          manifest: { schemaVersion: 1, deviceId: "aaaaaaaaaaaaaaaa", revision: 1, months: {} },
+        }),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_FORBIDDEN" && err.status === 403 && err.stage === "init_repo",
+      );
+
+      mode = "other";
+      await assert.rejects(
+        () => store.listAuthoritativeDeviceIds(),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 502 && err.stage === "get_tree",
+      );
+      await assert.rejects(
+        () => store.listDeviceIds(),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 503 && err.stage === "list_devices",
+      );
+      await assert.rejects(
+        () => store.fetchDeviceManifest("aaaaaaaaaaaaaaaa"),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 403 && err.stage === "fetch_manifest",
+      );
+      await assert.rejects(
+        () => store.fetchDeviceMonth("aaaaaaaaaaaaaaaa", "2026-10"),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 500 && err.stage === "fetch_month",
+      );
+
+      mode = "fetch_blob";
+      await assert.rejects(
+        () => store.fetchDeviceMonth("aaaaaaaaaaaaaaaa", "2026-10"),
+        (err) => err instanceof GitHubStoreError && err.code === "GITHUB_HTTP_ERROR" && err.status === 500 && err.stage === "fetch_blob",
+      );
+    } finally {
+      await fake.close();
+    }
+  });
 });
