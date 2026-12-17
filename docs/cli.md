@@ -70,7 +70,7 @@ magpie-multi-usage --version
 
 ### `status` (read-only)
 
-Inspect plugin configuration metadata, effective logging configuration (`logging` object), resolved device identity, identity-split state, sync timestamps, and loopback service health (`/api/health` with a 1000 ms timeout and no redirects). The `service` object reports `running`, `port`, and the plugin `version` served by the health endpoint (legacy `pluginVersion` responses are accepted):
+Inspect plugin configuration metadata, effective logging configuration (`logging` object), resolved device identity, identity-split state (`identityMismatch`, aligned with `devices audit` and `doctor`), sync timestamps (`lastPushAttemptAt` and `lastPullAttemptAt` update on both successful and failed syncs), and loopback service health (`/api/health` with a 1000 ms timeout and no redirects). The `service` object reports `running`, `port`, and the plugin `version` served by the health endpoint (legacy `pluginVersion` responses are accepted):
 
 ```bash
 magpie-multi-usage status
@@ -192,7 +192,7 @@ magpie-multi-usage devices audit --fetch --fail-on-findings --json
 ```
 
 `devices audit` reports:
-- `identity_mismatch`: when active Magpie identity (`usage-computer.json`) differs from persisted `fallbackDeviceId` or `pushedTargets[<target>].deviceId`.
+- `identity_mismatch`: when publishing is pinned to a prior target device ID, `pushedTargets[<target>].deviceId` differs from the active identity, or `usage-computer.json` differs from `fallbackDeviceId` before the active target is aligned (or while `fallbackDeviceId` still exists in cached or `--fetch` remote devices).
 - `aggregate_day_match`: two devices share canonical daily totals on a calendar day.
 - `local_ledger_prefix_match`: local `local-months/<YYYY-MM>.json` `seq`-ordered rows prove an older fallback snapshot is an exact prefix of the local ledger day. The check applies `filterForwarded` before aggregating the single candidate prefix identified by the older snapshot's call count.
 - `partial_overlap`: overlapping dates between two devices without an exact match or local-ledger prefix proof.
@@ -213,7 +213,7 @@ Checks performed:
 - `legacy_storage` — emitted as `warn` when a trusted fallback `<dataDir>` is active while an unimported legacy `~/.local/share/magpie-multi-usage` directory exists under an untrusted parent.
 - `config_integrity`, `state_integrity` — strict JSON and handle verification.
 - `credentials` — verifies `0600` permissions on POSIX and warns if missing (`GITHUB_TOKEN_MISSING`).
-- `identity` — verifies `usage-computer.json` safely and detects `fallbackDeviceId` vs Magpie ID mismatches.
+- `identity` — verifies `usage-computer.json` safely and detects target-pinned or split `fallbackDeviceId` mismatches (ignoring a stale `fallbackDeviceId` once the active target is aligned and the fallback ID is absent from cached remote devices).
 - `magpie_gateway` — resolves loopback gateway address (`MAGPIE_ADDR` / `settings.json`).
 - `local_ledger` — validates local `local-months/*.json` files.
 - `remote_cache` — verifies cached remote device snapshots.

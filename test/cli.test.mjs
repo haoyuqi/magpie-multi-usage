@@ -397,6 +397,123 @@ describe("CLI subcommands: status and test", () => {
     });
   });
 
+  it("suppresses false-positive identityMismatch when aligned to Magpie ID and stale fallback is absent remotely", async () => {
+    await withTempDir(async (dir) => {
+      const envSetup = await seedStandardEnv(dir, { withMagpieId: "aaaaaaaaaaaaaaaa" });
+      const base = ["--data-dir", envSetup.dataDir, "--magpie-config-dir", envSetup.magpieDir];
+      const scopeKey = buildConfigScopeKey({ repo: "owner/usage-relay", branch: "main", prefix: "devices" });
+      const paths = getConfigPaths(envSetup.dataDir);
+      const staleFallbackId = "cccccccccccccccc";
+      const otherPeerId = "dddddddddddddddd";
+
+      // Case 1: Active target already aligned to Magpie ID and stale fallback is NOT in remoteTargets -> no mismatch
+      await fs.writeFile(
+        paths.stateFile,
+        JSON.stringify({
+          fallbackDeviceId: staleFallbackId,
+          scopeTargetMap: { [scopeKey]: "target1" },
+          pushedTargets: { target1: { deviceId: "aaaaaaaaaaaaaaaa", revision: 1 } },
+          remoteTargets: { target1: { authoritative: true, devices: { [otherPeerId]: { status: "ok" } } } },
+        }),
+        { mode: 0o600 },
+      );
+      const alignedStatus = await runCaptured([...base, "--json", "status"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(alignedStatus.exitCode, 0);
+      assert.equal(JSON.parse(alignedStatus.stdout).identityMismatch, false);
+
+      const alignedAudit = await runCaptured([...base, "--json", "devices", "audit", "--fail-on-findings"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(alignedAudit.exitCode, 0);
+      assert.equal(JSON.parse(alignedAudit.stdout).findings.length, 0);
+
+      const alignedDoctor = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(alignedDoctor.exitCode, 0);
+      assert.equal(JSON.parse(alignedDoctor.stdout).checks.find((c) => c.name === "identity").code, "OK");
+
+      // Case 2: Stale fallback IS still present in cached remoteTargets -> genuine split risk remains flagged
+      await fs.writeFile(
+        paths.stateFile,
+        JSON.stringify({
+          fallbackDeviceId: staleFallbackId,
+          scopeTargetMap: { [scopeKey]: "target1" },
+          pushedTargets: { target1: { deviceId: "aaaaaaaaaaaaaaaa", revision: 1 } },
+          remoteTargets: { target1: { authoritative: true, devices: { [staleFallbackId]: { status: "ok" } } } },
+        }),
+        { mode: 0o600 },
+      );
+      const orphanCachedStatus = await runCaptured([...base, "--json", "status"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(JSON.parse(orphanCachedStatus.stdout).identityMismatch, true);
+
+      const orphanCachedAudit = await runCaptured([...base, "--json", "devices", "audit", "--fail-on-findings"], {
+        homeDir: envSetup.homeDir,
+      });
+      assert.equal(orphanCachedAudit.exitCode, 3);
+      assert.equal(JSON.parse(orphanCachedAudit.stdout).findings[0].kind, "identity_mismatch");
+
+      const orphanCachedDoctor = await runCaptured([...base, "--json", "doctor"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      });
+      assert.equal(JSON.parse(orphanCachedDoctor.stdout).checks.find((c) => c.name === "identity").code, "IDENTITY_MISMATCH");
+
+      // Case 3: Cached remoteTargets is clean, but `devices audit --fetch` discovers stale fallback remotely
+      await fs.writeFile(
+        paths.stateFile,
+        JSON.stringify({
+          fallbackDeviceId: staleFallbackId,
+          scopeTargetMap: { [scopeKey]: "target1" },
+          pushedTargets: { target1: { deviceId: "aaaaaaaaaaaaaaaa", revision: 1 } },
+          remoteTargets: { target1: { authoritative: true, devices: {} } },
+        }),
+        { mode: 0o600 },
+      );
+      const orphanFetchedAudit = await runCaptured([...base, "--json", "devices", "audit", "--fetch", "--fail-on-findings"], {
+        homeDir: envSetup.homeDir,
+        createStoreImpl: () => ({
+          listAuthoritativeDeviceIds: async () => ({
+            deviceIds: ["aaaaaaaaaaaaaaaa", staleFallbackId],
+            target: { repo: "owner/usage-relay", branch: "main", prefix: "devices" },
+          }),
+          fetchDeviceManifest: async () => ({ status: "missing" }),
+        }),
+      });
+      assert.equal(orphanFetchedAudit.exitCode, 3);
+      assert.equal(JSON.parse(orphanFetchedAudit.stdout).findings[0].kind, "identity_mismatch");
+
+      // Case 4: Unpushed target still reports mismatch when fallback differs from Magpie ID
+      await fs.writeFile(
+        paths.stateFile,
+        JSON.stringify({
+          fallbackDeviceId: staleFallbackId,
+          scopeTargetMap: { [scopeKey]: "target1" },
+          remoteTargets: { target1: { authoritative: true, devices: {} } },
+        }),
+        { mode: 0o600 },
+      );
+      const unpushedStatus = await runCaptured([...base, "--json", "status"], {
+        homeDir: envSetup.homeDir,
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(JSON.parse(unpushedStatus.stdout).identityMismatch, true);
+    });
+  });
+
   it("tests GitHub relay connectivity read-only without mutating state.json and enforces --require-write", async () => {
     await withTempDir(async (dir) => {
       const envSetup = await seedStandardEnv(dir, { withToken: false });

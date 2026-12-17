@@ -70,7 +70,7 @@ magpie-multi-usage --version
 
 ### `status`（只读）
 
-检查当前插件配置摘要、有效日志配置摘要（`logging` 字段）、解析后的设备身份、身份分叉状态（`identityMismatch`）、同步时间戳以及本机回环服务 `/api/health`（1000 ms 超时，禁止重定向）。`service` 对象报告 `running`、`port` 以及健康端点返回的插件 `version`（兼容旧版 `pluginVersion` 响应）：
+检查当前插件配置摘要、有效日志配置摘要（`logging` 字段）、解析后的设备身份、身份分叉状态（`identityMismatch`，与 `devices audit` / `doctor` 判定规则一致）、同步时间戳（`lastPushAttemptAt` 与 `lastPullAttemptAt` 在同步成功与失败时均会更新）以及本机回环服务 `/api/health`（1000 ms 超时，禁止重定向）。`service` 对象报告 `running`、`port` 以及健康端点返回的插件 `version`（兼容旧版 `pluginVersion` 响应）：
 
 ```bash
 magpie-multi-usage status
@@ -192,7 +192,7 @@ magpie-multi-usage devices audit --fetch --fail-on-findings --json
 ```
 
 `devices audit` 会检查并分类以下异常：
-- `identity_mismatch`：当前 Magpie 身份（`usage-computer.json`）与持久化 `fallbackDeviceId` 或 `pushedTargets[<target>].deviceId` 不一致。
+- `identity_mismatch`：目标仍固定在旧设备 ID、`pushedTargets[<target>].deviceId` 与当前身份不一致，或在当前目标尚未按 Magpie 身份对齐推送（或缓存/`--fetch` 远端设备中仍存在该 `fallbackDeviceId`）时 `usage-computer.json` 与 `fallbackDeviceId` 不一致。
 - `aggregate_day_match`：两个设备在同一天拥有完全一致的日聚合指标。
 - `local_ledger_prefix_match`：通过本地 `local-months/<YYYY-MM>.json` 中按 `seq` 排序的逐条记录，可证明旧备用设备快照恰好是本机当天台账的前缀。启用 `filterForwarded` 时先排除转发记录，并且只对唯一候选前缀做一次线性聚合。
 - `partial_overlap`：两个设备存在重叠日期，但既不完全相等也无本地台账前缀证明。
@@ -213,7 +213,7 @@ magpie-multi-usage doctor --strict --json
 - `legacy_storage` — 当自动启用了可信回退 `<dataDir>` 且不可信父目录下仍存在未导入的旧 `~/.local/share/magpie-multi-usage` 目录时输出 `warn`。
 - `config_integrity`、`state_integrity` — 句柄校验与严格 JSON 解析。
 - `credentials` — POSIX 下验证 `credentials.json` 是否为 `0600` 权限，缺失时标记为 `warn`（`GITHUB_TOKEN_MISSING`）。
-- `identity` — 句柄只读校验 `usage-computer.json`，并检查是否存在 `IDENTITY_MISMATCH` 或尚未初始化。
+- `identity` — 句柄只读校验 `usage-computer.json`，并检查是否存在 `IDENTITY_MISMATCH`（当前目标已按 Magpie 身份对齐且远端缓存中无旧 `fallbackDeviceId` 时不会误报）或尚未初始化。
 - `magpie_gateway` — 校验回环网关地址解析（`MAGPIE_ADDR` / 只读 `settings.json`）。
 - `local_ledger` — 校验 `local-months/*.json` 月度台账完整性。
 - `remote_cache` — 检查已缓存远端设备快照状态与完整性。

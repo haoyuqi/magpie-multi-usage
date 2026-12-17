@@ -103,7 +103,7 @@ export function buildConfigScopeKey(config, apiBaseUrl) {
  * Resolve the relay API base without throwing on invalid env overrides so
  * read-only config/status views fall back to the default scope format.
  */
-function safeResolveRelayApiBaseUrl(env, explicitBaseUrl) {
+export function safeResolveRelayApiBaseUrl(env, explicitBaseUrl) {
   try {
     return resolveGitHubApiBaseUrl(env, explicitBaseUrl);
   } catch {
@@ -672,6 +672,7 @@ export function createSyncEngine({
         removedMonths,
       });
 
+      const pushIso = new Date(now()).toISOString();
       await updateState((prev) => ({
         ...prev,
         scopeTargetMap: {
@@ -692,7 +693,8 @@ export function createSyncEngine({
             lastCommitSha: published.commitSha,
           },
         },
-        lastPushAt: new Date(now()).toISOString(),
+        lastPushAt: pushIso,
+        lastPushAttemptAt: pushIso,
         lastPushError: null,
       }));
 
@@ -1139,6 +1141,7 @@ export function createSyncEngine({
         },
       },
       lastPullAt: attemptIso,
+      lastPullAttemptAt: attemptIso,
       lastPullError: hadFailure ? "One or more remote devices failed to refresh." : null,
       pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
     }));
@@ -1390,6 +1393,7 @@ export function createSyncEngine({
         autoSyncIntervalMin: config.autoSyncIntervalMin,
         lastLocalSyncAt: state.lastLocalSyncAt || null,
         lastPushAt: state.lastPushAt || null,
+        lastPushAttemptAt: state.lastPushAttemptAt || null,
         lastPushError: state.lastPushError || null,
         lastPullAt: state.lastPullAt || null,
         lastPullAttemptAt: state.lastPullAttemptAt || null,

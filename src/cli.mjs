@@ -46,9 +46,11 @@ import {
   resolveGatewayBaseUrl,
 } from "./magpie-client.mjs";
 import {
+  buildConfigScopeKey,
   createSyncEngine,
   getAutoPullDecision,
   resolveEffectiveDeviceIdentity,
+  safeResolveRelayApiBaseUrl,
 } from "./sync-engine.mjs";
 import { formatLogPreviewLine } from "./ui/view-model.mjs";
 import { PLUGIN_VERSION } from "./version.mjs";
@@ -548,6 +550,44 @@ async function inspectLockArtifacts(
   return issues;
 }
 
+function getCachedRemoteDevicesMap(state, activeTargetKey) {
+  return activeTargetKey ? state?.remoteTargets?.[activeTargetKey]?.devices || null : null;
+}
+
+/**
+ * Detect whether a persisted fallbackDeviceId still poses a split-identity risk
+ * against the active Magpie ID. Once the active target has already pushed under
+ * the active ID and the fallback ID is absent from remote devices, the stale
+ * fallback field alone is no longer an active split.
+ */
+function hasFallbackIdentitySplit({
+  identity,
+  fallbackId,
+  pushedRecord,
+  remoteDevicesMap,
+  remoteDeviceIds,
+}) {
+  if (!identity?.deviceId || identity.source !== "magpie") {
+    return false;
+  }
+  const normalizedFallback = typeof fallbackId === "string" ? fallbackId.trim().toLowerCase() : "";
+  if (!DEVICE_ID_PATTERN.test(normalizedFallback) || normalizedFallback === identity.deviceId) {
+    return false;
+  }
+  const resolvedSelfId = identity.resolvedDeviceId ?? identity.deviceId;
+  const pushedAligned = Boolean(pushedRecord?.deviceId && pushedRecord.deviceId === resolvedSelfId);
+  if (!pushedAligned) {
+    return true;
+  }
+  if (remoteDevicesMap && Object.prototype.hasOwnProperty.call(remoteDevicesMap, normalizedFallback)) {
+    return true;
+  }
+  if (remoteDeviceIds && remoteDeviceIds.has(normalizedFallback)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Execute the CLI entrypoint with injectable stdio, env, clock, and HTTP dependencies.
  */
@@ -685,13 +725,23 @@ export async function runCli(argv, deps = {}) {
         : null;
       const fallbackId = inspected.state.fallbackDeviceId || null;
       const resolvedSelfId = inspected.identity.resolvedDeviceId ?? inspected.identity.deviceId;
+      const remoteDevicesMap = getCachedRemoteDevicesMap(inspected.state, inspected.activeTargetKey);
+      const remoteDeviceIds = Array.isArray(inspected.remoteDevices)
+        ? new Set(inspected.remoteDevices.map((d) => d?.deviceId).filter(Boolean))
+        : null;
       const identityMismatch = Boolean(
         inspected.identity.pinned
         || (
           inspected.identity.deviceId
           && (
-            (inspected.identity.source === "magpie" && fallbackId && fallbackId !== inspected.identity.deviceId)
-            || (pushedRecord?.deviceId && pushedRecord.deviceId !== resolvedSelfId)
+            (pushedRecord?.deviceId && pushedRecord.deviceId !== resolvedSelfId)
+            || hasFallbackIdentitySplit({
+              identity: inspected.identity,
+              fallbackId,
+              pushedRecord,
+              remoteDevicesMap,
+              remoteDeviceIds,
+            })
           )
         ),
       );
@@ -1116,33 +1166,6 @@ export async function runCli(argv, deps = {}) {
           ? inspected.state.pushedTargets?.[inspected.activeTargetKey] || null
           : null;
 
-        if (inspected.identity.pinned) {
-          findings.push({
-            kind: "identity_mismatch",
-            oldDeviceId: inspected.identity.deviceId,
-            newDeviceId: inspected.identity.resolvedDeviceId,
-            fallbackWasPushed: pushedRecord?.deviceId === inspected.identity.deviceId,
-            pushedDeviceId: pushedRecord?.deviceId || null,
-            pinned: true,
-            message: "Publishing remains pinned to the prior target device ID because active local identity changed.",
-          });
-        } else if (
-          selfId
-          && (
-            (inspected.identity.source === "magpie" && fallbackId && fallbackId !== selfId)
-            || (pushedRecord?.deviceId && pushedRecord.deviceId !== selfId)
-          )
-        ) {
-          findings.push({
-            kind: "identity_mismatch",
-            oldDeviceId: fallbackId || pushedRecord?.deviceId,
-            newDeviceId: selfId,
-            fallbackWasPushed: pushedRecord?.deviceId === fallbackId,
-            pushedDeviceId: pushedRecord?.deviceId || null,
-            message: "Active Magpie device identity differs from persisted fallback or last pushed device identity.",
-          });
-        }
-
         const deviceSnapshots = [
           ...inspected.remoteDevices.map((d) => ({ deviceId: d.deviceId, displayName: d.displayName, months: d.months || [] })),
         ];
@@ -1150,6 +1173,7 @@ export async function runCli(argv, deps = {}) {
           deviceSnapshots.unshift({ deviceId: selfId, displayName: inspected.identity.displayName, months: inspected.localSnapshots });
         }
 
+        const fetchedRemoteIds = [];
         if (flags.fetch && inspected.config.repo) {
           const cred = await loadGitHubToken(resolvedDataDir, { env });
           secrets.push(cred.token);
@@ -1175,6 +1199,7 @@ export async function runCli(argv, deps = {}) {
           } else {
             remoteListing = await store.listDeviceIds();
           }
+          fetchedRemoteIds.push(...remoteListing.deviceIds);
           const pinnedRef = isGitCommitSha(remoteListing.headCommitSha) ? remoteListing.headCommitSha : undefined;
           for (const remoteId of remoteListing.deviceIds) {
             if (remoteId === selfId || deviceSnapshots.some((d) => d.deviceId === remoteId)) {
@@ -1210,6 +1235,44 @@ export async function runCli(argv, deps = {}) {
               months,
             });
           }
+        }
+
+        const remoteDevicesMap = getCachedRemoteDevicesMap(inspected.state, inspected.activeTargetKey);
+        const remoteDeviceIds = new Set([
+          ...inspected.remoteDevices.map((d) => d?.deviceId).filter(Boolean),
+          ...fetchedRemoteIds,
+        ]);
+        if (inspected.identity.pinned) {
+          findings.push({
+            kind: "identity_mismatch",
+            oldDeviceId: inspected.identity.deviceId,
+            newDeviceId: inspected.identity.resolvedDeviceId,
+            fallbackWasPushed: pushedRecord?.deviceId === inspected.identity.deviceId,
+            pushedDeviceId: pushedRecord?.deviceId || null,
+            pinned: true,
+            message: "Publishing remains pinned to the prior target device ID because active local identity changed.",
+          });
+        } else if (
+          selfId
+          && (
+            (pushedRecord?.deviceId && pushedRecord.deviceId !== selfId)
+            || hasFallbackIdentitySplit({
+              identity: inspected.identity,
+              fallbackId,
+              pushedRecord,
+              remoteDevicesMap,
+              remoteDeviceIds,
+            })
+          )
+        ) {
+          findings.push({
+            kind: "identity_mismatch",
+            oldDeviceId: fallbackId || pushedRecord?.deviceId,
+            newDeviceId: selfId,
+            fallbackWasPushed: pushedRecord?.deviceId === fallbackId,
+            pushedDeviceId: pushedRecord?.deviceId || null,
+            message: "Active Magpie device identity differs from persisted fallback or last pushed device identity.",
+          });
         }
 
         for (let i = 0; i < deviceSnapshots.length; i += 1) {
@@ -1509,8 +1572,17 @@ export async function runCli(argv, deps = {}) {
           identity.deviceId
           && pushedEntries.some((entry) => DEVICE_ID_PATTERN.test(String(entry?.deviceId || "")) && entry.deviceId !== identity.deviceId),
         );
+        const scopeKey = cfg ? buildConfigScopeKey(cfg, safeResolveRelayApiBaseUrl(env)) : null;
+        const activeTargetKey = scopeKey ? (stateRead.value?.scopeTargetMap?.[scopeKey] || null) : null;
+        const activePushedRecord = activeTargetKey ? (stateRead.value?.pushedTargets?.[activeTargetKey] || null) : null;
+        const activeRemoteDevicesMap = getCachedRemoteDevicesMap(stateRead.value, activeTargetKey);
         const mismatch = pushedMismatch
-          || (identity.source === "magpie" && DEVICE_ID_PATTERN.test(String(fallbackId || "")) && fallbackId !== identity.deviceId);
+          || hasFallbackIdentitySplit({
+            identity,
+            fallbackId,
+            pushedRecord: activePushedRecord,
+            remoteDevicesMap: activeRemoteDevicesMap,
+          });
         checks.push({
           name: "identity",
           status: !identity.deviceId || mismatch ? "warn" : "ok",
