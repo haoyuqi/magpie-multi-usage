@@ -3142,6 +3142,424 @@ describe("relay API base resolution (MAGPIE_MULTI_USAGE_GITHUB_API_BASE)", () =>
       }
     });
   });
+
+  it("short-circuits unchanged authoritative pulls, self-heals corrupt cache, and validates targetKey", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, { repo: "owner/short-pull", pushEnabled: false });
+      await saveGitHubToken(dataDir, "github_pat_short_pull_token_123");
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/short-pull": { id: 501, private: true } },
+      });
+      const peerB = "2222222222222222";
+      seedRemoteDevice(fakeGitHub, "owner/short-pull", {
+        deviceId: peerB,
+        displayName: "Peer B",
+        revision: 1,
+        rows: [
+          {
+            id: "pb_1",
+            t: "2026-11-28T01:00:00Z",
+            agent: "codex",
+            provider: "openai",
+            model: "gpt-5",
+            in: 200,
+            out: 50,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.02,
+            status: 200,
+          },
+        ],
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+      try {
+        let clock = Date.parse("2026-12-06T00:00:00Z");
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => clock,
+        });
+
+        // 1. Cold pull walks tree and stores lastHeadCommitSha + refEtag.
+        const cold = await engine.pullRemote();
+        assert.equal(cold.ok, true);
+        assert.equal(Boolean(cold.unchanged), false);
+
+        const stateFile = getConfigPaths(dataDir).stateFile;
+        const stateAfterCold = JSON.parse(await fs.readFile(stateFile, "utf8"));
+        const targetKey = Object.values(stateAfterCold.scopeTargetMap)[0];
+        const savedTarget = stateAfterCold.remoteTargets[targetKey];
+        assert.ok(savedTarget.lastHeadCommitSha);
+        assert.ok(savedTarget.refEtag);
+
+        // 2. Warm unchanged pull short-circuits after verifyPrivateRepo + git/ref 304.
+        fakeGitHub.operations.length = 0;
+        clock += 60_000;
+        const warm = await engine.pullRemote();
+        assert.equal(warm.ok, true);
+        assert.equal(warm.skipped, false);
+        assert.equal(warm.unchanged, true);
+        assert.deepEqual(warm.prunedDevices, []);
+        assert.equal(warm.devices[peerB].ok, true);
+        assert.equal(warm.devices[peerB].status, "ok");
+        assert.equal(warm.devices[peerB].notModified, true);
+        assert.deepEqual(
+          fakeGitHub.operations.map((op) => op.path),
+          [
+            "/repos/owner/short-pull",
+            "/repos/owner/short-pull/git/ref/heads/main",
+          ],
+        );
+
+        // 3. Missing/corrupt local generation forces full pull and self-heals instead of short-circuiting.
+        const peerDir = path.join(getConfigPaths(dataDir).remoteCacheDir, targetKey, peerB);
+        const ptr = JSON.parse(await fs.readFile(path.join(peerDir, "current.json"), "utf8"));
+        await fs.unlink(path.join(peerDir, "generations", ptr.generation, "2026-11.json"));
+
+        fakeGitHub.operations.length = 0;
+        clock += 60_000;
+        const healed = await engine.pullRemote();
+        assert.equal(healed.ok, true);
+        assert.equal(Boolean(healed.unchanged), false);
+        assert.deepEqual(healed.devices[peerB].downloadedMonths, ["2026-11"]);
+        assert.ok(fakeGitHub.operations.some((op) => op.path.endsWith("/2026-11.json")));
+
+        // 4. Changing repoId invalidates knownTargetKey even if a store replies unchanged: true.
+        fakeGitHub.repoStates.get("owner/short-pull").id = 999999;
+        clock += 60_000;
+        const newTargetPull = await engine.pullRemote();
+        assert.equal(newTargetPull.ok, true);
+        assert.equal(Boolean(newTargetPull.unchanged), false);
+        const stateAfterNewTarget = JSON.parse(await fs.readFile(stateFile, "utf8"));
+        assert.notEqual(Object.values(stateAfterNewTarget.scopeTargetMap)[0], targetKey);
+
+        // 5. Defensive non-short-circuit guards: non-object devices, self ID in devices, non-ok status, unsafe cache dir.
+        const activeTargetKey = Object.values(stateAfterNewTarget.scopeTargetMap)[0];
+        const saveTarget = async (mutator) => {
+          const cur = JSON.parse(await fs.readFile(stateFile, "utf8"));
+          mutator(cur.remoteTargets[activeTargetKey]);
+          await fs.writeFile(stateFile, JSON.stringify(cur), { mode: 0o600 });
+        };
+
+        await saveTarget((t) => { t.devices = null; });
+        assert.equal(Boolean((await engine.pullRemote()).unchanged), false);
+
+        await saveTarget((t) => { t.devices["1111111111111111"] = { status: "ok" }; });
+        assert.equal(Boolean((await engine.pullRemote()).unchanged), false);
+
+        await saveTarget((t) => { t.devices[peerB].status = "stale"; });
+        assert.equal(Boolean((await engine.pullRemote()).unchanged), false);
+
+        // Symlinked device cache dir triggers verifyTrustedAncestors throw in canShortCircuitRemotePull.
+        const activePeerDir = path.join(getConfigPaths(dataDir).remoteCacheDir, activeTargetKey, peerB);
+        const movedPeerDir = path.join(dir, "moved-peer-cache");
+        await fs.rename(activePeerDir, movedPeerDir);
+        await fs.symlink(movedPeerDir, activePeerDir, process.platform === "win32" ? "junction" : "dir");
+        try {
+          const unsafeRes = await engine.pullRemote();
+          assert.equal(unsafeRes.ok, false);
+          assert.equal(unsafeRes.devices[peerB].status, "stale");
+        } finally {
+          await fs.unlink(activePeerDir);
+          await fs.rename(movedPeerDir, activePeerDir);
+        }
+      } finally {
+        await fakeGitHub.close();
+      }
+    });
+  });
+
+  it("logs automatic unchanged pulls at debug and changed/manual/pruned/failed pulls at info with updatedDevices", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, { repo: "owner/log-pull", pushEnabled: false, autoSyncIntervalMin: 3 });
+      await saveGitHubToken(dataDir, "github_pat_log_pull_token_123");
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/log-pull": { id: 601, private: true } },
+      });
+      const peerB = "2222222222222222";
+      seedRemoteDevice(fakeGitHub, "owner/log-pull", {
+        deviceId: peerB,
+        displayName: "Peer B",
+        revision: 1,
+        rows: [
+          {
+            id: "lp_1",
+            t: "2026-11-28T01:00:00Z",
+            agent: "codex",
+            provider: "openai",
+            model: "gpt-5",
+            in: 100,
+            out: 20,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.01,
+            status: 200,
+          },
+        ],
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      const events = [];
+      const mockLogger = {
+        log: (level, event, meta) => events.push({ level, event, meta }),
+        debug: (event, meta) => events.push({ level: "debug", event, meta }),
+        info: (event, meta) => events.push({ level: "info", event, meta }),
+        warn: (event, meta) => events.push({ level: "warn", event, meta }),
+        error: (event, meta) => events.push({ level: "error", event, meta }),
+      };
+
+      try {
+        let clock = Date.parse("2026-12-06T00:00:00Z");
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => clock,
+          logger: mockLogger,
+        });
+
+        // 1. Automatic initial pull downloads 1 device -> info with updatedDevices: 1.
+        await engine.pullRemote({ automatic: true });
+        assert.deepEqual(events.at(-1), {
+          level: "info",
+          event: "pull.completed",
+          meta: {
+            automatic: true,
+            devicesOk: 1,
+            devicesFailed: 0,
+            updatedDevices: 1,
+            durationMs: events.at(-1).meta.durationMs,
+          },
+        });
+
+        // 2. Automatic unchanged pull (HEAD short-circuit) -> debug with updatedDevices: 0.
+        await engine.pullRemote({ automatic: true });
+        assert.deepEqual(events.at(-1), {
+          level: "debug",
+          event: "pull.completed",
+          meta: {
+            automatic: true,
+            devicesOk: 1,
+            devicesFailed: 0,
+            updatedDevices: 0,
+            durationMs: events.at(-1).meta.durationMs,
+          },
+        });
+
+        // 3. Manual unchanged pull -> info with updatedDevices: 0.
+        await engine.pullRemote({ automatic: false });
+        assert.equal(events.at(-1).level, "info");
+        assert.equal(events.at(-1).meta.automatic, false);
+        assert.equal(events.at(-1).meta.updatedDevices, 0);
+
+        // 4. Automatic pull with new data -> info with updatedDevices: 1.
+        seedRemoteDevice(fakeGitHub, "owner/log-pull", {
+          deviceId: peerB,
+          displayName: "Peer B",
+          revision: 2,
+          rows: [
+            {
+              id: "lp_2",
+              t: "2026-11-28T02:00:00Z",
+              agent: "codex",
+              provider: "openai",
+              model: "gpt-5",
+              in: 200,
+              out: 40,
+              cache_read: 0,
+              cache_write: 0,
+              cost: 0.02,
+              status: 200,
+            },
+          ],
+        });
+        await engine.pullRemote({ automatic: true });
+        assert.equal(events.at(-1).level, "info");
+        assert.equal(events.at(-1).meta.updatedDevices, 1);
+
+        // 5. Automatic pull that prunes a deleted device -> info even though updatedDevices === 0.
+        fakeGitHub.deletePrefix("owner/log-pull", `devices/${peerB}`);
+        await engine.pullRemote({ automatic: true });
+        assert.equal(events.at(-1).level, "info");
+        assert.equal(events.at(-1).meta.updatedDevices, 0);
+        assert.equal(events.at(-1).meta.devicesOk, 0);
+      } finally {
+        await fakeGitHub.close();
+      }
+
+      // 6. Stub store returning 200 OK manifests without 304: unchanged manifest logs at debug,
+      // while displayName/revision change logs at info with updatedDevices: 1.
+      const stubDataDir = path.join(dir, "stub-data");
+      await saveConfig(stubDataDir, { repo: "owner/stub-log", pushEnabled: false });
+      await saveGitHubToken(stubDataDir, "github_pat_stub_log_123");
+      const stubEvents = [];
+      let manifestRev = 1;
+      let manifestName = "Node 1";
+      const stubEngine = createSyncEngine({
+        dataDir: stubDataDir,
+        magpieConfigDir: magpieDir,
+        logger: {
+          log: (level, event, meta) => stubEvents.push({ level, event, meta }),
+          debug: (event, meta) => stubEvents.push({ level: "debug", event, meta }),
+          info: (event, meta) => stubEvents.push({ level: "info", event, meta }),
+          warn: (event, meta) => stubEvents.push({ level: "warn", event, meta }),
+          error: (event, meta) => stubEvents.push({ level: "error", event, meta }),
+        },
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: [peerB], target }),
+          fetchDeviceManifest: async () => ({
+            status: "ok",
+            manifest: {
+              schemaVersion: 1,
+              deviceId: peerB,
+              displayName: manifestName,
+              revision: manifestRev,
+              months: {},
+            },
+            etag: null,
+          }),
+        })),
+      });
+
+      await stubEngine.pullRemote({ automatic: true });
+      assert.equal(stubEvents.at(-1).level, "info");
+      assert.equal(stubEvents.at(-1).meta.updatedDevices, 1);
+
+      await stubEngine.pullRemote({ automatic: true });
+      assert.equal(stubEvents.at(-1).level, "debug");
+      assert.equal(stubEvents.at(-1).meta.updatedDevices, 0);
+
+      manifestName = "Node 1 Renamed";
+      await stubEngine.pullRemote({ automatic: true });
+      assert.equal(stubEvents.at(-1).level, "info");
+      assert.equal(stubEvents.at(-1).meta.updatedDevices, 1);
+
+      manifestRev = 2;
+      await stubEngine.pullRemote({ automatic: true });
+      assert.equal(stubEvents.at(-1).level, "info");
+      assert.equal(stubEvents.at(-1).meta.updatedDevices, 1);
+
+      // Automatic pull with a device failure also logs at info.
+      const failEvents = [];
+      const failEngine = createSyncEngine({
+        dataDir: stubDataDir,
+        magpieConfigDir: magpieDir,
+        logger: {
+          log: (level, event, meta) => failEvents.push({ level, event, meta }),
+          debug: (event, meta) => failEvents.push({ level: "debug", event, meta }),
+          info: (event, meta) => failEvents.push({ level: "info", event, meta }),
+          warn: (event, meta) => failEvents.push({ level: "warn", event, meta }),
+          error: (event, meta) => failEvents.push({ level: "error", event, meta }),
+        },
+        storeFactory: createStubStoreFactory((target) => ({
+          listDeviceIds: async () => ({ deviceIds: [peerB], target }),
+          fetchDeviceManifest: async () => {
+            throw new Error("boom");
+          },
+        })),
+      });
+      await failEngine.pullRemote({ automatic: true });
+      const pullCompletedFail = failEvents.find((e) => e.event === "pull.completed");
+      assert.equal(pullCompletedFail.level, "info");
+      assert.equal(pullCompletedFail.meta.devicesFailed, 1);
+      assert.equal(pullCompletedFail.meta.updatedDevices, 0);
+    });
+  });
+
+  it("stamps pullActivityByScope with pull start time so slow pulls fire at 180s instead of drifting to 210s", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await saveConfig(dataDir, { repo: "owner/drift-repo", autoSyncIntervalMin: 3, pushEnabled: false });
+      await saveGitHubToken(dataDir, "github_pat_drift_token_123");
+
+      const t0 = Date.parse("2026-12-06T00:00:00.000Z");
+      let clock = t0;
+      let listCalls = 0;
+      let shouldFail = false;
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        now: () => clock,
+        storeFactory: createStubStoreFactory((target) => ({
+          listAuthoritativeDeviceIds: async () => {
+            listCalls += 1;
+            // Simulate a ~2 second GitHub API round-trip.
+            clock += 2_000;
+            if (shouldFail) {
+              throw new Error("Transient listing failure");
+            }
+            return {
+              authoritative: true,
+              emptyRepo: false,
+              headCommitSha: "e".repeat(40),
+              deviceIds: [],
+              target,
+            };
+          },
+        })),
+      });
+
+      // Initialize scheduled baseline at t0.
+      await engine.runScheduledSync();
+      assert.equal(listCalls, 0);
+
+      // Tick at t0 + 180s: pull #1 starts at t0 + 180s and finishes at t0 + 182s.
+      clock = t0 + 180_000;
+      await engine.runScheduledSync();
+      assert.equal(listCalls, 1);
+
+      const stateFile = getConfigPaths(dataDir).stateFile;
+      const scope = buildConfigScopeKey({ repo: "owner/drift-repo" });
+      const stateAfterPull1 = JSON.parse(await fs.readFile(stateFile, "utf8"));
+      assert.equal(stateAfterPull1.pullActivityByScope[scope], new Date(t0 + 180_000).toISOString());
+      assert.equal(stateAfterPull1.lastPullAt, new Date(t0 + 182_000).toISOString());
+
+      // Tick at t0 + 360s (180s after pull #1 started, only 178s after pull #1 finished):
+      // pull #2 MUST fire on the 180s tick rather than skipping until 210s!
+      clock = t0 + 360_000;
+      shouldFail = true;
+      await engine.runScheduledSync();
+      assert.equal(listCalls, 2);
+
+      // Even on failure after 2s, pullActivityByScope records pull #2 start time (360s).
+      const stateAfterFail = JSON.parse(await fs.readFile(stateFile, "utf8"));
+      assert.equal(stateAfterFail.pullActivityByScope[scope], new Date(t0 + 360_000).toISOString());
+      assert.equal(stateAfterFail.lastPullAttemptAt, new Date(t0 + 362_000).toISOString());
+
+      // Tick at t0 + 540s (180s after pull #2 started) fires pull #3.
+      shouldFail = false;
+      clock = t0 + 540_000;
+      await engine.runScheduledSync();
+      assert.equal(listCalls, 3);
+    });
+  });
 });
 
 async function seedRelayConfig(dataDir, token = "github_pat_stub_token_1234") {

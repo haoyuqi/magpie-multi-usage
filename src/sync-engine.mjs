@@ -863,9 +863,16 @@ export function createSyncEngine({
         // Non-fatal cleanup error.
       }
 
+      const updated = !hasValidCommittedCache
+        || downloadedMonths.length > 0
+        || previousMeta?.status !== "ok"
+        || manifest.revision !== committed.manifest.revision
+        || manifest.displayName !== committed.manifest.displayName;
+
       return {
         deviceId,
         ok: true,
+        updated,
         downloadedMonths,
         meta: {
           displayName: manifest.displayName || deviceId,
@@ -905,6 +912,32 @@ export function createSyncEngine({
     }
   }
 
+  async function canShortCircuitRemotePull({ targetKey, targetRecord, selfDeviceId }) {
+    if (!targetKey || targetRecord?.authoritative !== true || !isGitCommitSha(targetRecord.lastHeadCommitSha)) {
+      return false;
+    }
+    if (!targetRecord.devices || typeof targetRecord.devices !== "object") {
+      return false;
+    }
+    try {
+      const targetCacheDir = assertContainedPath(paths.remoteCacheDir, path.join(paths.remoteCacheDir, targetKey));
+      await verifyTrustedAncestors(targetCacheDir);
+      for (const [deviceId, meta] of Object.entries(targetRecord.devices)) {
+        if (!DEVICE_ID_PATTERN.test(deviceId) || deviceId === selfDeviceId || meta?.status !== "ok") {
+          return false;
+        }
+        const deviceDir = assertContainedPath(targetCacheDir, path.join(targetCacheDir, deviceId));
+        const committed = await readCommittedDeviceGeneration(deviceDir);
+        if (committed.status !== "ok") {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function runPullRemote({ automatic = false, ifStale = false } = {}) {
     await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
@@ -927,12 +960,17 @@ export function createSyncEngine({
       return { ok: true, skipped: true, reason: "manual_sync", devices: {} };
     }
     const activityScope = buildPullActivityScope(config, env, apiBaseUrl);
+    let pullStartedIso = null;
     if (ifStale) {
       const state = await readStateStrict(paths.stateFile);
-      const decision = getAutoPullDecision({ config, state, env, apiBaseUrl, nowMs: now() });
+      const startNowMs = now();
+      const decision = getAutoPullDecision({ config, state, env, apiBaseUrl, nowMs: startNowMs });
       if (!decision.due) {
         return { ok: true, skipped: true, reason: decision.reason, devices: {} };
       }
+      pullStartedIso = new Date(startNowMs).toISOString();
+    } else if (automatic) {
+      pullStartedIso = new Date(now()).toISOString();
     }
     // Relay validation precedes identity resolution: identity falls back to
     // state.json for a persistent device id, and a corrupt state file there
@@ -950,7 +988,7 @@ export function createSyncEngine({
           ...prev,
           lastPullAttemptAt: attemptIso,
           lastPullError: safeMessage,
-          pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
+          pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: pullStartedIso || attemptIso },
         }));
       } catch (stateError) {
         // A failed state write must not mask the typed relay failure.
@@ -983,6 +1021,18 @@ export function createSyncEngine({
     });
     const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
     const state = await readStateStrict(paths.stateFile);
+    const knownTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+    const knownTargetRecord = knownTargetKey ? (state.remoteTargets?.[knownTargetKey] || null) : null;
+    const knownEffectiveIdentity = resolvePinnedPublishIdentity(
+      identity,
+      knownTargetKey ? state.pushedTargets?.[knownTargetKey] : null,
+    );
+    const shortCircuitReady = typeof store.listAuthoritativeDeviceIds === "function"
+      && await canShortCircuitRemotePull({
+        targetKey: knownTargetKey,
+        targetRecord: knownTargetRecord,
+        selfDeviceId: knownEffectiveIdentity.deviceId,
+      });
 
     let verifiedTarget;
     let listed;
@@ -990,8 +1040,19 @@ export function createSyncEngine({
     try {
       if (typeof store.listAuthoritativeDeviceIds === "function") {
         try {
-          listed = await store.listAuthoritativeDeviceIds();
+          listed = await store.listAuthoritativeDeviceIds(
+            shortCircuitReady
+              ? {
+                  knownHeadCommitSha: knownTargetRecord.lastHeadCommitSha,
+                  refEtag: knownTargetRecord.refEtag,
+                }
+              : {},
+          );
           authoritative = listed.authoritative === true;
+          if (listed.unchanged === true && buildTargetKey(listed.target, relayApiBaseUrl) !== knownTargetKey) {
+            listed = await store.listAuthoritativeDeviceIds({ verified: listed.target });
+            authoritative = listed.authoritative === true;
+          }
         } catch (treeErr) {
           if (treeErr?.code !== "GITHUB_TREE_TRUNCATED") {
             throw treeErr;
@@ -1009,7 +1070,6 @@ export function createSyncEngine({
     } catch (error) {
       const safeMessage = sanitizeErrorForUi(error, token);
       const attemptIso = new Date(now()).toISOString();
-      const knownTargetKey = state.scopeTargetMap?.[scopeKey] || null;
       const previousRemote = knownTargetKey ? (state.remoteTargets?.[knownTargetKey]?.devices || {}) : {};
       const updated = {};
       for (const [id, meta] of Object.entries(previousRemote)) {
@@ -1035,7 +1095,7 @@ export function createSyncEngine({
           : {}),
         lastPullAttemptAt: attemptIso,
         lastPullError: safeMessage,
-        pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
+        pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: pullStartedIso || attemptIso },
       }));
       activeLogger.error(
         "pull.failed",
@@ -1050,13 +1110,69 @@ export function createSyncEngine({
       };
     }
 
+    const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
+    if (listed.unchanged === true) {
+      const perDeviceOutcome = {};
+      let devicesOk = 0;
+      for (const [deviceId, meta] of Object.entries(knownTargetRecord.devices)) {
+        perDeviceOutcome[deviceId] = {
+          ok: true,
+          status: meta.status,
+          error: null,
+          downloadedMonths: [],
+          notModified: true,
+        };
+        devicesOk += 1;
+      }
+      const attemptIso = new Date(now()).toISOString();
+      await updateState((prev) => ({
+        ...prev,
+        scopeTargetMap: {
+          ...(prev.scopeTargetMap || {}),
+          [scopeKey]: targetKey,
+        },
+        remoteTargets: {
+          ...(prev.remoteTargets || {}),
+          [targetKey]: {
+            ...(prev.remoteTargets?.[targetKey] || {}),
+            repo: verifiedTarget.repo,
+            repoId: verifiedTarget.repoId,
+            branch: verifiedTarget.branch,
+            prefix: verifiedTarget.prefix,
+            authoritative: true,
+            lastHeadCommitSha: listed.headCommitSha,
+            refEtag: listed.refEtag ?? knownTargetRecord.refEtag,
+          },
+        },
+        lastPullAt: attemptIso,
+        lastPullAttemptAt: attemptIso,
+        lastPullError: null,
+        pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: pullStartedIso || attemptIso },
+      }));
+
+      activeLogger.log(automatic ? "debug" : "info", "pull.completed", {
+        automatic: Boolean(automatic),
+        devicesOk,
+        devicesFailed: 0,
+        updatedDevices: 0,
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
+
+      return {
+        ok: true,
+        skipped: false,
+        unchanged: true,
+        devices: perDeviceOutcome,
+        prunedDevices: [],
+      };
+    }
+
     // The authoritative listing already identified one commit. Pin every
     // manifest/month read to it so devices, manifests, and months cannot span
     // different commits, and only prune when such a commit was obtained.
     const pinnedRef = isGitCommitSha(listed.headCommitSha) ? listed.headCommitSha : undefined;
     const canPrune = authoritative && Boolean(pinnedRef);
 
-    const targetKey = buildTargetKey(verifiedTarget, relayApiBaseUrl);
     const effectiveIdentity = resolvePinnedPublishIdentity(identity, state.pushedTargets?.[targetKey]);
     const listedAllSet = new Set(listed.deviceIds);
     const deviceIds = listed.deviceIds.filter((id) => id !== effectiveIdentity.deviceId);
@@ -1081,6 +1197,7 @@ export function createSyncEngine({
     let hadFailure = false;
     let devicesOk = 0;
     let devicesFailed = 0;
+    let updatedDevices = 0;
 
     for (const entry of settled) {
       if (entry.status === "fulfilled") {
@@ -1106,6 +1223,9 @@ export function createSyncEngine({
           );
         } else {
           devicesOk += 1;
+          if (result.updated) {
+            updatedDevices += 1;
+          }
         }
       }
     }
@@ -1123,6 +1243,8 @@ export function createSyncEngine({
     }
 
     const attemptIso = new Date(now()).toISOString();
+    const saveHeadCommitSha = !hadFailure && canPrune ? listed.headCommitSha : null;
+    const saveRefEtag = !hadFailure && canPrune ? (listed.refEtag ?? null) : null;
     await updateState((prev) => ({
       ...prev,
       scopeTargetMap: {
@@ -1137,13 +1259,14 @@ export function createSyncEngine({
           branch: verifiedTarget.branch,
           prefix: verifiedTarget.prefix,
           ...(canPrune || prev.remoteTargets?.[targetKey]?.authoritative ? { authoritative: true } : {}),
+          ...(saveHeadCommitSha ? { lastHeadCommitSha: saveHeadCommitSha, refEtag: saveRefEtag } : {}),
           devices: nextRemoteDevices,
         },
       },
       lastPullAt: attemptIso,
       lastPullAttemptAt: attemptIso,
       lastPullError: hadFailure ? "One or more remote devices failed to refresh." : null,
-      pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
+      pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: pullStartedIso || attemptIso },
     }));
 
     for (const removedId of prunedDevices) {
@@ -1155,10 +1278,14 @@ export function createSyncEngine({
       }
     }
 
-    activeLogger.info("pull.completed", {
+    const pullLogLevel = !automatic || updatedDevices > 0 || prunedDevices.length > 0 || devicesFailed > 0
+      ? "info"
+      : "debug";
+    activeLogger.log(pullLogLevel, "pull.completed", {
       automatic: Boolean(automatic),
       devicesOk,
       devicesFailed,
+      updatedDevices,
       durationMs: Math.max(0, Date.now() - startMs),
     });
 

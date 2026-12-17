@@ -407,6 +407,19 @@ const benchmarks = [
     },
     teardown: (env) => env.close(),
   }),
+  bench("sync-pull-unchanged", async (env) => {
+    const res = await env.engine.pullRemote({ automatic: true });
+    if (!res?.ok) throw new Error(`unchanged pull failed: ${res?.error || "unknown"}`);
+  }, {
+    runs: HEAVY_RUNS,
+    setup: async () => {
+      const env = await createEnv();
+      const seed = await env.engine.pullRemote({ automatic: false });
+      if (!seed?.ok) throw new Error(`seed unchanged pull failed: ${seed?.error || "unknown"}`);
+      return env;
+    },
+    teardown: (env) => env.close(),
+  }),
   bench("sync-full-refresh", async (env) => {
     await expectOk(await env.api("POST", "/api/refresh", { range: "all", device: "all" }), "refresh");
   }, { runs: HEAVY_RUNS, setup: () => createEnv(), teardown: (env) => env.close() }),

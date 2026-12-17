@@ -520,6 +520,48 @@ describe("structured logger module", () => {
     assert.equal(validTruncated.truncated, true);
     assert.deepEqual(validTruncated.meta, { source: "magpie", deviceId: "invalid_id" });
 
+    // pull.completed accepts both info and debug levels, optional updatedDevices on legacy lines,
+    // and rejects negative updatedDevices when present.
+    const legacyPullLine = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "info",
+      pid: 42,
+      component: "sync",
+      event: "pull.completed",
+      msg: "old",
+      meta: { automatic: true, devicesOk: 2, devicesFailed: 0, durationMs: 120 },
+    }));
+    assert.equal(legacyPullLine.level, "info");
+    assert.deepEqual(legacyPullLine.meta, { automatic: true, devicesOk: 2, devicesFailed: 0, durationMs: 120 });
+
+    const debugPullLine = parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "debug",
+      pid: 42,
+      component: "sync",
+      event: "pull.completed",
+      msg: "new",
+      meta: { automatic: true, devicesOk: 2, devicesFailed: 0, updatedDevices: 0, durationMs: 15 },
+    }));
+    assert.equal(debugPullLine.level, "debug");
+    assert.deepEqual(debugPullLine.meta, {
+      automatic: true,
+      devicesOk: 2,
+      devicesFailed: 0,
+      updatedDevices: 0,
+      durationMs: 15,
+    });
+
+    assert.equal(parseAndValidateLogEntry(JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      level: "debug",
+      pid: 42,
+      component: "sync",
+      event: "pull.completed",
+      msg: "bad",
+      meta: { automatic: true, devicesOk: 2, devicesFailed: 0, updatedDevices: -1, durationMs: 15 },
+    })), null);
+
     for (const badLine of [
       "",
       "{not-json",

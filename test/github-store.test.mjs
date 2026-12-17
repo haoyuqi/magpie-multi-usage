@@ -1451,4 +1451,130 @@ describe("github-store failpoint matrix", () => {
       await fake.close();
     }
   });
+
+  it("short-circuits listAuthoritativeDeviceIds on 304 and matching headCommitSha while preserving private-repo gate", async () => {
+    const fake = createFakeGitHubServer({
+      expectedToken: TOKEN,
+      repos: {
+        "owner/short-circuit": { private: true, defaultBranch: "main" },
+      },
+    });
+    fake.seedFile("owner/short-circuit", "devices/aaaaaaaaaaaaaaaa/manifest.json", { schemaVersion: 1 });
+
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/short-circuit", token: TOKEN, apiBaseUrl });
+      const initial = await store.listAuthoritativeDeviceIds();
+      assert.equal(initial.authoritative, true);
+      assert.equal(initial.unchanged, false);
+      assert.equal(initial.emptyRepo, false);
+      assert.equal(isGitCommitSha(initial.headCommitSha), true);
+      assert.equal(typeof initial.refEtag, "string");
+      assert.ok(initial.refEtag.length > 0);
+      assert.deepEqual(initial.deviceIds, ["aaaaaaaaaaaaaaaa"]);
+
+      // 304 Not Modified via refEtag + knownHeadCommitSha skips commit and tree fetches.
+      fake.operations.length = 0;
+      const hit304 = await store.listAuthoritativeDeviceIds({
+        knownHeadCommitSha: initial.headCommitSha,
+        refEtag: initial.refEtag,
+      });
+      assert.equal(hit304.authoritative, true);
+      assert.equal(hit304.unchanged, true);
+      assert.equal(hit304.emptyRepo, false);
+      assert.equal(hit304.headCommitSha, initial.headCommitSha);
+      assert.equal(hit304.refEtag, initial.refEtag);
+      assert.equal(hit304.deviceIds, null);
+      assert.deepEqual(
+        fake.operations.map((op) => op.path),
+        [
+          "/repos/owner/short-circuit",
+          "/repos/owner/short-circuit/git/ref/heads/main",
+        ],
+      );
+
+      // 200 OK with same headCommitSha (no refEtag) also short-circuits before commit/tree fetches.
+      fake.operations.length = 0;
+      const hitSameSha = await store.listAuthoritativeDeviceIds({
+        knownHeadCommitSha: initial.headCommitSha,
+      });
+      assert.equal(hitSameSha.authoritative, true);
+      assert.equal(hitSameSha.unchanged, true);
+      assert.equal(hitSameSha.headCommitSha, initial.headCommitSha);
+      assert.equal(hitSameSha.refEtag, initial.refEtag);
+      assert.equal(hitSameSha.deviceIds, null);
+      assert.deepEqual(
+        fake.operations.map((op) => op.path),
+        [
+          "/repos/owner/short-circuit",
+          "/repos/owner/short-circuit/git/ref/heads/main",
+        ],
+      );
+
+      // Invalid knownHeadCommitSha must never short-circuit or send If-None-Match.
+      fake.operations.length = 0;
+      const invalidKnown = await store.listAuthoritativeDeviceIds({
+        knownHeadCommitSha: "not-a-sha",
+        refEtag: initial.refEtag,
+      });
+      assert.equal(invalidKnown.unchanged, false);
+      assert.deepEqual(invalidKnown.deviceIds, ["aaaaaaaaaaaaaaaa"]);
+
+      // Advancing HEAD invalidates the old ETag and walks the updated tree.
+      fake.seedFile("owner/short-circuit", "devices/bbbbbbbbbbbbbbbb/manifest.json", { schemaVersion: 1 });
+      const advanced = await store.listAuthoritativeDeviceIds({
+        knownHeadCommitSha: initial.headCommitSha,
+        refEtag: initial.refEtag,
+      });
+      assert.equal(advanced.authoritative, true);
+      assert.equal(advanced.unchanged, false);
+      assert.notEqual(advanced.headCommitSha, initial.headCommitSha);
+      assert.notEqual(advanced.refEtag, initial.refEtag);
+      assert.deepEqual(advanced.deviceIds, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]);
+
+      // Strict private-repo gate must still fail closed before any ref check.
+      fake.repoStates.get("owner/short-circuit").private = false;
+      await assert.rejects(
+        () => store.listAuthoritativeDeviceIds({
+          knownHeadCommitSha: advanced.headCommitSha,
+          refEtag: advanced.refEtag,
+        }),
+        { code: "PUBLIC_REPO_REFUSED" },
+      );
+    } finally {
+      await fake.close();
+    }
+
+    // Scripted fallback coverage: 304 without ETag header preserves passed refEtag (or null),
+    // and 200 without ETag header returns refEtag: null.
+    const sha = "d".repeat(40);
+    let refReply = { status: 304 };
+    const scripted = createScriptedGitHub((op) => {
+      if (op.path === "/repos/owner/scripted") {
+        return { status: 200, body: repoMetadata() };
+      }
+      if (op.path === "/repos/owner/scripted/git/ref/heads/main") {
+        return refReply;
+      }
+      return { status: 404, body: {} };
+    });
+    const scriptedBase = await scripted.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/scripted", token: TOKEN, apiBaseUrl: scriptedBase });
+      const withPassedEtag = await store.listAuthoritativeDeviceIds({ knownHeadCommitSha: sha, refEtag: '"kept"' });
+      assert.equal(withPassedEtag.unchanged, true);
+      assert.equal(withPassedEtag.refEtag, '"kept"');
+
+      const withoutPassedEtag = await store.listAuthoritativeDeviceIds({ knownHeadCommitSha: sha });
+      assert.equal(withoutPassedEtag.unchanged, true);
+      assert.equal(withoutPassedEtag.refEtag, null);
+
+      refReply = { status: 200, body: { object: { sha } } };
+      const okNoEtag = await store.listAuthoritativeDeviceIds({ knownHeadCommitSha: sha });
+      assert.equal(okNoEtag.unchanged, true);
+      assert.equal(okNoEtag.refEtag, null);
+    } finally {
+      await scripted.close();
+    }
+  });
 });
