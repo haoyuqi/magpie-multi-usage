@@ -76,11 +76,11 @@ Expand **Logging** at the bottom of **Settings → General** to capture redacted
 | **GitHub Fine-grained PAT** | *(credentials)* | *(none)* | Paste a Fine-grained PAT to store it in `0600` `<dataDir>/credentials.json`. Leave blank to keep an already saved token. When configured, a masked hint (e.g., `gith...abcd`) is shown below the input; if supplied by `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, an env-var notice is shown instead. |
 | **Clear token** | *(action)* | — | Shown when a token is saved in `credentials.json`. Click **Clear token**, then **Save and sync** to delete `<dataDir>/credentials.json`. |
 | **Publish this machine's usage** | `pushEnabled` | `true` | Upload this machine's sanitized monthly snapshots to the relay repo. Uncheck for read-only viewer mode. |
-| **Auto-push cooldown (seconds)** | `pushIntervalSec` | `300` | In **Advanced options**. Limits publishes triggered by completed gateway requests to once every `30`–`86400` seconds, according to the configured value. |
+| **Auto-push cooldown (seconds)** | `pushIntervalSec` | `300` | In **Advanced options**. Limits automatic publishes (both gateway request-triggered and scheduled sync) to once every `30`–`86400` seconds, according to the configured value. |
 
 ### Scheduled sync
 
-With a configured repository and token, each scheduled cycle pulls other devices' usage and publishes this device's usage when **Publish this machine's usage** is enabled. The interval starts when the plugin service binds, which may happen when opening the plugin page, and continues while the service runs.
+With a configured repository and token, each scheduled cycle pulls other devices' usage and publishes this device's usage when **Publish this machine's usage** is enabled (subject to **Auto-push cooldown**, `pushIntervalSec`, shared with request-triggered pushes). The interval starts when the plugin service binds, which may happen when opening the plugin page, and continues while the service runs.
 
 Opening the dashboard renders cached data, refreshes local usage once, and then pulls in the background when the configured relay is due; that background pull does not read local usage again. Returning to a visible dashboard tab (subject to a 15-second resume cooldown) refreshes local usage and pulls in the same request. Pull freshness is tracked separately for each repository, branch, prefix, and API base. Dashboard pulls do not delay scheduled publishing. Switching date ranges or device tabs never triggers remote sync. **Manual** pauses scheduled sync, automatic boot/resume remote pulls, and request-triggered publishing. **Sync now** and **Save and sync** remain available.
 
@@ -120,7 +120,7 @@ CLI writes preserve this precedence by saving only the requested override and re
 | `prefix` | `"devices"` | Folder prefix inside the repository (`<prefix>/<device-id>/...`). |
 | `pushEnabled` | `true` | Publish this machine's sanitized snapshots to the relay repo. Set `false` for viewer-only mode. |
 | `autoSyncIntervalMin` | `3` | [Scheduled sync](#scheduled-sync) in minutes. Use `0` for Manual, or `3`, `15`, `30`, or `60`. |
-| `pushIntervalSec` | `300` | Minimum debounce interval in seconds (`30`–`86400`) between automatic hook-triggered pushes. |
+| `pushIntervalSec` | `300` | Minimum debounce interval in seconds (`30`–`86400`) between automatic pushes (both hook-triggered and scheduled). |
 | `filterForwarded` | `true` | Exclude cross-Magpie forwarded calls (`via !== ""`) to prevent double-counting. |
 | `logLevel` | `"off"` | Structured diagnostic log level (`off`, `error`, `warn`, `info`, or `debug`). Creates zero log files when `off`. |
 | `logMaxSizeMb` | `2` | Per-file log size cap in MiB before rotation (`1`, `2`, `5`, or `10`). |

@@ -1452,6 +1452,119 @@ describe("github-store failpoint matrix", () => {
     }
   });
 
+  it("reuses pre-verified target on attempt 0, creates blobs concurrently in deterministic tree order, and re-verifies on CAS retry", async () => {
+    let metaCalls = 0;
+    let patchCalls = 0;
+    let treeBody = null;
+    let inFlightBlobs = 0;
+    let maxConcurrentBlobs = 0;
+    const pendingBlobs = [];
+    const responders = publishResponders();
+
+    const fake = createScriptedGitHub(async (op) => {
+      if (op.method === "GET" && op.path === "/repos/owner/repo") {
+        metaCalls += 1;
+        return responders.meta;
+      }
+      if (op.method === "GET" && op.path.startsWith("/repos/owner/repo/git/ref/heads/")) {
+        return responders.ref;
+      }
+      if (op.method === "GET" && op.path.startsWith("/repos/owner/repo/git/commits/")) {
+        return responders.commit;
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/blobs") {
+        inFlightBlobs += 1;
+        maxConcurrentBlobs = Math.max(maxConcurrentBlobs, inFlightBlobs);
+        const decoded = JSON.parse(Buffer.from(JSON.parse(op.rawBody).content, "base64").toString("utf8"));
+        const name = decoded.month || "manifest";
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            const idx = pendingBlobs.findIndex((item) => item.name === name);
+            if (idx >= 0) {
+              pendingBlobs.splice(idx, 1);
+            }
+            resolve();
+          }, 30);
+          pendingBlobs.push({
+            name,
+            resolve: () => {
+              clearTimeout(timer);
+              resolve();
+            },
+          });
+          if (pendingBlobs.length === 3) {
+            // Resolve out of order: manifest first, then 2026-11, then 2026-10.
+            const order = ["manifest", "2026-11", "2026-10"];
+            for (const targetName of order) {
+              const idx = pendingBlobs.findIndex((item) => item.name === targetName);
+              if (idx >= 0) {
+                const [item] = pendingBlobs.splice(idx, 1);
+                item.resolve();
+              }
+            }
+          }
+        });
+        inFlightBlobs -= 1;
+        return { status: 201, body: { sha: `blob-${name}` } };
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/trees") {
+        treeBody = JSON.parse(op.rawBody);
+        return responders.tree;
+      }
+      if (op.method === "POST" && op.path === "/repos/owner/repo/git/commits") {
+        return responders.newCommit;
+      }
+      if (op.method === "PATCH" && op.path.startsWith("/repos/owner/repo/git/refs/heads/")) {
+        patchCalls += 1;
+        return patchCalls === 1
+          ? { status: 422, body: { message: "Update is not a fast forward" } }
+          : responders.patch;
+      }
+      return { status: 404, body: {} };
+    });
+    const apiBaseUrl = await fake.listen();
+    try {
+      const store = createGitHubRelayStore({ repo: "owner/repo", token: TOKEN, apiBaseUrl });
+      const verified = await store.verifyPrivateRepo({ requirePush: true });
+      metaCalls = 0;
+
+      const snapOct = validSnapshot("aaaaaaaaaaaaaaaa", "2026-10");
+      const snapNov = validSnapshot("aaaaaaaaaaaaaaaa", "2026-11");
+      const manifest = buildDeviceManifest({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        displayName: "Parallel",
+        snapshots: [snapOct, snapNov],
+      });
+
+      const published = await store.publishDevice({
+        deviceId: "aaaaaaaaaaaaaaaa",
+        manifest,
+        changedMonths: [
+          { month: "2026-11", snapshot: snapNov },
+          { month: "2026-10", snapshot: snapOct },
+        ],
+        removedMonths: ["2026-09"],
+        verified,
+      });
+
+      assert.equal(published.commitSha, "commit-sha");
+      assert.equal(maxConcurrentBlobs, 3, "blobs must upload concurrently");
+      assert.deepEqual(
+        treeBody.tree.map((entry) => ({ path: entry.path, sha: entry.sha })),
+        [
+          { path: "devices/aaaaaaaaaaaaaaaa/2026-10.json", sha: "blob-2026-10" },
+          { path: "devices/aaaaaaaaaaaaaaaa/2026-11.json", sha: "blob-2026-11" },
+          { path: "devices/aaaaaaaaaaaaaaaa/manifest.json", sha: "blob-manifest" },
+          { path: "devices/aaaaaaaaaaaaaaaa/2026-09.json", sha: null },
+        ],
+      );
+      // Attempt 0 skips initial verify (reuses `verified`) + runs pre-PATCH verify (1),
+      // Attempt 1 (CAS retry) runs initial verify (1) + pre-PATCH verify (1) = 3 total.
+      assert.equal(metaCalls, 3);
+    } finally {
+      await fake.close();
+    }
+  });
   it("short-circuits listAuthoritativeDeviceIds on 304 and matching headCommitSha while preserving private-repo gate", async () => {
     const fake = createFakeGitHubServer({
       expectedToken: TOKEN,

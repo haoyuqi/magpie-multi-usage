@@ -225,7 +225,7 @@ describe("sync-engine", () => {
         }),
       });
       const refresh = () => engine.refresh({ push: false, pull: false, pullIfStale: true });
-      await saveConfig(dataDir, { repo: "owner/first" });
+      await saveConfig(dataDir, { repo: "owner/first", pushIntervalSec: 180 });
       await engine.runScheduledSync();
       for (let cycle = 0; cycle < 3; cycle += 1) {
         clock += 180_000;
@@ -290,7 +290,7 @@ describe("sync-engine", () => {
 
       await engine.runScheduledSync();
       await saveConfig(dataDir, { repo: originalRepo, autoSyncIntervalMin: 15 });
-      for (minute of [4, 9, 14]) {
+      for (minute of [0, 5, 10]) {
         await engine.scheduleDebouncedPush();
         await engine.runScheduledSync();
       }
@@ -345,7 +345,7 @@ describe("sync-engine", () => {
     });
   });
 
-  it("honors a due upload when an overlapping gateway push is debounced", async () => {
+  it("enforces pushIntervalSec cooldown on scheduled pushes while keeping scheduled pulls on cadence", async () => {
     await withTempDir(async (dir) => {
       const repo = "owner/relay";
       const inFlight = Promise.withResolvers();
@@ -394,12 +394,16 @@ describe("sync-engine", () => {
         inFlight.resolve();
         assert.equal((await hook).reason, "debounced");
         await cycle;
-        assert.equal(attempts, 2, "the periodic upload bypasses the request cooldown");
+        assert.equal(attempts, 1, "the periodic upload respects pushIntervalSec cooldown");
       } finally {
         inFlight.resolve();
         await Promise.allSettled([hook, cycle]);
         fs.readFile = realRead;
       }
+
+      minute = 6;
+      await engine.runScheduledSync();
+      assert.equal(attempts, 2, "the periodic upload runs once pushIntervalSec has elapsed");
     });
   });
 
@@ -3886,6 +3890,194 @@ describe("legacy fallback auto-publish guard", () => {
       assert.equal(inspected.summary.sync.lastPushAttemptAt, successIso);
       assert.equal(inspected.summary.sync.lastPullAt, successIso);
       assert.equal(inspected.summary.sync.lastPullAttemptAt, successIso);
+    });
+  });
+
+  it("enforces pushIntervalSec on scheduled pushes, honors legacy fallback on schedule, and skips GitHub calls when up_to_date", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Cooldown Node" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, {
+        repo: "owner/cooldown-repo",
+        branch: "main",
+        pushEnabled: true,
+        autoSyncIntervalMin: 3,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_cooldown_123456");
+
+      let seq = 0;
+      const feedRows = [
+        {
+          id: "row_1",
+          seq: ++seq,
+          t: "2026-11-28T01:00:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 20,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.01,
+          status: 200,
+        },
+      ];
+      const magpieServer = http.createServer((req, res) => {
+        const url = new URL(req.url, "http://127.0.0.1");
+        const cursor = url.searchParams.get("cursor") || "start";
+        const offset = cursor === "start" ? 0 : Number(cursor.replace(/^c_/, "")) || 0;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          rows: feedRows.slice(offset),
+          deleted: [],
+          next_cursor: `c_${feedRows.length}`,
+          has_more: false,
+        }));
+      });
+      await new Promise((resolve) => magpieServer.listen(0, "127.0.0.1", resolve));
+      const gatewayBaseUrl = `http://127.0.0.1:${magpieServer.address().port}`;
+
+      const fakeGitHub = createFakeGitHubServer({
+        expectedToken: "github_pat_cooldown_123456",
+        repos: { "owner/cooldown-repo": { id: 777, private: true } },
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+
+      try {
+        let clock = Date.parse("2026-11-28T03:00:00Z");
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          gatewayBaseUrl,
+          apiBaseUrl,
+          timeZone: "UTC",
+          now: () => clock,
+          env: {},
+        });
+
+        // Seed initial scheduled baseline and perform first scheduled publish at +3m.
+        await engine.runScheduledSync();
+        clock += 180_000;
+        await engine.runScheduledSync();
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, 1);
+
+        // Add new usage row and advance 3m (180s < pushIntervalSec 300s): scheduled push must debounce.
+        feedRows.push({
+          id: "row_2",
+          seq: ++seq,
+          t: "2026-11-28T03:04:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 200,
+          out: 40,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.02,
+          status: 200,
+        });
+        clock += 180_000;
+        await engine.runScheduledSync();
+        assert.equal(
+          fakeGitHub.operations.filter((op) => op.method === "PATCH").length,
+          1,
+          "scheduled push at 180s must respect pushIntervalSec=300s",
+        );
+
+        // Explicit force push still bypasses pushIntervalSec immediately.
+        const forced = await engine.pushLocal({ force: true });
+        assert.equal(forced.pushed, true);
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, 2);
+
+        // Advance past pushIntervalSec (301s) with NO new local rows: up_to_date makes ZERO GitHub HTTP calls.
+        clock += 301_000;
+        const opsBeforeIdle = fakeGitHub.operations.length;
+        const idle = await engine.scheduleDebouncedPush();
+        assert.equal(idle.ok, true);
+        assert.equal(idle.pushed, false);
+        assert.equal(idle.reason, "up_to_date");
+        assert.equal(
+          fakeGitHub.operations.length,
+          opsBeforeIdle,
+          "idle up_to_date push must make zero GitHub API calls",
+        );
+
+        // Because the idle check at +301s did not push, a real request 10s later must NOT be debounced.
+        feedRows.push({
+          id: "row_3",
+          seq: ++seq,
+          t: "2026-11-28T03:11:10Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 50,
+          out: 10,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.005,
+          status: 200,
+        });
+        clock += 10_000;
+        const afterIdle = await engine.scheduleDebouncedPush();
+        assert.equal(afterIdle.pushed, true);
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, 3);
+
+        // Idle check with an invalid relay API base must still surface GITHUB_API_BASE_INVALID.
+        const badBaseEngine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          gatewayBaseUrl,
+          env: { [GITHUB_API_BASE_ENV]: "ftp://invalid-relay.example" },
+          timeZone: "UTC",
+          now: () => clock,
+        });
+        const badBasePush = await badBaseEngine.pushLocal({ force: true });
+        assert.equal(badBasePush.ok, false);
+        assert.equal(badBasePush.code, "GITHUB_API_BASE_INVALID");
+
+        // Scheduled push also respects unacknowledged legacy fallback storage.
+        await fs.writeFile(
+          path.join(dataDir, ".storage-ready"),
+          JSON.stringify({
+            version: 1,
+            committedAt: "2026-11-28T03:00:00Z",
+            legacyUnimported: { path: path.join(dir, "legacy"), code: "INSECURE_PATH" },
+            legacyAcknowledged: false,
+          }),
+          { mode: 0o600 },
+        );
+        feedRows.push({
+          id: "row_4",
+          seq: ++seq,
+          t: "2026-11-28T03:17:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 60,
+          out: 12,
+          cache_read: 0,
+          cache_write: 0,
+          cost: 0.006,
+          status: 200,
+        });
+        clock += 360_000;
+        await engine.runScheduledSync();
+        assert.equal(
+          fakeGitHub.operations.filter((op) => op.method === "PATCH").length,
+          3,
+          "scheduled push must pause while legacy fallback is unacknowledged",
+        );
+      } finally {
+        await fakeGitHub.close();
+        await new Promise((resolve) => magpieServer.close(resolve));
+      }
     });
   });
 });

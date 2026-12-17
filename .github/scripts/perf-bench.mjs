@@ -393,6 +393,17 @@ const benchmarks = [
   bench("sync-push", async (env) => {
     await expectOk(await env.api("POST", "/api/refresh", { range: "7d", device: "all", pull: false }), "push");
   }, { runs: HEAVY_RUNS, setup: () => createEnv(), teardown: (env) => env.close() }),
+  bench("sync-push-up-to-date", async (env) => {
+    await expectOk(await env.api("POST", "/api/refresh", { range: "7d", device: "all", pull: false }), "push up-to-date");
+  }, {
+    runs: HEAVY_RUNS,
+    setup: async () => {
+      const env = await createEnv();
+      await expectOk(await env.api("POST", "/api/refresh", { range: "7d", device: "all", pull: false }), "seed push");
+      return env;
+    },
+    teardown: (env) => env.close(),
+  }),
   bench("sync-pull-cold", async (env) => {
     await expectOk(await env.api("POST", "/api/refresh", { range: "7d", device: "all", ingest: false, push: false }), "pull");
   }, { runs: HEAVY_RUNS, setup: () => createEnv(), teardown: (env) => env.close() }),
