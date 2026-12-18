@@ -4442,6 +4442,22 @@ describe("UTC hourly cross-month publishing, upgrade backfill, and timezone aggr
           todayDay: "2026-12-17",
         });
         assert.equal(healedSummary.totals.totalTokens, 390);
+
+        // A legacy publisher drops hourly coverage without changing the daily digest.
+        seedRemoteDevice(fakeGitHub, "owner/remote-hours", {
+          deviceId: "2222222222222222",
+          displayName: "UTC Server",
+          revision: 3,
+          includeHours: false,
+          rows: remoteRows,
+        });
+        assert.equal((await engine.pullRemote()).ok, true);
+        const legacyToday = await engine.getSummary({
+          range: "today",
+          deviceFilter: "2222222222222222",
+          todayDay: "2026-12-17",
+        });
+        assert.equal(legacyToday.totals.totalTokens, 0);
       } finally {
         await fakeGitHub.close();
       }
