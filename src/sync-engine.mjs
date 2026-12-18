@@ -320,6 +320,10 @@ async function readCommittedDeviceGeneration(deviceCacheDir) {
         hoursSha256: actualHoursHash,
       });
     }
+    // Legacy manifests authenticate only days, even if an older cache retained hours.
+    if (!expectedHoursHash) {
+      delete monthRead.value.hours;
+    }
     return { ok: true, monthKey, snapshot: monthRead.value };
   }));
 
@@ -973,6 +977,11 @@ export function createSyncEngine({
           }
           snapshot = fetched.snapshot;
           downloadedMonths.push(monthKey);
+        }
+
+        if (!expectedHoursHash && snapshot.hours !== undefined) {
+          snapshot = { ...snapshot };
+          delete snapshot.hours;
         }
 
         const monthFile = assertContainedPath(stagingDir, path.join(stagingDir, `${monthKey}.json`));

@@ -138,7 +138,7 @@ magpie-multi-usage summary today --local-sync
 
 说明：
 - 默认时间范围为 `7d`，默认设备筛选为 `all`。
-- 各范围的 JSON 输出在 `summary.trend.points[].models` 中按模型 ID 提供 `{ name, totalTokens, calls, cost }`。「今日」使用本机小时明细，其他范围使用所选设备的日汇总。
+- 各范围的 JSON 输出在 `summary.trend.points[].models` 中按模型 ID 提供 `{ name, totalTokens, calls, cost }`。「今日」按查看端时区展示本机小时明细和通过校验的远端小时数据。旧版日汇总保留发布端日期，不计入小时柱状图。其他范围按日汇总。
 - 未加 `--local-sync` 时保持严格只读，绝不新建 `<dataDir>` 或 `state.json`。
 - 指定 `--local-sync` 且本机同步失败时返回退出码 `1`（并在 `--json` 错误响应的 `summary` 字段附上可用缓存摘要）。
 
