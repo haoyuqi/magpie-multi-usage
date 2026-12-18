@@ -60,6 +60,26 @@ function sanitizeErrorForUi(error, secretToken = "") {
 }
 
 /**
+ * Extract ingested and deleted row counts from syncLocalLedger() results
+ * while staying compatible with legacy added/deleted shapes.
+ */
+export function extractIngestCounts(result) {
+  return {
+    added: Number(result?.rowsIngested ?? result?.added ?? 0),
+    deleted: Number(result?.rowsDeleted ?? result?.deleted ?? 0),
+  };
+}
+
+function buildFailureLogMeta(error, fallbackCode, extra) {
+  return {
+    ...extra,
+    code: error?.code || fallbackCode,
+    ...(Number.isInteger(error?.status) ? { httpStatus: error.status } : {}),
+    ...(typeof error?.stage === "string" ? { stage: error.stage } : {}),
+  };
+}
+
+/**
  * Normalized relay API base for state scoping. Empty for the default public
  * GitHub API so existing state keeps its exact pre-override key format.
  */
@@ -416,8 +436,7 @@ export function createSyncEngine({
         lastSyncedAt: new Date(now()).toISOString(),
         lastError: null,
       };
-      const added = Number(result?.added || 0);
-      const deleted = Number(result?.deleted || 0);
+      const { added, deleted } = extractIngestCounts(result);
       log.log(added > 0 || deleted > 0 ? "info" : "debug", "ingest.completed", {
         added,
         deleted,
@@ -508,10 +527,10 @@ export function createSyncEngine({
         // A failed state write must not mask the typed relay failure.
         safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
       }
-      log.error("push.failed", {
-        code: error?.code || "PUSH_FAILED",
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
+      log.error(
+        "push.failed",
+        buildFailureLogMeta(error, "PUSH_FAILED", { durationMs: Math.max(0, Date.now() - startMs) }),
+      );
       return {
         ok: false,
         skipped: false,
@@ -566,10 +585,10 @@ export function createSyncEngine({
         lastPushAttemptAt: new Date(now()).toISOString(),
         lastPushError: safeMessage,
       }));
-      log.error("push.failed", {
-        code: error?.code || "PUSH_FAILED",
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
+      log.error(
+        "push.failed",
+        buildFailureLogMeta(error, "PUSH_FAILED", { durationMs: Math.max(0, Date.now() - startMs) }),
+      );
       return {
         ok: false,
         skipped: false,
@@ -700,10 +719,10 @@ export function createSyncEngine({
         lastPushAttemptAt: new Date(now()).toISOString(),
         lastPushError: safeMessage,
       }));
-      log.error("push.failed", {
-        code: error?.code || "PUSH_FAILED",
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
+      log.error(
+        "push.failed",
+        buildFailureLogMeta(error, "PUSH_FAILED", { durationMs: Math.max(0, Date.now() - startMs) }),
+      );
       return {
         ok: false,
         skipped: false,
@@ -872,6 +891,8 @@ export function createSyncEngine({
         ok: false,
         error: safeMessage,
         code: error?.code || "REMOTE_PULL_FAILED",
+        httpStatus: Number.isInteger(error?.status) ? error.status : null,
+        stage: typeof error?.stage === "string" ? error.stage : null,
         meta: {
           ...previousMeta,
           status: hasValidCommittedCache || (error?.code === "INSECURE_PATH" && previousMeta.lastSyncedAt) ? "stale" : "error",
@@ -933,10 +954,10 @@ export function createSyncEngine({
         // A failed state write must not mask the typed relay failure.
         safeMessage = `${safeMessage} (relay state update failed: ${sanitizeErrorForUi(stateError, token)})`;
       }
-      activeLogger.error("pull.failed", {
-        code: error?.code || "REMOTE_LIST_FAILED",
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
+      activeLogger.error(
+        "pull.failed",
+        buildFailureLogMeta(error, "REMOTE_LIST_FAILED", { durationMs: Math.max(0, Date.now() - startMs) }),
+      );
       return {
         ok: false,
         skipped: false,
@@ -1014,10 +1035,10 @@ export function createSyncEngine({
         lastPullError: safeMessage,
         pullActivityByScope: { ...prev.pullActivityByScope, [activityScope]: attemptIso },
       }));
-      activeLogger.error("pull.failed", {
-        code: error?.code || "REMOTE_LIST_FAILED",
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
+      activeLogger.error(
+        "pull.failed",
+        buildFailureLogMeta(error, "REMOTE_LIST_FAILED", { durationMs: Math.max(0, Date.now() - startMs) }),
+      );
       return {
         ok: false,
         skipped: false,
@@ -1073,10 +1094,14 @@ export function createSyncEngine({
         if (!result.ok) {
           hadFailure = true;
           devicesFailed += 1;
-          activeLogger.warn("pull.device_failed", {
-            deviceId: result.deviceId,
-            code: result.code || "REMOTE_PULL_FAILED",
-          });
+          activeLogger.warn(
+            "pull.device_failed",
+            buildFailureLogMeta(
+              { code: result.code, status: result.httpStatus, stage: result.stage },
+              "REMOTE_PULL_FAILED",
+              { deviceId: result.deviceId },
+            ),
+          );
         } else {
           devicesOk += 1;
         }
