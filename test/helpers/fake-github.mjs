@@ -60,10 +60,17 @@ export function createFakeGitHubServer({
     state.blobs.set(blobSha, text);
     const fileEntry = { text, sha: blobSha, etag };
     state.files.set(repoPath, fileEntry);
-    const currentBaseTree = state.trees.get(state.baseTreeSha);
-    if (currentBaseTree) {
-      currentBaseTree.set(repoPath, fileEntry);
-    }
+    const nextTree = new Map(state.files);
+    const newTreeSha = sha1(JSON.stringify(Array.from(nextTree.entries())));
+    state.trees.set(newTreeSha, nextTree);
+    const newCommitSha = sha1(`seed:${state.headSha}:${repoPath}:${blobSha}:${newTreeSha}`);
+    state.commits.set(newCommitSha, {
+      sha: newCommitSha,
+      tree: { sha: newTreeSha },
+      parents: state.commits.has(state.headSha) ? [{ sha: state.headSha }] : [],
+    });
+    state.headSha = newCommitSha;
+    state.baseTreeSha = newTreeSha;
     return { sha: blobSha, etag };
   }
 
@@ -211,6 +218,13 @@ export function createFakeGitHubServer({
       if (!state.branchExists || branch !== state.defaultBranch) {
         res.statusCode = 404;
         res.end(JSON.stringify({ message: "Reference not found" }));
+        return;
+      }
+      const refEtag = `"ref-${state.headSha}"`;
+      res.setHeader("ETag", refEtag);
+      if (req.headers["if-none-match"] && req.headers["if-none-match"] === refEtag) {
+        res.statusCode = 304;
+        res.end();
         return;
       }
       res.end(JSON.stringify({ ref: `refs/heads/${branch}`, object: { sha: state.headSha, type: "commit" } }));

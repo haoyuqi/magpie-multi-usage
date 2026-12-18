@@ -278,7 +278,11 @@ describe("end-to-end HTTP + sync + relay flow", () => {
         assert.equal(fakeGitHub.operations.filter((o) => o.method === "PATCH").length, patchesBefore);
         assert.equal(body2.summary.totals.totalTokens, body1.summary.totals.totalTokens);
 
-        // 6. Remote failure on Device B preserves cached totals and marks Device B stale.
+        // 6. Remote failure on Device B after a branch update preserves cached totals and marks Device B stale.
+        fakeGitHub.seedFile("owner/private-stats", `devices/${devBId}/manifest.json`, {
+          ...devBManifest,
+          revision: 2,
+        });
         fakeGitHub.repoStates.get("owner/private-stats").brokenPaths.set(
           `devices/${devBId}/manifest.json`,
           "error",

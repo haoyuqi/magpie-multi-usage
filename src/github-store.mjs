@@ -811,17 +811,33 @@ export function createGitHubRelayStore({
      * Authoritatively enumerate device directories under <prefix>/ by walking
      * ref -> commit -> prefix subtree without recursive tree truncation.
      */
-    async listAuthoritativeDeviceIds({ verified } = {}) {
+    async listAuthoritativeDeviceIds({ verified, knownHeadCommitSha = null, refEtag = null } = {}) {
       const target = verified || await verifyPrivateRepo({ requirePush: false });
       const repoApiBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
+      const validKnownSha = isGitCommitSha(knownHeadCommitSha);
+      const sendEtag = validKnownSha && typeof refEtag === "string" && refEtag ? refEtag : undefined;
       const refRes = await request("GET", `${repoApiBase}/git/ref/heads/${encodeRepoPath(target.branch)}`, {
+        etag: sendEtag,
         stage: "get_ref",
       });
+      if (refRes.status === 304 && validKnownSha) {
+        return {
+          authoritative: true,
+          unchanged: true,
+          emptyRepo: false,
+          headCommitSha: knownHeadCommitSha,
+          refEtag: refRes.headers?.get?.("etag") || refEtag || null,
+          deviceIds: null,
+          target,
+        };
+      }
       if (isEmptyRepoResponse(refRes.status, refRes.text)) {
         return {
           authoritative: false,
+          unchanged: false,
           emptyRepo: true,
           headCommitSha: null,
+          refEtag: null,
           deviceIds: [],
           target,
         };
@@ -834,12 +850,25 @@ export function createGitHubRelayStore({
         );
       }
 
+      const refResponseEtag = refRes.headers?.get?.("etag") || null;
       const refPayload = parseJsonResponseOrThrow(refRes, "git ref", "get_ref");
       const headCommitSha = refPayload?.object?.sha;
       if (typeof headCommitSha !== "string" || !headCommitSha) {
         throw new GitHubStoreError("GITHUB_INVALID_PAYLOAD", "Branch reference response is missing head SHA.", {
           stage: "get_ref",
         });
+      }
+
+      if (validKnownSha && headCommitSha === knownHeadCommitSha) {
+        return {
+          authoritative: true,
+          unchanged: true,
+          emptyRepo: false,
+          headCommitSha,
+          refEtag: refResponseEtag,
+          deviceIds: null,
+          target,
+        };
       }
 
       const commitPayload = await requestJsonOrThrow(
@@ -861,8 +890,10 @@ export function createGitHubRelayStore({
         if (!match) {
           return {
             authoritative: true,
+            unchanged: false,
             emptyRepo: false,
             headCommitSha,
+            refEtag: refResponseEtag,
             deviceIds: [],
             target,
           };
@@ -885,8 +916,10 @@ export function createGitHubRelayStore({
 
       return {
         authoritative: true,
+        unchanged: false,
         emptyRepo: false,
         headCommitSha,
+        refEtag: refResponseEtag,
         deviceIds,
         target,
       };

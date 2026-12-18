@@ -298,9 +298,10 @@ export const EVENT_SCHEMAS = Object.freeze({
   }),
   "pull.completed": Object.freeze({
     component: "sync",
-    level: "info",
+    levels: Object.freeze(["info", "debug"]),
     msg: "Completed remote pull cycle.",
-    meta: { automatic: "bool", devicesOk: "int", devicesFailed: "int", durationMs: "int" },
+    meta: { automatic: "bool", devicesOk: "int", devicesFailed: "int", updatedDevices: "int", durationMs: "int" },
+    optionalReadMeta: Object.freeze(["updatedDevices"]),
   }),
   "pull.device_failed": Object.freeze({
     component: "sync",
@@ -528,8 +529,9 @@ export function parseAndValidateLogEntry(rawLine, extraSecrets = []) {
   const meta = {};
   for (const [key, type] of Object.entries(schema.meta)) {
     const isOptional = Boolean(optional?.includes(key));
+    const isReadOptional = Boolean(schema.optionalReadMeta?.includes(key));
     if (!Object.hasOwn(rawMeta, key) || (isOptional && rawMeta[key] === null)) {
-      if (isOptional) {
+      if (isOptional || (!Object.hasOwn(rawMeta, key) && isReadOptional)) {
         continue;
       }
       return null;
