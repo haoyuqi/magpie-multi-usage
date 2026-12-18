@@ -30,6 +30,24 @@ export class GitHubStoreError extends Error {
 }
 
 const COMMIT_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const BLOB_UPLOAD_CONCURRENCY = 4;
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+
+  async function next() {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  }
+
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, () => next());
+  await Promise.all(runners);
+  return results;
+}
 
 /**
  * A full Git object SHA that can pin Contents API reads to one commit.
@@ -610,7 +628,7 @@ export function createGitHubRelayStore({
      * current branch head, re-verifies repo.private === true, and advances the
      * branch ref with force: false (CAS), retrying once on fast-forward conflict.
      */
-    async publishDevice({ deviceId, manifest, changedMonths = [], removedMonths = [] }) {
+    async publishDevice({ deviceId, manifest, changedMonths = [], removedMonths = [], verified: preverified = null }) {
       const repoApiBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
       const sortedMonths = [...changedMonths].sort((a, b) => a.month.localeCompare(b.month));
       const sortedRemoved = [...removedMonths].sort();
@@ -649,7 +667,9 @@ export function createGitHubRelayStore({
       });
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const verified = await verifyPrivateRepo({ requirePush: true });
+        // Reuse pre-verified repo metadata on attempt 0; CAS retries and the
+        // pre-PATCH guard below always re-verify directly against GitHub.
+        const verified = attempt === 0 && preverified ? preverified : await verifyPrivateRepo({ requirePush: true });
         const refPath = `${repoApiBase}/git/ref/heads/${encodeRepoPath(verified.branch)}`;
         let refRes = await request("GET", refPath, { stage: "get_ref" });
         if (isEmptyRepoResponse(refRes.status, refRes.text)) {
@@ -675,8 +695,7 @@ export function createGitHubRelayStore({
           });
         }
 
-        const treeEntries = [];
-        for (const file of filesToWrite) {
+        const blobEntries = await mapWithConcurrency(filesToWrite, BLOB_UPLOAD_CONCURRENCY, async (file) => {
           const blob = await requestJsonOrThrow("POST", `${repoApiBase}/git/blobs`, {
             body: {
               content: Buffer.from(file.text, "utf8").toString("base64"),
@@ -690,22 +709,23 @@ export function createGitHubRelayStore({
               stage: "create_blob",
             });
           }
-          treeEntries.push({
+          return {
             path: file.path,
             mode: "100644",
             type: "blob",
             sha: blob.sha,
-          });
-        }
+          };
+        });
 
-        for (const delPath of pathsToDelete) {
-          treeEntries.push({
+        const treeEntries = [
+          ...blobEntries,
+          ...pathsToDelete.map((delPath) => ({
             path: delPath,
             mode: "100644",
             type: "blob",
             sha: null,
-          });
-        }
+          })),
+        ];
 
         const tree = await requestJsonOrThrow("POST", `${repoApiBase}/git/trees`, {
           body: {

@@ -548,7 +548,6 @@ export function createSyncEngine({
     if (!force && lastDebouncedPushMs > 0 && currentMs - lastDebouncedPushMs < config.pushIntervalSec * 1000) {
       return { ok: true, skipped: true, reason: "debounced", writtenMonths: [] };
     }
-    lastDebouncedPushMs = currentMs;
 
     let identity;
     if (skipIngest) {
@@ -575,6 +574,101 @@ export function createSyncEngine({
       identity = ingested.identity;
     }
 
+    const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
+    const state = await readStateStrict(paths.stateFile);
+    const knownTargetKey = state.scopeTargetMap?.[scopeKey] || null;
+    const knownPushedRecord = knownTargetKey ? (state.pushedTargets?.[knownTargetKey] || null) : null;
+    const hasKnownTarget = Boolean(
+      knownTargetKey
+      && knownPushedRecord
+      && knownPushedRecord.repo === config.repo
+      && (!config.branch || knownPushedRecord.branch === config.branch)
+      && knownPushedRecord.prefix === config.prefix,
+    );
+
+    async function preparePublishPlan(pushedRecord) {
+      const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
+      const previousHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.months
+        ? pushedRecord.months
+        : {};
+      const previousRevision = pushedRecord?.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
+        ? pushedRecord.revision
+        : 0;
+      const nextRevision = previousRevision + 1;
+
+      const { snapshots } = await buildLocalSnapshots({
+        config,
+        identity: effectiveIdentity,
+        revision: nextRevision,
+      });
+      const manifest = buildDeviceManifest({
+        deviceId: effectiveIdentity.deviceId,
+        displayName: effectiveIdentity.displayName,
+        platform: process.platform,
+        pluginVersion,
+        revision: nextRevision,
+        updatedAt: new Date(now()).toISOString(),
+        snapshots,
+      });
+      const monthHashes = Object.fromEntries(
+        Object.entries(manifest.months).map(([month, { sha256 }]) => [month, sha256]),
+      );
+
+      const changedMonths = snapshots
+        .filter((snap) => previousHashes[snap.month] !== monthHashes[snap.month])
+        .map((snap) => ({ month: snap.month, snapshot: snap }));
+
+      const removedMonths = Object.keys(previousHashes).filter((m) => !Object.prototype.hasOwnProperty.call(monthHashes, m));
+      const displayNameChanged = pushedRecord ? pushedRecord.displayName !== effectiveIdentity.displayName : false;
+      const firstPublish = !pushedRecord || previousRevision === 0;
+      const upToDate = !firstPublish && changedMonths.length === 0 && removedMonths.length === 0 && !displayNameChanged;
+
+      return {
+        effectiveIdentity,
+        previousRevision,
+        nextRevision,
+        manifest,
+        monthHashes,
+        changedMonths,
+        removedMonths,
+        upToDate,
+      };
+    }
+
+    function returnUpToDate(plan) {
+      if (plan.effectiveIdentity.pinned) {
+        log.warn("identity.switched", {
+          previousDeviceId: plan.effectiveIdentity.deviceId,
+          nextDeviceId: plan.effectiveIdentity.resolvedDeviceId,
+        });
+      }
+      log.debug("push.completed", {
+        pushed: false,
+        reason: "up_to_date",
+        writtenMonths: 0,
+        revision: plan.previousRevision,
+        durationMs: Math.max(0, Date.now() - startMs),
+      });
+      return {
+        ok: true,
+        skipped: false,
+        pushed: false,
+        reason: "up_to_date",
+        deviceId: plan.effectiveIdentity.deviceId,
+        pinned: plan.effectiveIdentity.pinned,
+        writtenMonths: [],
+      };
+    }
+
+    let plan = hasKnownTarget ? await preparePublishPlan(knownPushedRecord) : null;
+    if (plan?.upToDate) {
+      return returnUpToDate(plan);
+    }
+
+    // Enter cooldown only once a remote verification/publish actually runs so
+    // idle up_to_date checks never debounce a real request seconds later.
+    lastDebouncedPushMs = currentMs;
+
     let verified;
     try {
       verified = await store.verifyPrivateRepo({ requirePush: true });
@@ -600,68 +694,19 @@ export function createSyncEngine({
     }
 
     const targetKey = buildTargetKey(verified, relayApiBaseUrl);
-    const scopeKey = buildConfigScopeKey(config, relayApiBaseUrl);
-    const state = await readStateStrict(paths.stateFile);
-    const pushedRecord = state.pushedTargets?.[targetKey] || null;
-    const effectiveIdentity = resolvePinnedPublishIdentity(identity, pushedRecord);
+    if (!plan || targetKey !== knownTargetKey) {
+      plan = await preparePublishPlan(state.pushedTargets?.[targetKey] || null);
+      if (plan.upToDate) {
+        return returnUpToDate(plan);
+      }
+    }
+
+    const { effectiveIdentity, nextRevision, manifest, monthHashes, changedMonths, removedMonths } = plan;
     if (effectiveIdentity.pinned) {
       log.warn("identity.switched", {
         previousDeviceId: effectiveIdentity.deviceId,
         nextDeviceId: effectiveIdentity.resolvedDeviceId,
       });
-    }
-
-    const previousHashes = pushedRecord?.deviceId === effectiveIdentity.deviceId && pushedRecord.months
-      ? pushedRecord.months
-      : {};
-    const previousRevision = pushedRecord?.deviceId === effectiveIdentity.deviceId && Number.isInteger(pushedRecord.revision)
-      ? pushedRecord.revision
-      : 0;
-    const nextRevision = previousRevision + 1;
-
-    const { snapshots } = await buildLocalSnapshots({
-      config,
-      identity: effectiveIdentity,
-      revision: nextRevision,
-    });
-    const manifest = buildDeviceManifest({
-      deviceId: effectiveIdentity.deviceId,
-      displayName: effectiveIdentity.displayName,
-      platform: process.platform,
-      pluginVersion,
-      revision: nextRevision,
-      updatedAt: new Date(now()).toISOString(),
-      snapshots,
-    });
-    const monthHashes = Object.fromEntries(
-      Object.entries(manifest.months).map(([month, { sha256 }]) => [month, sha256]),
-    );
-
-    const changedMonths = snapshots
-      .filter((snap) => previousHashes[snap.month] !== monthHashes[snap.month])
-      .map((snap) => ({ month: snap.month, snapshot: snap }));
-
-    const removedMonths = Object.keys(previousHashes).filter((m) => !Object.prototype.hasOwnProperty.call(monthHashes, m));
-    const displayNameChanged = pushedRecord ? pushedRecord.displayName !== effectiveIdentity.displayName : false;
-    const firstPublish = !pushedRecord || previousRevision === 0;
-
-    if (!firstPublish && changedMonths.length === 0 && removedMonths.length === 0 && !displayNameChanged) {
-      log.debug("push.completed", {
-        pushed: false,
-        reason: "up_to_date",
-        writtenMonths: 0,
-        revision: previousRevision,
-        durationMs: Math.max(0, Date.now() - startMs),
-      });
-      return {
-        ok: true,
-        skipped: false,
-        pushed: false,
-        reason: "up_to_date",
-        deviceId: effectiveIdentity.deviceId,
-        pinned: effectiveIdentity.pinned,
-        writtenMonths: [],
-      };
     }
 
     try {
@@ -670,6 +715,7 @@ export function createSyncEngine({
         manifest,
         changedMonths,
         removedMonths,
+        verified,
       });
 
       const pushIso = new Date(now()).toISOString();
@@ -1409,12 +1455,9 @@ export function createSyncEngine({
       }));
     }
     if (pushDue) {
-      lastScheduledPushMs = tickMs;
-      const options = { force: true, automatic: true };
-      operations.push(engine.pushLocal(options).then((result) => {
-        // A request-triggered push may still be checking its cooldown.
-        if (result.reason === "debounced") {
-          return engine.pushLocal(options);
+      operations.push(engine.pushLocal({ automatic: true }).then((result) => {
+        if (result?.reason !== "debounced") {
+          lastScheduledPushMs = tickMs;
         }
         return result;
       }));
