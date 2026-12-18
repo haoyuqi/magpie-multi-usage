@@ -3242,4 +3242,89 @@ describe("legacy fallback auto-publish guard", () => {
       assert.notEqual(autoAfterAck.reason, "legacy_fallback_unacknowledged");
     });
   });
+
+  it("updates lastPushAttemptAt and lastPullAttemptAt on successful syncs after an earlier failure", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Local" }),
+        { mode: 0o600 },
+      );
+      await saveConfig(dataDir, {
+        repo: "owner/stub-repo",
+        branch: "main",
+        prefix: "devices",
+        pushEnabled: true,
+        pushIntervalSec: 30,
+      });
+      await saveGitHubToken(dataDir, "github_pat_attempt_ts_test");
+
+      const target = { repo: "owner/stub-repo", repoId: 101, branch: "main", prefix: "devices" };
+      let clock = Date.parse("2026-12-01T00:00:00.000Z");
+      let shouldFailPush = true;
+      let shouldFailPull = true;
+
+      const engine = createSyncEngine({
+        dataDir,
+        magpieConfigDir: magpieDir,
+        now: () => clock,
+        storeFactory: createStubStoreFactory({
+          verifyPrivateRepo: async () => target,
+          publishDevice: async () => {
+            if (shouldFailPush) {
+              throw new Error("Transient push error");
+            }
+            return { commitSha: "b".repeat(40), publishedMonths: [] };
+          },
+          listAuthoritativeDeviceIds: async () => {
+            if (shouldFailPull) {
+              throw new Error("Transient pull error");
+            }
+            return { target, authoritative: true, headCommitSha: "a".repeat(40), deviceIds: [] };
+          },
+        }),
+      });
+
+      const failedPush = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(failedPush.ok, false);
+      const failedPull = await engine.pullRemote();
+      assert.equal(failedPull.ok, false);
+
+      const failIso = new Date(clock).toISOString();
+      const paths = getConfigPaths(dataDir);
+      let state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.equal(state.lastPushAttemptAt, failIso);
+      assert.equal(state.lastPullAttemptAt, failIso);
+      assert.equal(state.lastPushAt, undefined);
+      assert.equal(state.lastPullAt, undefined);
+
+      clock += 86_400_000;
+      shouldFailPush = false;
+      shouldFailPull = false;
+
+      const okPush = await engine.pushLocal({ force: true, skipIngest: true });
+      assert.equal(okPush.ok, true);
+      assert.equal(okPush.pushed, true);
+      const okPull = await engine.pullRemote();
+      assert.equal(okPull.ok, true);
+
+      const successIso = new Date(clock).toISOString();
+      state = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+      assert.equal(state.lastPushAt, successIso);
+      assert.equal(state.lastPushAttemptAt, successIso);
+      assert.equal(state.lastPushError, null);
+      assert.equal(state.lastPullAt, successIso);
+      assert.equal(state.lastPullAttemptAt, successIso);
+      assert.equal(state.lastPullError, null);
+
+      const inspected = await engine.inspectState({ persistFallback: false });
+      assert.equal(inspected.summary.sync.lastPushAt, successIso);
+      assert.equal(inspected.summary.sync.lastPushAttemptAt, successIso);
+      assert.equal(inspected.summary.sync.lastPullAt, successIso);
+      assert.equal(inspected.summary.sync.lastPullAttemptAt, successIso);
+    });
+  });
 });
