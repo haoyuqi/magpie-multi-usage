@@ -165,6 +165,12 @@ CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。�
 - **缓存命中率**：`cacheRead / (input + cacheRead + cacheWrite)`，与 Magpie 的 `Totals.HitRate()` 口径一致。
 - **转发去重**：默认排除 `via` 非空的转发请求（`filterForwarded: true`），避免多节点转发同一请求时重复统计。
 
+### 多端跨时区对齐
+
+- **UTC 小时分桶**：`schemaVersion: 1` 月度快照在保留 `days` 的同时，会附加按 UTC 小时（`YYYY-MM-DDTHH`）索引的 `hours` 映射及清单中的 `hoursSha256` 校验和，与 `0.5.7` 旧版保持兼容。升级后的首次同步会自动基于本地台账时间戳在单次提交中补全所有历史月份的 `hours`，不会修改磁盘上的 `local-months/*.json`。
+- **查看端时区投影**：汇总读取时，远端设备的 UTC `hours` 会投影到当前查看端的本地时区，从而使不同时区的设备（例如 `Etc/UTC` 无头服务器与 `Asia/Shanghai` 笔记本）对齐到同一本地日历日，并直接参与“今日”24 小时图表。尚未升级的旧版远端设备则自动回退到按天汇总（`dailyOnly`）。
+- **半小时及非整小时时区边界说明**：每个完整的 UTC 小时桶均按整点起始时刻（`YYYY-MM-DDTHH:00:00Z`）投影到本地日历日与小时槽位。在半小时或 45 分钟偏移时区（例如 `Asia/Kolkata`、`Australia/Lord_Howe`、`Pacific/Chatham`）以及非整小时夏令时切换边界附近，同一 UTC 小时后半段产生的请求会随该 UTC 小时整点一起归入对应的本地时间槽位。
+
 ## 5. 无头 `magpie serve` 配置
 
 在没有桌面界面的服务器上，既可直接通过[无头命令行（CLI）](cli.zh-CN.md)配置与同步，也可手动设置 `magpie plugin options` 与凭据：

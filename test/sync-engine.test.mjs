@@ -28,7 +28,7 @@ async function withTempDir(fn) {
   }
 }
 
-function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revision = 1 }) {
+function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revision = 1, includeHours = true }) {
   const byMonth = new Map();
   for (const row of rows) {
     const normalized = normalizeFeedRow(row, { timeZone: "UTC" });
@@ -45,6 +45,7 @@ function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revis
       rows: monthRows,
       revision,
       updatedAt: "2026-11-28T00:00:00.000Z",
+      includeHours,
     });
     snapshots.push(snapshot);
     fakeGitHub.seedFile(repo, `devices/${deviceId}/${month}.json`, snapshot);
@@ -742,6 +743,7 @@ describe("sync-engine", () => {
         deviceId: "2222222222222222",
         displayName: "Remote Node",
         revision: 1,
+        includeHours: false,
         rows: [
           {
             id: "remote_today",
@@ -4186,6 +4188,262 @@ describe("legacy fallback auto-publish guard", () => {
       } finally {
         await fakeGitHub.close();
         await new Promise((resolve) => magpieServer.close(resolve));
+      }
+    });
+  });
+});
+
+describe("UTC hourly cross-month publishing, upgrade backfill, and timezone aggregation", () => {
+  it("builds cross-month UTC snapshots without mutating local-months and auto-backfills historical months on upgrade", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await fs.writeFile(
+        path.join(magpieDir, "usage-computer.json"),
+        JSON.stringify({ id: "1111111111111111", name: "Shanghai Laptop" }),
+        "utf8",
+      );
+      await saveConfig(dataDir, {
+        repo: "owner/utc-sync",
+        pushEnabled: true,
+        pushIntervalSec: 300,
+      });
+      await saveGitHubToken(dataDir, "github_pat_utc_sync_1234");
+
+      // Row at 2026-11-30T17:00:00Z on Asia/Shanghai (+08:00) lives in local-months/2026-12.json,
+      // while a historical October row lives in local-months/2026-10.json.
+      const rowOct = normalizeFeedRow({
+        id: "hist_oct",
+        t: "2026-10-15T10:00:00Z",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        in: 100,
+        out: 20,
+        cost: 0.02,
+        status: 200,
+      }, { timeZone: "Asia/Shanghai" });
+      const rowDecBoundary = normalizeFeedRow({
+        id: "dec_boundary",
+        t: "2026-11-30T17:00:00Z",
+        agent: "codex",
+        provider: "openai",
+        model: "gpt-5",
+        in: 200,
+        out: 40,
+        cost: 0.04,
+        status: 200,
+      }, { timeZone: "Asia/Shanghai" });
+      assert.equal(rowDecBoundary.day, "2026-12-01");
+      assert.equal(rowDecBoundary.month, "2026-12");
+
+      const paths = getConfigPaths(dataDir);
+      await fs.mkdir(paths.localMonthsDir, { recursive: true });
+      const octLedgerText = JSON.stringify({ schemaVersion: 1, month: "2026-10", rows: { [rowOct.id]: rowOct } });
+      const decLedgerText = JSON.stringify({ schemaVersion: 1, month: "2026-12", rows: { [rowDecBoundary.id]: rowDecBoundary } });
+      await fs.writeFile(path.join(paths.localMonthsDir, "2026-10.json"), octLedgerText, "utf8");
+      await fs.writeFile(path.join(paths.localMonthsDir, "2026-12.json"), decLedgerText, "utf8");
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/utc-sync": { id: 777, private: true } },
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "Asia/Shanghai",
+          now: () => Date.parse("2026-12-01T02:00:00Z"),
+          env: {},
+        });
+
+        // Simulate pre-upgrade state where 2026-10 was pushed without monthHoursHashes (0.5.7 state).
+        const { sha256: octSha } = buildMonthlySnapshot({
+          deviceId: "1111111111111111",
+          month: "2026-10",
+          rows: [rowOct],
+          includeHours: false,
+        });
+        const { sha256: decSha } = buildMonthlySnapshot({
+          deviceId: "1111111111111111",
+          month: "2026-12",
+          rows: [rowDecBoundary],
+          includeHours: false,
+        });
+        const targetScopeRes = await engine.pushLocal({ force: true, skipIngest: true });
+        assert.equal(targetScopeRes.ok, true);
+        assert.equal(targetScopeRes.pushed, true);
+        assert.deepEqual(targetScopeRes.writtenMonths, ["2026-10", "2026-11", "2026-12"]);
+
+        // Local ledger files on disk must remain untouched!
+        assert.equal(await fs.readFile(path.join(paths.localMonthsDir, "2026-10.json"), "utf8"), octLedgerText);
+        assert.equal(await fs.readFile(path.join(paths.localMonthsDir, "2026-12.json"), "utf8"), decLedgerText);
+
+        // Read-only inspectState() and getSummary({ range: "all" }) omit `hours` on local snapshots.
+        const inspected = await engine.inspectState({ range: "all", persistFallback: false });
+        assert.equal(inspected.localSnapshots.length, 2);
+        assert.equal(inspected.localSnapshots.every((s) => s.hours === undefined), true);
+        const allSummary = await engine.getSummary({ range: "all", todayDay: "2026-12-01" });
+        assert.equal(allSummary.totals.totalTokens, 360);
+
+        // Verify pushed manifest & cross-month snapshots on relay.
+        const stateAfterFirst = JSON.parse(await fs.readFile(paths.stateFile, "utf8"));
+        const [targetKey, pushedTarget] = Object.entries(stateAfterFirst.pushedTargets)[0];
+        assert.equal(pushedTarget.months["2026-10"], octSha);
+        assert.equal(pushedTarget.months["2026-12"], decSha);
+        assert.match(pushedTarget.monthHoursHashes["2026-10"], /^[0-9a-f]{64}$/);
+        assert.match(pushedTarget.monthHoursHashes["2026-11"], /^[0-9a-f]{64}$/);
+        assert.match(pushedTarget.monthHoursHashes["2026-12"], /^[0-9a-f]{64}$/);
+
+        const files = fakeGitHub.repoStates.get("owner/utc-sync").files;
+        const novSnap = JSON.parse(files.get("devices/1111111111111111/2026-11.json").text);
+        const decSnap = JSON.parse(files.get("devices/1111111111111111/2026-12.json").text);
+        assert.deepEqual(Object.keys(novSnap.days), []);
+        assert.deepEqual(Object.keys(novSnap.hours), ["2026-11-30T17"]);
+        assert.deepEqual(Object.keys(decSnap.days), ["2026-12-01"]);
+        assert.deepEqual(Object.keys(decSnap.hours), []);
+
+        // Second push is immediately up_to_date.
+        const secondPush = await engine.pushLocal({ force: true, skipIngest: true });
+        assert.equal(secondPush.pushed, false);
+        assert.equal(secondPush.reason, "up_to_date");
+
+        // Now explicitly simulate upgrading from 0.5.7 state: wipe monthHoursHashes from pushedTargets
+        // and strip hours on remote, then push -> must auto-backfill all months in 1 atomic commit!
+        const patchesBeforeBackfill = fakeGitHub.operations.filter((op) => op.method === "PATCH").length;
+        delete stateAfterFirst.pushedTargets[targetKey].monthHoursHashes;
+        await fs.writeFile(paths.stateFile, JSON.stringify(stateAfterFirst, null, 2), "utf8");
+        const backfillPush = await engine.pushLocal({ force: true, skipIngest: true });
+        assert.equal(backfillPush.ok, true);
+        assert.equal(backfillPush.pushed, true);
+        assert.deepEqual(backfillPush.writtenMonths, ["2026-10", "2026-11", "2026-12"]);
+        assert.equal(fakeGitHub.operations.filter((op) => op.method === "PATCH").length, patchesBeforeBackfill + 1);
+      } finally {
+        await fakeGitHub.close();
+      }
+    });
+  });
+
+  it("re-downloads cached months when remote gains hoursSha256, self-heals tampered cached hours, and renders remote Today hourly bars", async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = path.join(dir, "plugin-data");
+      const magpieDir = path.join(dir, "magpie");
+      await fs.mkdir(magpieDir, { recursive: true });
+      await saveConfig(dataDir, {
+        repo: "owner/remote-hours",
+        pushEnabled: false,
+      });
+      await saveGitHubToken(dataDir, "github_pat_remote_hours_1234");
+
+      const fakeGitHub = createFakeGitHubServer({
+        repos: { "owner/remote-hours": { id: 888, private: true } },
+      });
+
+      const remoteRows = [
+        {
+          id: "r_utc_17",
+          t: "2026-12-16T17:15:00Z",
+          agent: "claude",
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          in: 100,
+          out: 50,
+          cost: 0.02,
+          status: 200,
+        },
+        {
+          id: "r_utc_18",
+          t: "2026-12-16T18:30:00Z",
+          agent: "codex",
+          provider: "openai",
+          model: "gpt-5",
+          in: 200,
+          out: 40,
+          cost: 0.04,
+          status: 200,
+        },
+      ];
+      // 1. Remote starts as legacy v1 (without hours).
+      seedRemoteDevice(fakeGitHub, "owner/remote-hours", {
+        deviceId: "2222222222222222",
+        displayName: "UTC Server",
+        revision: 1,
+        includeHours: false,
+        rows: remoteRows,
+      });
+      const apiBaseUrl = await fakeGitHub.listen();
+      try {
+        const engine = createSyncEngine({
+          dataDir,
+          magpieConfigDir: magpieDir,
+          apiBaseUrl,
+          timeZone: "Asia/Shanghai",
+          now: () => Date.parse("2026-12-17T03:00:00Z"),
+          env: {},
+        });
+
+        const firstPull = await engine.pullRemote();
+        assert.equal(firstPull.ok, true);
+        assert.deepEqual(firstPull.devices["2222222222222222"].downloadedMonths, ["2026-12"]);
+
+        // 2. Remote upgrades and publishes hours (days sha256 unchanged, hoursSha256 added).
+        seedRemoteDevice(fakeGitHub, "owner/remote-hours", {
+          deviceId: "2222222222222222",
+          displayName: "UTC Server",
+          revision: 2,
+          includeHours: true,
+          rows: remoteRows,
+        });
+        const upgradePull = await engine.pullRemote();
+        assert.equal(upgradePull.ok, true);
+        assert.deepEqual(
+          upgradePull.devices["2222222222222222"].downloadedMonths,
+          ["2026-12"],
+          "cached legacy month must be re-downloaded once manifest adds hoursSha256",
+        );
+
+        const state = JSON.parse(await fs.readFile(getConfigPaths(dataDir).stateFile, "utf8"));
+        const remoteMeta = Object.values(state.remoteTargets)[0].devices["2222222222222222"];
+        assert.match(remoteMeta.monthHoursHashes["2026-12"], /^[0-9a-f]{64}$/);
+
+        // Remote-only selection under Today in Asia/Shanghai renders 24 hourly bars (01:00 and 02:00).
+        const remoteOnlyToday = await engine.getSummary({
+          range: "today",
+          deviceFilter: "2222222222222222",
+          todayDay: "2026-12-17",
+        });
+        assert.equal(remoteOnlyToday.totals.totalTokens, 390);
+        assert.equal(remoteOnlyToday.trend.bucket, "hour");
+        assert.equal(remoteOnlyToday.trend.availability, "ok");
+        assert.equal(remoteOnlyToday.trend.points.length, 24);
+        assert.equal(remoteOnlyToday.trend.dailyOnly, null);
+        assert.equal(remoteOnlyToday.trend.points[1].totalTokens, 150);
+        assert.equal(remoteOnlyToday.trend.points[2].totalTokens, 240);
+
+        // 3. Tamper with committed cache hours on disk -> next pull detects corruption and self-heals!
+        const remoteRoot = getConfigPaths(dataDir).remoteCacheDir;
+        const targetDirs = await fs.readdir(remoteRoot);
+        const devDir = path.join(remoteRoot, targetDirs[0], "2222222222222222");
+        const pointer = JSON.parse(await fs.readFile(path.join(devDir, "current.json"), "utf8"));
+        const cachedMonthFile = path.join(devDir, "generations", pointer.generation, "2026-12.json");
+        const cachedJson = JSON.parse(await fs.readFile(cachedMonthFile, "utf8"));
+        cachedJson.hours["2026-12-16T17"].input = 999999;
+        await fs.writeFile(cachedMonthFile, JSON.stringify(cachedJson), "utf8");
+
+        const healPull = await engine.pullRemote();
+        assert.equal(healPull.ok, true);
+        assert.equal(healPull.devices["2222222222222222"].notModified, false);
+        assert.deepEqual(healPull.devices["2222222222222222"].downloadedMonths, ["2026-12"]);
+        const healedSummary = await engine.getSummary({
+          range: "today",
+          deviceFilter: "2222222222222222",
+          todayDay: "2026-12-17",
+        });
+        assert.equal(healedSummary.totals.totalTokens, 390);
+      } finally {
+        await fakeGitHub.close();
       }
     });
   });

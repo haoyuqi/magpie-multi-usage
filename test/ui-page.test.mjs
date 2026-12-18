@@ -419,6 +419,7 @@ describe("real dashboard page controller (offline)", () => {
       all: makeSummary("all"),
     };
     let failSummary = false;
+    let remoteHasHours = false;
     let storedConfig = {
       repo: "",
       branch: "",
@@ -504,7 +505,7 @@ describe("real dashboard page controller (offline)", () => {
         const params = new URLSearchParams(url.split("?")[1] || "");
         const range = params.get("range") || "7d";
         const summary = withRepoConfigured(summaries[range] || summaries["7d"]);
-        if (range === "today" && params.get("device") === "2222222222222222") {
+        if (range === "today" && params.get("device") === "2222222222222222" && !remoteHasHours) {
           summary.trend = {
             ...summary.trend,
             points: [],
@@ -664,6 +665,19 @@ describe("real dashboard page controller (offline)", () => {
       await settleUntil(() => chartMode.hidden && trendContainer().textContent.includes("Hourly detail is unavailable"));
       assert.equal(bars().length, 0);
       assert.match(trendContainer().textContent, /Daily total without hourly detail/);
+      // Remote device WITH hourly data renders the full 24-hour Today chart without daily-only notice.
+      clickDevice(0);
+      await settleUntil(() => bars().length === 24);
+      remoteHasHours = true;
+      clickDevice(2);
+      await settleUntil(
+        () => deviceTabs()[2].getAttribute("aria-selected") === "true" && bars().length === 24,
+        { message: "remote device with hours should render 24-hour chart" },
+      );
+      assert.equal(chartMode.hidden, false);
+      assert.equal(trendContainer().textContent.includes("Hourly detail is unavailable"), false);
+      assert.equal(trendContainer().textContent.includes("Daily total without hourly detail"), false);
+      remoteHasHours = false;
       clickDevice(0);
       await settleUntil(() => bars().length === 24);
       fireEvent(chartMode.children[1], "click");

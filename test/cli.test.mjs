@@ -1242,6 +1242,7 @@ describe("CLI subcommands: config, devices, and doctor", () => {
                 snapshots: [equalDec, { month: "2026-11", days: {} }],
               });
               if (id === fetchedCloneId) {
+                manifest.months["2026-11"] = { sha256: "b".repeat(64) };
                 manifest.months["2026-09"] = { sha256: 42 };
                 manifest.months["2026-08"] = { sha256: "not-a-hash" };
               }
@@ -1266,7 +1267,8 @@ describe("CLI subcommands: config, devices, and doctor", () => {
       assert.ok(kinds.has("partial_overlap"));
 
       const auditManifestCall = auditCalls.find((call) => call.kind === "manifest" && call.id === fetchedCloneId);
-      const auditMonthCall = auditCalls.find((call) => call.kind === "month" && call.id === fetchedCloneId);
+      const auditMonthCall = auditCalls.find((call) => call.kind === "month" && call.id === fetchedCloneId && call.month === "2026-12");
+      const legacyMonthCall = auditCalls.find((call) => call.kind === "month" && call.id === fetchedCloneId && call.month === "2026-11");
       assert.equal(auditManifestCall.options.ref, auditPinnedRef);
       assert.equal(auditManifestCall.options.verified.branch, "main");
       assert.equal(auditMonthCall.options.ref, auditPinnedRef);
@@ -1275,6 +1277,11 @@ describe("CLI subcommands: config, devices, and doctor", () => {
         auditMonthCall.options.expectedSha256,
         auditManifestCall.manifest.months[auditMonthCall.month].sha256,
       );
+      assert.equal(
+        auditMonthCall.options.expectedHoursSha256,
+        auditManifestCall.manifest.months[auditMonthCall.month].hoursSha256,
+      );
+      assert.equal(legacyMonthCall.options.expectedHoursSha256, "");
 
       // Pinned identity finding in devices audit + listAuthoritativeDeviceIds() & GITHUB_TREE_TRUNCATED fallback under --fetch
       const pinnedAudit = await runCaptured(

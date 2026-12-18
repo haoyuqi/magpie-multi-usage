@@ -4,6 +4,8 @@ import { PLUGIN_VERSION } from "./version.mjs";
 export const SCHEMA_VERSION = 1;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_PATTERN = /^\d{4}-\d{2}$/;
+const UTC_HOUR_PATTERN = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3])$/;
+const UTC_ISO_Z_PATTERN = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 export class AggregatorError extends Error {
   constructor(code, message, options) {
@@ -34,6 +36,18 @@ function sortNullMap(map) {
   return out;
 }
 
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const VALID_UTC_HOUR_DAY_CACHE = new Set();
+const MAX_VALID_DAY_CACHE = 4096;
+
+function isValidYmdNumbers(y, m, d) {
+  if (m < 1 || m > 12 || d < 1) {
+    return false;
+  }
+  const maxDay = m === 2 && ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : DAYS_IN_MONTH[m];
+  return d <= maxDay;
+}
+
 /**
  * Verify that a YYYY-MM-DD string represents an actual Gregorian calendar date.
  */
@@ -62,6 +76,51 @@ export function isValidCalendarMonth(monthString) {
   }
   const month = Number(monthString.slice(5, 7));
   return month >= 1 && month <= 12;
+}
+
+/**
+ * Verify that a YYYY-MM-DDTHH string represents a valid UTC calendar hour.
+ */
+export function isValidUtcHourKey(hourString) {
+  if (typeof hourString !== "string" || hourString.length !== 13 || hourString.charCodeAt(10) !== 84) {
+    return false;
+  }
+  const h1 = hourString.charCodeAt(11);
+  const h2 = hourString.charCodeAt(12);
+  if (h1 < 48 || h1 > 50 || h2 < 48 || h2 > 57 || (h1 === 50 && h2 > 51)) {
+    return false;
+  }
+  const day = hourString.slice(0, 10);
+  if (VALID_UTC_HOUR_DAY_CACHE.has(day)) {
+    return true;
+  }
+  if (!DAY_PATTERN.test(day) || !isValidYmdNumbers(Number(day.slice(0, 4)), Number(day.slice(5, 7)), Number(day.slice(8, 10)))) {
+    return false;
+  }
+  if (VALID_UTC_HOUR_DAY_CACHE.size < MAX_VALID_DAY_CACHE) {
+    VALID_UTC_HOUR_DAY_CACHE.add(day);
+  }
+  return true;
+}
+
+/**
+ * Format a timestamp into its UTC hour key ("YYYY-MM-DDTHH").
+ */
+export function toUtcHourKey(timestamp) {
+  if (typeof timestamp === "string" && UTC_ISO_Z_PATTERN.test(timestamp)) {
+    const key = timestamp.slice(0, 13);
+    if (isValidUtcHourKey(key)) {
+      return key;
+    }
+  }
+  if (timestamp === undefined || timestamp === null || timestamp === "" || typeof timestamp === "boolean") {
+    throw new AggregatorError("INVALID_TIMESTAMP", `Invalid timestamp: ${String(timestamp)}`);
+  }
+  const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    throw new AggregatorError("INVALID_TIMESTAMP", `Invalid timestamp: ${String(timestamp)}`);
+  }
+  return date.toISOString().slice(0, 13);
 }
 
 function assertNonNegativeNumber(value, fieldName, fallback = 0) {
@@ -183,6 +242,45 @@ export function formatLocalHourParts(timestamp, timeZone) {
   return formatHourPartsWith(createHourFormatter(timeZone), timestamp);
 }
 
+const MAX_TIMEZONE_CACHES = 16;
+const MAX_HOUR_PROJECTIONS_PER_ZONE = 4096;
+const timezoneHourFormatters = new Map();
+const timezoneHourProjections = new Map();
+
+function getCachedUtcHourProjection(utcHourKey, timeZone) {
+  if (timeZone === "UTC" || timeZone === "Etc/UTC") {
+    return {
+      day: utcHourKey.slice(0, 10),
+      hour: Number(utcHourKey.slice(11, 13)),
+    };
+  }
+  let zoneCache = timezoneHourProjections.get(timeZone);
+  if (!zoneCache) {
+    if (timezoneHourProjections.size >= MAX_TIMEZONE_CACHES) {
+      const oldest = timezoneHourProjections.keys().next().value;
+      timezoneHourProjections.delete(oldest);
+      timezoneHourFormatters.delete(oldest);
+    }
+    zoneCache = new Map();
+    timezoneHourProjections.set(timeZone, zoneCache);
+  }
+  let projected = zoneCache.get(utcHourKey);
+  if (!projected) {
+    let formatter = timezoneHourFormatters.get(timeZone);
+    if (!formatter) {
+      formatter = createHourFormatter(timeZone);
+      timezoneHourFormatters.set(timeZone, formatter);
+    }
+    const parts = formatHourPartsWith(formatter, `${utcHourKey}:00:00Z`);
+    projected = { day: parts.day, hour: parts.hour };
+    if (zoneCache.size >= MAX_HOUR_PROJECTIONS_PER_ZONE) {
+      zoneCache.clear();
+    }
+    zoneCache.set(utcHourKey, projected);
+  }
+  return projected;
+}
+
 function padHour(hour) {
   return String(hour).padStart(2, "0");
 }
@@ -194,43 +292,64 @@ function padHour(hour) {
  * authoritative feed day are deliberately left out; the caller exposes them as
  * a daily-only remainder so totals still reconcile.
  */
-export function buildHourlyTrendPoints(rows = [], { day, timeZone, filterForwarded = true } = {}) {
+export function buildHourlyTrendPoints(
+  rows = [],
+  { day, timeZone, filterForwarded = true, extraHourBuckets = null } = {},
+) {
   if (!isValidCalendarDay(day)) {
     throw new AggregatorError("INVALID_DAY", `Invalid YYYY-MM-DD date: ${day}`);
   }
 
-  const formatter = createHourFormatter(timeZone);
   const buckets = new Map();
-  for (const row of rows) {
-    if (!row || row.day !== day) {
-      continue;
+  const getOrCreateHourBucket = (hour) => {
+    let bucket = buckets.get(hour);
+    if (!bucket) {
+      bucket = { metrics: createEmptyBucket(), models: new Map() };
+      buckets.set(hour, bucket);
     }
-    if (filterForwarded && row.via !== "") {
-      continue;
+    return bucket;
+  };
+
+  if (rows.length > 0) {
+    const formatter = createHourFormatter(timeZone);
+    for (const row of rows) {
+      if (!row || row.day !== day) {
+        continue;
+      }
+      if (filterForwarded && row.via !== "") {
+        continue;
+      }
+      const parts = formatHourPartsWith(formatter, row.t);
+      if (parts.day !== row.day) {
+        continue;
+      }
+      const bucket = getOrCreateHourBucket(parts.hour);
+      const delta = {
+        calls: 1,
+        errors: isErrorRow(row) ? 1 : 0,
+        input: Number(row.in) || 0,
+        output: Number(row.out) || 0,
+        cacheRead: Number(row.cacheRead) || 0,
+        cacheWrite: Number(row.cacheWrite) || 0,
+        cost: Number(row.cost) || 0,
+      };
+      addMetrics(bucket.metrics, delta);
+      addTrendModel(bucket.models, row.model || "unknown", {
+        totalTokens: computeTotalTokens(delta),
+        calls: delta.calls,
+        cost: delta.cost,
+      });
     }
-    const parts = formatHourPartsWith(formatter, row.t);
-    if (parts.day !== row.day) {
-      continue;
+  }
+
+  if (extraHourBuckets) {
+    for (const [hour, extra] of extraHourBuckets.entries()) {
+      const bucket = getOrCreateHourBucket(hour);
+      addMetrics(bucket.metrics, extra.metrics);
+      for (const model of extra.models.values()) {
+        addTrendModel(bucket.models, model.name, model);
+      }
     }
-    if (!buckets.has(parts.hour)) {
-      buckets.set(parts.hour, { metrics: createEmptyBucket(), models: new Map() });
-    }
-    const bucket = buckets.get(parts.hour);
-    const delta = {
-      calls: 1,
-      errors: isErrorRow(row) ? 1 : 0,
-      input: Number(row.in) || 0,
-      output: Number(row.out) || 0,
-      cacheRead: Number(row.cacheRead) || 0,
-      cacheWrite: Number(row.cacheWrite) || 0,
-      cost: Number(row.cost) || 0,
-    };
-    addMetrics(bucket.metrics, delta);
-    addTrendModel(bucket.models, row.model || "unknown", {
-      totalTokens: computeTotalTokens(delta),
-      calls: delta.calls,
-      cost: delta.cost,
-    });
   }
 
   const points = [];
@@ -411,6 +530,79 @@ export function computeMonthContentHash(snapshot) {
 }
 
 /**
+ * Compute stable SHA-256 for a monthly snapshot's UTC hourly buckets, or null
+ * when the snapshot does not carry an hours map.
+ */
+export function computeMonthHoursHash(snapshot) {
+  if (
+    !snapshot
+    || snapshot.hours === undefined
+    || snapshot.hours === null
+    || typeof snapshot.hours !== "object"
+    || Array.isArray(snapshot.hours)
+  ) {
+    return null;
+  }
+  return sha256CanonicalJson({
+    schemaVersion: snapshot.schemaVersion,
+    deviceId: snapshot.deviceId,
+    month: snapshot.month,
+    hours: snapshot.hours,
+  });
+}
+
+function ensureBucketEntry(map, key) {
+  if (!Object.prototype.hasOwnProperty.call(map, key)) {
+    defineProp(map, key, createEmptyDayBucket());
+  }
+  return map[key];
+}
+
+function applyPrecomputedRow(bucket, row, errored, modelKey, agentKey, providerKey) {
+  addMetrics(bucket, {
+    calls: 1,
+    errors: errored ? 1 : 0,
+    input: row.in,
+    output: row.out,
+    cacheRead: row.cacheRead,
+    cacheWrite: row.cacheWrite,
+    cost: row.cost,
+  });
+  addRowToBreakdown(bucket.byModel, modelKey, row, errored);
+  addRowToBreakdown(bucket.byAgent, agentKey, row, errored);
+  addRowToBreakdown(bucket.byProvider, providerKey, row, errored);
+}
+
+function addRowToUsageBucket(bucket, row, filterForwarded) {
+  if (filterForwarded && row.via !== "") {
+    bucket.excludedForwarded += 1;
+    return;
+  }
+  applyPrecomputedRow(
+    bucket,
+    row,
+    isErrorRow(row),
+    formatModelKey(row.provider, row.model),
+    row.agent || "unknown",
+    row.provider || "unknown",
+  );
+}
+
+function sortBucketMap(map) {
+  const sorted = Object.create(null);
+  for (const key of Object.keys(map).sort()) {
+    const bucket = map[key];
+    defineProp(sorted, key, {
+      ...bucket,
+      byModel: sortNullMap(bucket.byModel),
+      byAgent: sortNullMap(bucket.byAgent),
+      byProvider: sortNullMap(bucket.byProvider),
+    });
+  }
+  return sorted;
+}
+
+/**
  * Aggregate normalized local rows. Optional bounds retain days outside the
  * selection for coverage while skipping their totals and breakdowns.
  */
@@ -418,9 +610,11 @@ export function buildMonthlySnapshotData({
   deviceId,
   month,
   rows = [],
+  hourRows,
   revision = 1,
   updatedAt = new Date().toISOString(),
   filterForwarded = true,
+  includeHours = true,
 }, bounds) {
   if (!deviceId || typeof deviceId !== "string") {
     throw new AggregatorError("INVALID_DEVICE_ID", "deviceId is required.");
@@ -430,14 +624,53 @@ export function buildMonthlySnapshotData({
   }
 
   const days = Object.create(null);
+  const buildHours = !bounds && includeHours;
+
+  if (buildHours && hourRows === undefined) {
+    const hours = Object.create(null);
+    for (const row of rows) {
+      const matchesDay = row.month === month;
+      const utcHourKey = toUtcHourKey(row?.t);
+      const matchesHour = utcHourKey.slice(0, 7) === month;
+      if (!matchesDay && !matchesHour) {
+        continue;
+      }
+      if (filterForwarded && row.via !== "") {
+        if (matchesDay) {
+          ensureBucketEntry(days, row.day).excludedForwarded += 1;
+        }
+        if (matchesHour) {
+          ensureBucketEntry(hours, utcHourKey).excludedForwarded += 1;
+        }
+        continue;
+      }
+      const errored = isErrorRow(row);
+      const modelKey = formatModelKey(row.provider, row.model);
+      const agentKey = row.agent || "unknown";
+      const providerKey = row.provider || "unknown";
+      if (matchesDay) {
+        applyPrecomputedRow(ensureBucketEntry(days, row.day), row, errored, modelKey, agentKey, providerKey);
+      }
+      if (matchesHour) {
+        applyPrecomputedRow(ensureBucketEntry(hours, utcHourKey), row, errored, modelKey, agentKey, providerKey);
+      }
+    }
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      deviceId,
+      month,
+      revision,
+      updatedAt,
+      days: sortBucketMap(days),
+      hours: sortBucketMap(hours),
+    };
+  }
+
   for (const row of rows) {
     if (row.month !== month) {
       continue;
     }
-    if (!Object.prototype.hasOwnProperty.call(days, row.day)) {
-      defineProp(days, row.day, createEmptyDayBucket());
-    }
-    const dayBucket = days[row.day];
+    const dayBucket = ensureBucketEntry(days, row.day);
 
     if (filterForwarded && row.via !== "") {
       dayBucket.excludedForwarded += 1;
@@ -453,47 +686,40 @@ export function buildMonthlySnapshotData({
       continue;
     }
 
-    const errored = isErrorRow(row);
-    addMetrics(dayBucket, {
-      calls: 1,
-      errors: errored ? 1 : 0,
-      input: row.in,
-      output: row.out,
-      cacheRead: row.cacheRead,
-      cacheWrite: row.cacheWrite,
-      cost: row.cost,
-    });
-
-    addRowToBreakdown(dayBucket.byModel, formatModelKey(row.provider, row.model), row, errored);
-    addRowToBreakdown(dayBucket.byAgent, row.agent || "unknown", row, errored);
-    addRowToBreakdown(dayBucket.byProvider, row.provider || "unknown", row, errored);
+    addRowToUsageBucket(dayBucket, row, false);
   }
 
-  const sortedDays = Object.create(null);
-  for (const dayKey of Object.keys(days).sort()) {
-    const bucket = days[dayKey];
-    defineProp(sortedDays, dayKey, {
-      ...bucket,
-      byModel: sortNullMap(bucket.byModel),
-      byAgent: sortNullMap(bucket.byAgent),
-      byProvider: sortNullMap(bucket.byProvider),
-    });
-  }
-
-  return {
+  const snapshot = {
     schemaVersion: SCHEMA_VERSION,
     deviceId,
     month,
     revision,
     updatedAt,
-    days: sortedDays,
+    days: sortBucketMap(days),
   };
+
+  if (buildHours) {
+    const hours = Object.create(null);
+    for (const row of hourRows) {
+      const utcHourKey = toUtcHourKey(row?.t);
+      if (utcHourKey.slice(0, 7) !== month) {
+        continue;
+      }
+      addRowToUsageBucket(ensureBucketEntry(hours, utcHourKey), row, filterForwarded);
+    }
+    snapshot.hours = sortBucketMap(hours);
+  }
+
+  return snapshot;
 }
 
 /** Build a complete monthly snapshot and stable content hash for the relay. */
 export function buildMonthlySnapshot(options) {
   const snapshot = buildMonthlySnapshotData(options);
-  return { snapshot, sha256: computeMonthContentHash(snapshot) };
+  const hoursSha256 = computeMonthHoursHash(snapshot);
+  return hoursSha256
+    ? { snapshot, sha256: computeMonthContentHash(snapshot), hoursSha256 }
+    : { snapshot, sha256: computeMonthContentHash(snapshot) };
 }
 
 /**
@@ -519,24 +745,39 @@ export function buildDeviceManifest({
   const sortedSnapshots = [...snapshots].sort((a, b) => a.month.localeCompare(b.month));
   for (const snap of sortedSnapshots) {
     const dayKeys = Object.keys(snap.days || {}).sort();
-    if (dayKeys.length === 0) {
+    const hasHoursObj = Boolean(
+      snap.hours && typeof snap.hours === "object" && !Array.isArray(snap.hours),
+    );
+    const hourKeys = hasHoursObj ? Object.keys(snap.hours).sort() : [];
+    if (dayKeys.length === 0 && hourKeys.length === 0) {
       continue;
     }
     let calls = 0;
-    for (const dayKey of dayKeys) {
-      calls += snap.days[dayKey].calls || 0;
-      if (firstDay === null || dayKey < firstDay) {
-        firstDay = dayKey;
+    if (dayKeys.length > 0) {
+      for (const dayKey of dayKeys) {
+        calls += snap.days[dayKey].calls || 0;
+        if (firstDay === null || dayKey < firstDay) {
+          firstDay = dayKey;
+        }
+        if (lastDay === null || dayKey > lastDay) {
+          lastDay = dayKey;
+        }
       }
-      if (lastDay === null || dayKey > lastDay) {
-        lastDay = dayKey;
+    } else {
+      for (const hourKey of hourKeys) {
+        calls += snap.hours[hourKey]?.calls || 0;
       }
     }
-    defineProp(months, snap.month, {
+    const monthEntry = {
       sha256: computeMonthContentHash(snap),
       days: dayKeys.length,
       calls,
-    });
+    };
+    const hoursSha256 = computeMonthHoursHash(snap);
+    if (hoursSha256) {
+      monthEntry.hoursSha256 = hoursSha256;
+    }
+    defineProp(months, snap.month, monthEntry);
   }
 
   return {
@@ -617,15 +858,14 @@ function mergeBreakdownMap(targetMap, sourceMap) {
     if (!Object.prototype.hasOwnProperty.call(targetMap, key)) {
       defineProp(targetMap, key, createEmptyBucket());
     }
-    addMetrics(targetMap[key], {
-      calls: bucket.calls || 0,
-      errors: bucket.errors || 0,
-      input: bucket.input || 0,
-      output: bucket.output || 0,
-      cacheRead: bucket.cacheRead || 0,
-      cacheWrite: bucket.cacheWrite || 0,
-      cost: bucket.cost || 0,
-    });
+    const dst = targetMap[key];
+    dst.calls += bucket.calls || 0;
+    dst.errors += bucket.errors || 0;
+    dst.input += bucket.input || 0;
+    dst.output += bucket.output || 0;
+    dst.cacheRead += bucket.cacheRead || 0;
+    dst.cacheWrite += bucket.cacheWrite || 0;
+    dst.cost = roundCost(dst.cost + (bucket.cost || 0));
   }
 }
 
@@ -706,18 +946,22 @@ function snapshotTrendModelName(key, providers) {
 }
 
 function mergeSnapshotTrendModels(models, day) {
+  const byModel = day.byModel;
+  if (!byModel || typeof byModel !== "object") {
+    return;
+  }
   const providers = day.byProvider || {};
-  for (const [key, metrics] of Object.entries(day.byModel || {})) {
+  for (const key of Object.keys(byModel)) {
+    const metrics = byModel[key];
     if (!metrics || typeof metrics !== "object") {
       continue;
     }
     const name = snapshotTrendModelName(key, providers);
-    const totalTokens = computeTotalTokens({
-      input: Number(metrics.input) || 0,
-      output: Number(metrics.output) || 0,
-      cacheRead: Number(metrics.cacheRead) || 0,
-      cacheWrite: Number(metrics.cacheWrite) || 0,
-    });
+    const totalTokens =
+      (Number(metrics.input) || 0)
+      + (Number(metrics.output) || 0)
+      + (Number(metrics.cacheRead) || 0)
+      + (Number(metrics.cacheWrite) || 0);
     addTrendModel(models, name, {
       totalTokens,
       calls: Number(metrics.calls) || 0,
@@ -741,11 +985,13 @@ function buildTrendSeries({
   range,
   bounds,
   timeZone,
+  effectiveTimeZone,
   filterForwarded,
   daily,
   dailyMap,
   dailyModelMap,
   hourlyRows,
+  remoteHourBuckets,
   hasHourlySource,
   availability,
 }) {
@@ -756,8 +1002,9 @@ function buildTrendSeries({
     if (hasHourlySource && availability !== "unavailable") {
       for (const point of buildHourlyTrendPoints(hourlyRows, {
         day: bounds.startDay,
-        timeZone,
+        timeZone: effectiveTimeZone,
         filterForwarded,
+        extraHourBuckets: remoteHourBuckets,
       })) {
         points.push(point);
       }
@@ -811,6 +1058,9 @@ export function aggregateDevices({
   filterForwarded = true,
 } = {}) {
   const bounds = getDateRangeBounds(range, todayDay);
+  const effectiveTimeZone = timeZone || "UTC";
+  const minUtcHour = bounds.startDay ? `${shiftCalendarDay(bounds.startDay, -1)}T00` : null;
+  const maxUtcHour = bounds.endDay ? `${shiftCalendarDay(bounds.endDay, 1)}T23` : null;
 
   const combinedTotals = {
     ...createEmptyBucket(),
@@ -823,6 +1073,7 @@ export function aggregateDevices({
   const providerMap = Object.create(null);
   const deviceSummaries = [];
   const hourlyRows = [];
+  const remoteHourBuckets = new Map();
   let hasHourlySource = false;
   let verifiedDeviceCount = 0;
   let staleDeviceCount = 0;
@@ -838,6 +1089,7 @@ export function aggregateDevices({
 
     const included = deviceFilter === "all" || deviceFilter === device.deviceId;
     const verified = device.verified !== false;
+    const isLocalDevice = Boolean(device.isLocal) || Array.isArray(device.hourRows);
 
     if (included) {
       if (verified) {
@@ -856,7 +1108,147 @@ export function aggregateDevices({
       }
     }
 
+    const recordBucket = (dayKey, bucket, projectedHour = null) => {
+      if (coverageFirstDay === null || dayKey < coverageFirstDay) {
+        coverageFirstDay = dayKey;
+      }
+      if (coverageLastDay === null || dayKey > coverageLastDay) {
+        coverageLastDay = dayKey;
+      }
+
+      if (bounds.startDay && dayKey < bounds.startDay) {
+        return;
+      }
+      if (bounds.endDay && dayKey > bounds.endDay) {
+        return;
+      }
+
+      const calls = bucket.calls || 0;
+      const errors = bucket.errors || 0;
+      const input = bucket.input || 0;
+      const output = bucket.output || 0;
+      const cacheRead = bucket.cacheRead || 0;
+      const cacheWrite = bucket.cacheWrite || 0;
+      const cost = bucket.cost || 0;
+      const excluded = bucket.excludedForwarded || 0;
+
+      deviceTotals.calls += calls;
+      deviceTotals.errors += errors;
+      deviceTotals.input += input;
+      deviceTotals.output += output;
+      deviceTotals.cacheRead += cacheRead;
+      deviceTotals.cacheWrite += cacheWrite;
+      deviceTotals.cost = roundCost(deviceTotals.cost + cost);
+      deviceTotals.excludedForwarded += excluded;
+
+      if (!included) {
+        return;
+      }
+
+      combinedTotals.calls += calls;
+      combinedTotals.errors += errors;
+      combinedTotals.input += input;
+      combinedTotals.output += output;
+      combinedTotals.cacheRead += cacheRead;
+      combinedTotals.cacheWrite += cacheWrite;
+      combinedTotals.cost = roundCost(combinedTotals.cost + cost);
+      combinedTotals.excludedForwarded += excluded;
+
+      if (!Object.prototype.hasOwnProperty.call(dailyMap, dayKey)) {
+        defineProp(dailyMap, dayKey, { ...createEmptyBucket(), excludedForwarded: 0 });
+      }
+      const dailyEntry = dailyMap[dayKey];
+      dailyEntry.calls += calls;
+      dailyEntry.errors += errors;
+      dailyEntry.input += input;
+      dailyEntry.output += output;
+      dailyEntry.cacheRead += cacheRead;
+      dailyEntry.cacheWrite += cacheWrite;
+      dailyEntry.cost = roundCost(dailyEntry.cost + cost);
+      dailyEntry.excludedForwarded += excluded;
+
+      if (range === "today") {
+        if (projectedHour !== null) {
+          let hourEntry = remoteHourBuckets.get(projectedHour);
+          if (!hourEntry) {
+            hourEntry = { metrics: createEmptyBucket(), models: new Map() };
+            remoteHourBuckets.set(projectedHour, hourEntry);
+          }
+          const hm = hourEntry.metrics;
+          hm.calls += calls;
+          hm.errors += errors;
+          hm.input += input;
+          hm.output += output;
+          hm.cacheRead += cacheRead;
+          hm.cacheWrite += cacheWrite;
+          hm.cost = roundCost(hm.cost + cost);
+          if (bucket.byModel) {
+            mergeSnapshotTrendModels(hourEntry.models, bucket);
+          }
+        }
+      } else if (bucket.byModel) {
+        let models = dailyModelMap.get(dayKey);
+        if (!models) {
+          models = new Map();
+          dailyModelMap.set(dayKey, models);
+        }
+        mergeSnapshotTrendModels(models, bucket);
+      }
+
+      mergeBreakdownMap(modelMap, bucket.byModel);
+      mergeBreakdownMap(agentMap, bucket.byAgent);
+      mergeBreakdownMap(providerMap, bucket.byProvider);
+    };
+
     for (const snapshot of (verified ? device.months || [] : [])) {
+      const hasRemoteHours = !isLocalDevice
+        && Boolean(snapshot?.hours && typeof snapshot.hours === "object" && !Array.isArray(snapshot.hours));
+
+      if (hasRemoteHours) {
+        if (included && range === "today") {
+          hasHourlySource = true;
+        }
+        let minHourKey = null;
+        let maxHourKey = null;
+        const hours = snapshot.hours;
+        for (const hourKey of Object.keys(hours)) {
+          if (minUtcHour && (hourKey < minUtcHour || hourKey > maxUtcHour)) {
+            if (isValidUtcHourKey(hourKey)) {
+              const hourBucket = hours[hourKey];
+              if (hourBucket && typeof hourBucket === "object") {
+                if (minHourKey === null || hourKey < minHourKey) {
+                  minHourKey = hourKey;
+                }
+                if (maxHourKey === null || hourKey > maxHourKey) {
+                  maxHourKey = hourKey;
+                }
+              }
+            }
+            continue;
+          }
+          if (!isValidUtcHourKey(hourKey)) {
+            continue;
+          }
+          const hourBucket = hours[hourKey];
+          if (!hourBucket || typeof hourBucket !== "object") {
+            continue;
+          }
+          const projected = getCachedUtcHourProjection(hourKey, effectiveTimeZone);
+          recordBucket(projected.day, hourBucket, projected.hour);
+        }
+        if (minHourKey !== null) {
+          const firstDay = getCachedUtcHourProjection(minHourKey, effectiveTimeZone).day;
+          if (coverageFirstDay === null || firstDay < coverageFirstDay) {
+            coverageFirstDay = firstDay;
+          }
+          const lastDay = getCachedUtcHourProjection(maxHourKey, effectiveTimeZone).day;
+          if (coverageLastDay === null || lastDay > coverageLastDay) {
+            coverageLastDay = lastDay;
+          }
+        }
+        continue;
+      }
+
       const days = snapshot?.days || {};
       for (const dayKey of Object.keys(days)) {
         if (!isValidCalendarDay(dayKey)) {
@@ -866,56 +1258,7 @@ export function aggregateDevices({
         if (!dayBucket || typeof dayBucket !== "object") {
           continue;
         }
-        if (coverageFirstDay === null || dayKey < coverageFirstDay) {
-          coverageFirstDay = dayKey;
-        }
-        if (coverageLastDay === null || dayKey > coverageLastDay) {
-          coverageLastDay = dayKey;
-        }
-
-        if (bounds.startDay && dayKey < bounds.startDay) {
-          continue;
-        }
-        if (bounds.endDay && dayKey > bounds.endDay) {
-          continue;
-        }
-
-        const delta = {
-          calls: dayBucket.calls || 0,
-          errors: dayBucket.errors || 0,
-          input: dayBucket.input || 0,
-          output: dayBucket.output || 0,
-          cacheRead: dayBucket.cacheRead || 0,
-          cacheWrite: dayBucket.cacheWrite || 0,
-          cost: dayBucket.cost || 0,
-        };
-        const excluded = dayBucket.excludedForwarded || 0;
-
-        addMetrics(deviceTotals, delta);
-        deviceTotals.excludedForwarded += excluded;
-
-        if (included) {
-          addMetrics(combinedTotals, delta);
-          combinedTotals.excludedForwarded += excluded;
-
-          if (!Object.prototype.hasOwnProperty.call(dailyMap, dayKey)) {
-            defineProp(dailyMap, dayKey, { ...createEmptyBucket(), excludedForwarded: 0 });
-          }
-          addMetrics(dailyMap[dayKey], delta);
-          dailyMap[dayKey].excludedForwarded += excluded;
-
-          if (range !== "today" && dayBucket.byModel) {
-            let models = dailyModelMap.get(dayKey);
-            if (!models) {
-              models = new Map();
-              dailyModelMap.set(dayKey, models);
-            }
-            mergeSnapshotTrendModels(models, dayBucket);
-          }
-          mergeBreakdownMap(modelMap, dayBucket.byModel);
-          mergeBreakdownMap(agentMap, dayBucket.byAgent);
-          mergeBreakdownMap(providerMap, dayBucket.byProvider);
-        }
+        recordBucket(dayKey, dayBucket);
       }
     }
 
@@ -966,11 +1309,13 @@ export function aggregateDevices({
     range,
     bounds,
     timeZone,
+    effectiveTimeZone,
     filterForwarded,
     daily,
     dailyMap,
     dailyModelMap,
     hourlyRows,
+    remoteHourBuckets,
     hasHourlySource,
     availability,
   });

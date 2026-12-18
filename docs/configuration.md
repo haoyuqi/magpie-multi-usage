@@ -165,6 +165,12 @@ Key paths inside `<dataDir>`:
 - **Cache hit rate**: `cacheRead / (input + cacheRead + cacheWrite)`, matching Magpie's `Totals.HitRate()`.
 - **Forwarding deduplication**: Calls with a non-empty `via` field are excluded by default (`filterForwarded: true`) to prevent double-counting forwarded requests across two Magpie nodes.
 
+### Multi-device timezone alignment
+
+- **UTC hourly buckets**: Monthly relay snapshots (`schemaVersion: 1`) include an additive `hours` map keyed by UTC hour (`YYYY-MM-DDTHH`) alongside `days`, with a separate `hoursSha256` manifest digest so older `0.5.7` clients remain compatible. On the first sync after upgrading, existing historical months are automatically backfilled with `hours` in one commit without modifying `local-months/*.json`.
+- **Viewer timezone projection**: When reading summaries, remote UTC `hours` buckets are projected into the local viewer's timezone so devices in different zones (for example, an `Etc/UTC` headless node and an `Asia/Shanghai` laptop) align to the same local calendar day and contribute to Today's 24-hour chart. Older remote devices that have not upgraded yet fall back to daily totals (`dailyOnly`).
+- **Half-hour and partial-hour timezone boundary note**: Each whole UTC hour bucket is projected from its hour start (`YYYY-MM-DDTHH:00:00Z`). In half-hour or 45-minute offset zones (such as `Asia/Kolkata`, `Australia/Lord_Howe`, or `Pacific/Chatham`) and across partial-hour DST transitions, activity occurring in the second half of a UTC hour near local midnight or a DST boundary is attributed to that UTC hour's projected local slot.
+
 ## 5. Headless `magpie serve` setup
 
 On servers without a desktop UI, you can either manage settings directly with the [Headless CLI](cli.md) or configure `magpie plugin options` + credentials manually:

@@ -1216,14 +1216,17 @@ export async function runCli(argv, deps = {}) {
             }
             const months = [];
             for (const m of Object.keys(manifestRes.manifest.months || {})) {
-              const expectedSha256 = manifestRes.manifest.months[m]?.sha256;
+              const monthMeta = manifestRes.manifest.months[m];
+              const expectedSha256 = monthMeta?.sha256;
               if (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha256)) {
                 continue;
               }
+              const expectedHoursSha256 = monthMeta.hoursSha256 || "";
               const fetchedMonth = await store.fetchDeviceMonth(remoteId, m, {
                 verified: remoteListing.target,
                 ref: pinnedRef,
                 expectedSha256,
+                expectedHoursSha256,
               });
               if (fetchedMonth?.status === "ok" && fetchedMonth.snapshot) {
                 months.push(fetchedMonth.snapshot);
