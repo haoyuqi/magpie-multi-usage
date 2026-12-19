@@ -9,7 +9,7 @@ import vm from "node:vm";
 import { describe, it } from "node:test";
 import plugin, { startPluginServer, stopPluginServerForTests } from "../index.mjs";
 import { loadConfig, saveConfig, saveGitHubToken } from "../src/config.mjs";
-import { startHttpServer, DEFAULT_PORT, TOKEN_HEADER } from "../src/http-server.mjs";
+import { startHttpServer, DEFAULT_PORT, PLUGIN_VERSION, TOKEN_HEADER } from "../src/http-server.mjs";
 import { createSyncEngine, resetSharedSyncEngines } from "../src/sync-engine.mjs";
 import { makeTempDir } from "./helpers/temp-dir.mjs";
 
@@ -351,6 +351,9 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         });
         assert.equal(nav.status, 200);
         assert.equal(nav.text.includes(handle.token), true);
+        const badge = `<span class="plugin-version">v${PLUGIN_VERSION}</span>`;
+        assert.equal(nav.text.split(badge).length - 1, 1);
+        assert.ok(nav.text.split('id="settings-drawer"')[1].split("<form")[0].includes(badge));
         assert.equal(nav.headers["set-cookie"], undefined);
         assert.equal(nav.headers["access-control-allow-origin"], undefined);
         assert.match(String(nav.headers["content-security-policy"]), /nonce-/);

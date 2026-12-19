@@ -778,6 +778,13 @@ select:focus-visible {
   border-bottom: 1px solid var(--line-2);
 }
 
+.sheet-header .plugin-version {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  margin: 0 auto 0 8px;
+}
+
 .sheet-header h2 {
   margin: 0;
   font-size: 14px;

@@ -5,6 +5,8 @@
 [← 返回 README](../README.zh-CN.md) · [配置指南 →](configuration.zh-CN.md)
 
 `magpie-multi-usage` CLI 支持在无桌面 UI 环境下直接完成配置、测试中继仓库连通性、触发同步、查看汇总统计、审计重复设备身份、查看诊断日志以及运行只读健康检查。CLI 与插件服务端及网关钩子共用同一隔离的[数据目录（`<dataDir>`）](configuration.zh-CN.md#数据目录datadir)、跨进程文件锁及 Magpie 只读隔离边界。
+GitHub 503 错误消息会在方括号中标出已知的失败步骤。退出码和 JSON 字段保持不变。
+
 
 ## 1. 调用方式
 
