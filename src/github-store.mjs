@@ -23,7 +23,7 @@ const DAY_NUMERIC_FIELDS = [
 
 export class GitHubStoreError extends Error {
   constructor(code, message, { status = null, stage = null, cause } = {}) {
-    super(message, cause ? { cause } : undefined);
+    super(status === 503 && stage ? `[${stage}] ${message}` : message, cause ? { cause } : undefined);
     this.name = "GitHubStoreError";
     this.code = code;
     this.status = status;

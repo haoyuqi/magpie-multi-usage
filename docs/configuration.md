@@ -84,6 +84,8 @@ With a configured repository and token, each scheduled cycle pulls other devices
 
 Opening the dashboard renders cached data, refreshes local usage once, and then pulls in the background when the configured relay is due; that background pull does not read local usage again. Returning to a visible dashboard tab (subject to a 15-second resume cooldown) refreshes local usage and pulls in the same request. Pull freshness is tracked separately for each repository, branch, prefix, and API base. Dashboard pulls do not delay scheduled publishing. Switching date ranges or device tabs never triggers remote sync. **Manual** pauses scheduled sync, automatic boot/resume remote pulls, and request-triggered publishing. **Sync now** and **Save and sync** remain available.
 
+The Settings title shows the running plugin version. A GitHub 503 warning includes the failed step in brackets, such as `verify_repo` (repository check) or `update_ref` (branch update). A check with no changes can leave an earlier push warning visible.
+
 The dashboard footer displays separate **Local**, **Pulled**, and (when publishing is enabled) **Pushed** timestamps, and warning banners surface remote pull or publish failures even before remote devices are cached.
 
 ### Actions

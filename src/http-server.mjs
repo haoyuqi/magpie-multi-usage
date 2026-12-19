@@ -501,7 +501,8 @@ export async function startHttpServer({
           return;
         }
         const nonce = crypto.randomBytes(16).toString("base64");
-        const template = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+        const template = (await fs.readFile(path.join(uiDir, "index.html"), "utf8"))
+          .replaceAll("<!--PLUGIN_VERSION-->", PLUGIN_VERSION.replaceAll("&", "&amp;").replaceAll("<", "&lt;"));
         const bootstrapTag = `<script nonce="${nonce}">window.__MULTI_USAGE_TOKEN__=${JSON.stringify(sessionToken)};</script>`;
         const html = template.includes("<!--MULTI_USAGE_BOOTSTRAP-->")
           ? template.replace("<!--MULTI_USAGE_BOOTSTRAP-->", bootstrapTag)

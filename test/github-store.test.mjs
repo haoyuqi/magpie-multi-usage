@@ -510,6 +510,8 @@ describe("github-store failpoint matrix", () => {
         [{ status: 403, raw: "" }, "GITHUB_HTTP_ERROR", /access denied or rate limited \(403\)\.$/],
         [{ status: 429, body: {} }, "GITHUB_HTTP_ERROR", /rate limit exceeded \(429\)/],
         [{ status: 500, raw: "oops" }, "GITHUB_HTTP_ERROR", /GitHub API error \(500\)\.$/],
+        [{ status: 503, body: { message: "No server is currently available" } }, "GITHUB_HTTP_ERROR",
+          /^\[verify_repo\] GitHub API error \(503\): No server is currently available$/],
       ];
       for (const [scripted, code, pattern] of cases) {
         response = scripted;

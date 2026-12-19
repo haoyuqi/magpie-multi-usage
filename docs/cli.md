@@ -5,6 +5,8 @@
 [← Back to README](../README.md) · [Configuration Guide →](configuration.md)
 
 The `magpie-multi-usage` CLI provides headless configuration, relay testing, syncing, usage reporting, device identity auditing, log inspection, and read-only diagnostics without requiring the web UI. It shares the same isolated [data directory (`<dataDir>`)](configuration.md#data-directory-datadir), cross-process locks, and strict Magpie boundaries as the plugin service and gateway hooks.
+GitHub 503 error messages include the failed operation in brackets when available. The exit codes and JSON fields stay the same.
+
 
 ## 1. Invocation
 
