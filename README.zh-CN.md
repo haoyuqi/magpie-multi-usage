@@ -23,8 +23,6 @@
 
 ## 安装
 
-`magpie-multi-usage` 已注册到 Magpie 官方[插件注册表（`magpie-community/plugins`）](https://github.com/magpie-community/plugins)，并发布至 npm。
-
 - **Magpie 桌面端 / `magpie web`（推荐）**：打开 **Plugins → Discover**（**插件 → 发现**），搜索 **Multi-Device Usage**（`magpie-multi-usage`），点击 **Install**（安装）即可。
 - **Magpie CLI**：
 
