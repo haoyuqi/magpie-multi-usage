@@ -9,126 +9,138 @@
 </head>
 <body>
   <main class="view">
-    <header class="usage-head">
-      <div id="range-group" class="segs" role="group" aria-label="Time range"></div>
-      <div id="device-tabs" class="segs" role="tablist" aria-label="Device scope"></div>
-      <div class="head-right">
-        <div id="usage-cost" class="usage-cost"></div>
-        <div class="head-actions">
-          <button id="refresh-btn" type="button" class="icon-btn" title="Sync now" aria-label="Sync now">
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-          <button id="settings-btn" type="button" class="icon-btn" title="Settings" aria-label="Settings">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
-                <circle cx="12" cy="12" r="3"/>
-              </g>
-            </svg>
-          </button>
-        </div>
-      </div>
-    </header>
-
-    <section id="banners" class="banners" aria-live="polite"></section>
-
-    <section id="kpi-strip" class="stats" aria-label="Usage overview"></section>
-
-    <section id="trend-section" class="chart" aria-label="Token activity">
-      <div class="trend-toolbar">
-        <h2 id="trend-heading" hidden></h2>
-        <div id="trend-mode" class="segs segs-compact trend-mode" role="group" hidden></div>
-      </div>
-      <div class="chart-top">
-        <span id="trend-readout" class="chart-readout"></span>
-      </div>
-      <span id="trend-keyboard-hint" class="sr-only"></span>
-      <div id="trend-container"></div>
-    </section>
-
-    <div class="sec-head">
-      <span id="devices-heading" class="sec-title">Devices</span>
-      <span id="devices-meta" class="sec-meta"></span>
-    </div>
-    <section id="devices-list" class="list" aria-label="Devices"></section>
-
-    <div class="sec-head sec-head-tabs">
-      <div id="breakdown-tabs" class="segs segs-compact" role="tablist" aria-label="Usage breakdown"></div>
-      <span id="breakdown-meta" class="sec-meta"></span>
-    </div>
-    <section id="breakdown-list" class="list" aria-label="Breakdown"></section>
-
-    <footer id="sync-footer" class="sync-footer"></footer>
-  </main>
-
-  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
-  <aside id="settings-drawer" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-    <div class="sheet-header">
-      <h2 id="drawer-title">Multi-Device Usage settings</h2>
-      <span class="plugin-version">v<!--PLUGIN_VERSION--></span>
-      <button id="drawer-close" type="button" class="icon-btn" aria-label="Close">
-        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-          <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-        </svg>
+    <nav id="page-nav" class="page-nav" aria-label="Multi-Device Usage">
+      <button id="overview-btn" type="button" aria-controls="overview-page" aria-current="page">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5" height="5" rx="1"/><rect x="1.5" y="9.5" width="5" height="5" rx="1"/><rect x="9.5" y="1.5" width="5" height="5" rx="1"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/></svg>
+        <span id="overview-label">Overview</span>
       </button>
-    </div>
-    <form id="settings-form" class="sheet-body">
-      <div id="settings-tabs" class="segs settings-tabs" role="tablist" aria-labelledby="drawer-title">
-        <button id="settings-tab-general" class="opt on" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-general" tabindex="0"></button>
-        <button id="settings-tab-repo" class="opt" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-repo" tabindex="-1"></button>
-      </div>
-      <div id="settings-panel-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
-        <div class="field">
-          <label id="lbl-lang" for="cfg-lang"></label>
-          <select id="cfg-lang" name="lang">
-            <option value="auto" id="opt-lang-auto"></option>
-            <option value="en" id="opt-lang-en"></option>
-            <option value="zh" id="opt-lang-zh"></option>
-          </select>
-        </div>
-        <div class="field">
-          <label id="lbl-device-name" for="cfg-device-name"></label>
-          <input id="cfg-device-name" name="deviceName" type="text" maxlength="80" aria-describedby="lbl-device-name-help">
-          <p id="lbl-device-name-help" class="field-help muted"></p>
-        </div>
-        <div class="field">
-          <label id="lbl-device-id" for="cfg-device-id"></label>
-          <input id="cfg-device-id" type="text" readonly class="mono">
-        </div>
-        <div class="field">
-          <label class="checkbox-row">
-            <input id="cfg-filter-forwarded" name="filterForwarded" type="checkbox" aria-describedby="lbl-filter-forwarded-help">
-            <span id="lbl-filter-forwarded"></span>
-          </label>
-          <p id="lbl-filter-forwarded-help" class="field-help muted"></p>
-        </div>
-        <div class="field">
-          <label id="lbl-auto-sync-interval" for="cfg-auto-sync-interval"></label>
-          <select id="cfg-auto-sync-interval" name="autoSyncIntervalMin" aria-describedby="lbl-auto-sync-help">
-            <option value="0"></option>
-            <option value="3" selected></option>
-            <option value="15"></option>
-            <option value="30"></option>
-            <option value="60"></option>
-          </select>
-          <p id="lbl-auto-sync-help" class="field-help muted"></p>
-        </div>
-        <details id="settings-logging" class="settings-advanced">
-          <summary id="lbl-settings-logging"></summary>
-          <div class="field">
-            <label id="lbl-log-level" for="cfg-log-level"></label>
-            <select id="cfg-log-level" name="logLevel" aria-describedby="lbl-log-level-help">
-              <option id="opt-log-off" value="off" selected></option>
-              <option id="opt-log-error" value="error"></option>
-              <option id="opt-log-warn" value="warn"></option>
-              <option id="opt-log-info" value="info"></option>
-              <option id="opt-log-debug" value="debug"></option>
-            </select>
-            <p id="lbl-log-level-help" class="field-help muted"></p>
+      <button id="analysis-btn" type="button" aria-controls="analysis-page">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M 3 14 V 9 M 8 14 V 2 M 13 14 V 6" stroke-width="2"/></svg>
+        <span id="analysis-label">Details</span>
+      </button>
+      <button id="settings-btn" type="button" aria-controls="settings-drawer">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+          <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </g>
+        </svg>
+        <span id="settings-label">Settings</span>
+      </button>
+    </nav>
+    <div id="usage-pages">
+      <header class="usage-head">
+        <div id="range-group" class="segs" role="group" aria-label="Time range"></div>
+        <div id="device-tabs" class="segs" role="tablist" aria-label="Device scope"></div>
+        <div class="head-right">
+          <div id="usage-cost" class="usage-cost"></div>
+          <div class="head-actions">
+            <button id="refresh-btn" type="button" class="icon-btn" title="Sync now" aria-label="Sync now">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
           </div>
-          <div class="field-row">
+        </div>
+      </header>
+
+      <section id="banners" class="banners" aria-live="polite"></section>
+
+      <div id="overview-page">
+        <section id="kpi-strip" class="stats" aria-label="Usage overview"></section>
+
+        <section id="trend-section" class="chart" aria-label="Token activity">
+          <div class="trend-toolbar">
+            <h2 id="trend-heading" hidden></h2>
+            <div id="trend-mode" class="segs segs-compact trend-mode" role="group" hidden></div>
+          </div>
+          <div class="chart-top">
+            <span id="trend-readout" class="chart-readout"></span>
+          </div>
+          <span id="trend-keyboard-hint" class="sr-only"></span>
+          <div id="trend-container"></div>
+        </section>
+
+        <div class="sec-head">
+          <span id="devices-heading" class="sec-title">Devices</span>
+          <span id="devices-meta" class="sec-meta"></span>
+        </div>
+        <section id="devices-list" class="list" aria-label="Devices"></section>
+
+        <div class="sec-head sec-head-tabs">
+          <div id="breakdown-tabs" class="segs segs-compact" role="tablist" aria-label="Usage breakdown"></div>
+          <span id="breakdown-meta" class="sec-meta"></span>
+        </div>
+        <section id="breakdown-list" class="list" aria-label="Breakdown"></section>
+      </div>
+      <section id="analysis-page" class="hidden" aria-labelledby="analysis-btn">
+        <div id="analysis-content" aria-live="polite"></div>
+      </section>
+
+      <footer id="sync-footer" class="sync-footer"></footer>
+    </div>
+
+    <section id="settings-drawer" class="sheet hidden" aria-labelledby="drawer-title">
+      <h2 id="drawer-title" class="sr-only">Multi-Device Usage settings</h2>
+      <form id="settings-form" class="sheet-body">
+        <header class="usage-head settings-head">
+          <div id="settings-tabs" class="segs settings-tabs" role="tablist" aria-labelledby="drawer-title">
+            <button id="settings-tab-general" class="opt on" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-general" tabindex="0"></button>
+            <button id="settings-tab-repo" class="opt" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-repo" tabindex="-1"></button>
+          </div>
+          <span class="plugin-version">v<!--PLUGIN_VERSION--></span>
+        </header>
+        <div id="settings-panel-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
+          <div class="list settings-group">
+            <div class="field">
+              <label id="lbl-lang" for="cfg-lang"></label>
+              <select id="cfg-lang" name="lang">
+                <option value="auto" id="opt-lang-auto"></option>
+                <option value="en" id="opt-lang-en"></option>
+                <option value="zh" id="opt-lang-zh"></option>
+              </select>
+            </div>
+            <div class="field">
+              <label id="lbl-device-name" for="cfg-device-name"></label>
+              <input id="cfg-device-name" name="deviceName" type="text" maxlength="80" aria-describedby="lbl-device-name-help">
+              <p id="lbl-device-name-help" class="field-help muted"></p>
+            </div>
+            <div class="field">
+              <label id="lbl-device-id" for="cfg-device-id"></label>
+              <input id="cfg-device-id" type="text" readonly class="mono">
+            </div>
+          </div>
+          <div class="list settings-group">
+            <div class="field">
+              <label for="cfg-filter-forwarded" id="lbl-filter-forwarded"></label>
+              <input id="cfg-filter-forwarded" name="filterForwarded" type="checkbox" aria-describedby="lbl-filter-forwarded-help">
+              <p id="lbl-filter-forwarded-help" class="field-help muted"></p>
+            </div>
+            <div class="field">
+              <label id="lbl-auto-sync-interval" for="cfg-auto-sync-interval"></label>
+              <select id="cfg-auto-sync-interval" name="autoSyncIntervalMin" aria-describedby="lbl-auto-sync-help">
+                <option value="0"></option>
+                <option value="3" selected></option>
+                <option value="15"></option>
+                <option value="30"></option>
+                <option value="60"></option>
+              </select>
+              <p id="lbl-auto-sync-help" class="field-help muted"></p>
+            </div>
+          </div>
+          <details id="settings-logging" class="list settings-advanced">
+            <summary id="lbl-settings-logging"></summary>
+            <div class="field">
+              <label id="lbl-log-level" for="cfg-log-level"></label>
+              <select id="cfg-log-level" name="logLevel" aria-describedby="lbl-log-level-help">
+                <option id="opt-log-off" value="off" selected></option>
+                <option id="opt-log-error" value="error"></option>
+                <option id="opt-log-warn" value="warn"></option>
+                <option id="opt-log-info" value="info"></option>
+                <option id="opt-log-debug" value="debug"></option>
+              </select>
+              <p id="lbl-log-level-help" class="field-help muted"></p>
+            </div>
             <div class="field">
               <label id="lbl-log-max-size" for="cfg-log-max-size"></label>
               <select id="cfg-log-max-size" name="logMaxSizeMb" aria-describedby="lbl-log-retention-help">
@@ -147,62 +159,64 @@
                 <option value="10">10</option>
               </select>
             </div>
-          </div>
-          <p id="lbl-log-retention-help" class="field-help muted"></p>
-          <div class="field">
-            <label id="lbl-log-file" for="cfg-log-file"></label>
-            <input id="cfg-log-file" type="text" readonly class="mono">
-          </div>
-          <div class="log-actions">
-            <button id="view-logs-btn" type="button" class="pill-btn"></button>
-            <button id="clear-logs-btn" type="button" class="link-btn"></button>
-          </div>
-          <pre id="log-preview" class="log-preview mono hidden" aria-live="polite"></pre>
-        </details>
-      </div>
-      <div id="settings-panel-repo" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-repo">
-        <div class="field">
-          <label id="lbl-repo" for="cfg-repo"></label>
-          <input id="cfg-repo" name="repo" type="text" autocomplete="off" spellcheck="false">
+            <p id="lbl-log-retention-help" class="field-help muted"></p>
+            <div class="field">
+              <label id="lbl-log-file" for="cfg-log-file"></label>
+              <input id="cfg-log-file" type="text" readonly class="mono">
+            </div>
+            <div class="log-actions">
+              <button id="view-logs-btn" type="button" class="pill-btn"></button>
+              <button id="clear-logs-btn" type="button" class="link-btn"></button>
+            </div>
+            <pre id="log-preview" class="log-preview mono hidden" aria-live="polite"></pre>
+          </details>
         </div>
-        <div class="field-row">
-          <div class="field">
-            <label id="lbl-branch" for="cfg-branch"></label>
-            <input id="cfg-branch" name="branch" type="text" autocomplete="off" spellcheck="false">
+        <div id="settings-panel-repo" class="settings-panel hidden" role="tabpanel" aria-labelledby="settings-tab-repo">
+          <div class="list settings-group">
+            <div class="field">
+              <label id="lbl-repo" for="cfg-repo"></label>
+              <input id="cfg-repo" name="repo" type="text" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label id="lbl-branch" for="cfg-branch"></label>
+              <input id="cfg-branch" name="branch" type="text" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label id="lbl-prefix" for="cfg-prefix"></label>
+              <input id="cfg-prefix" name="prefix" type="text" autocomplete="off" spellcheck="false">
+            </div>
           </div>
-          <div class="field">
-            <label id="lbl-prefix" for="cfg-prefix"></label>
-            <input id="cfg-prefix" name="prefix" type="text" autocomplete="off" spellcheck="false">
+          <div class="list settings-group">
+            <div class="field">
+              <label id="lbl-token" for="cfg-token"></label>
+              <input id="cfg-token" name="githubToken" type="password" autocomplete="new-password">
+              <div id="token-status-row" class="token-status-row">
+                <span id="token-hint" class="muted"></span>
+                <button id="clear-token-btn" type="button" class="link-btn hidden"></button>
+              </div>
+              <p id="lbl-token-help" class="field-help muted"></p>
+            </div>
+            <div class="field">
+              <label for="cfg-push-enabled" id="lbl-push-enabled"></label>
+              <input id="cfg-push-enabled" name="pushEnabled" type="checkbox">
+            </div>
           </div>
+          <details id="settings-advanced" class="list settings-advanced">
+            <summary id="lbl-settings-advanced"></summary>
+            <div class="field">
+              <label id="lbl-push-interval" for="cfg-push-interval"></label>
+              <input id="cfg-push-interval" name="pushIntervalSec" type="number" min="30" max="86400" step="10">
+            </div>
+          </details>
         </div>
-        <div class="field">
-          <label id="lbl-token" for="cfg-token"></label>
-          <input id="cfg-token" name="githubToken" type="password" autocomplete="new-password">
-          <div id="token-status-row" class="token-status-row">
-            <span id="token-hint" class="muted"></span>
-            <button id="clear-token-btn" type="button" class="link-btn hidden"></button>
-          </div>
-          <p id="lbl-token-help" class="field-help muted"></p>
+        <div id="drawer-feedback" class="feedback hidden" aria-live="polite"></div>
+        <div class="sheet-footer">
+          <button id="test-conn-btn" type="button" class="pill-btn hidden"></button>
+          <button id="save-cfg-btn" type="button" class="pill-btn pill-btn-primary"></button>
         </div>
-        <label class="checkbox-row">
-          <input id="cfg-push-enabled" name="pushEnabled" type="checkbox">
-          <span id="lbl-push-enabled"></span>
-        </label>
-        <details id="settings-advanced" class="settings-advanced">
-          <summary id="lbl-settings-advanced"></summary>
-          <div class="field">
-            <label id="lbl-push-interval" for="cfg-push-interval"></label>
-            <input id="cfg-push-interval" name="pushIntervalSec" type="number" min="30" max="86400" step="10">
-          </div>
-        </details>
-      </div>
-      <div id="drawer-feedback" class="feedback hidden" aria-live="polite"></div>
-      <div class="sheet-footer">
-        <button id="test-conn-btn" type="button" class="pill-btn hidden"></button>
-        <button id="save-cfg-btn" type="button" class="pill-btn pill-btn-primary"></button>
-      </div>
-    </form>
-  </aside>
+      </form>
+    </section>
+  </main>
 
   <!--MULTI_USAGE_BOOTSTRAP-->
   <script type="module" src="./app.js"></script>

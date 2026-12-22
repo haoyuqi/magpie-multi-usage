@@ -17,3 +17,6 @@ tmp/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local requirements and planning documents
+/local-docs/

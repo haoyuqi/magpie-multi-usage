@@ -353,7 +353,7 @@ describe("http-server, launcher, and plugin lifecycle", () => {
         assert.equal(nav.text.includes(handle.token), true);
         const badge = `<span class="plugin-version">v${PLUGIN_VERSION}</span>`;
         assert.equal(nav.text.split(badge).length - 1, 1);
-        assert.ok(nav.text.split('id="settings-drawer"')[1].split("<form")[0].includes(badge));
+        assert.ok(nav.text.split('class="usage-head settings-head"')[1].split("</header>")[0].includes(badge));
         assert.equal(nav.headers["set-cookie"], undefined);
         assert.equal(nav.headers["access-control-allow-origin"], undefined);
         assert.match(String(nav.headers["content-security-policy"]), /nonce-/);
@@ -1481,12 +1481,12 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           assert.equal(res.status, 200);
         }
         assert.deepEqual(calls, [
-          { range: "7d", deviceFilter: "all", ingest: true, push: true, pull: true, pullIfStale: false, forcePush: true },
-          { range: "today", deviceFilter: "1111111111111111", ingest: true, push: false, pull: false, pullIfStale: true, forcePush: false },
-          { range: "7d", deviceFilter: "all", ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false },
-          { range: "7d", deviceFilter: "all", ingest: true, push: false, pull: true, pullIfStale: false, forcePush: true },
-          { range: "7d", deviceFilter: "all", ingest: true, push: true, pull: false, pullIfStale: false, forcePush: true },
-          { range: "7d", deviceFilter: "all", ingest: true, push: false, pull: false, pullIfStale: false, forcePush: false },
+          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: true, pullIfStale: false, forcePush: true },
+          { compare: true, range: "today", deviceFilter: "1111111111111111", ingest: true, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { compare: true, range: "7d", deviceFilter: "all", ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: true, pullIfStale: false, forcePush: true },
+          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: false, pullIfStale: false, forcePush: true },
+          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: false, pullIfStale: false, forcePush: false },
         ]);
       } finally {
         await handle.close();

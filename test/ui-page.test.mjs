@@ -789,7 +789,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(saveBtn.getAttribute("type"), "button");
 
       const drawer = document.getElementById("settings-drawer");
-      const backdrop = document.getElementById("drawer-backdrop");
+      const usagePages = document.getElementById("usage-pages");
       const feedback = document.getElementById("drawer-feedback");
       const settingsBtn = document.getElementById("settings-btn");
       const form = document.getElementById("settings-form");
@@ -925,7 +925,7 @@ describe("real dashboard page controller (offline)", () => {
         { message: "config error feedback did not render" },
       );
       assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when config save fails");
-      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.equal(usagePages.classList.contains("hidden"), true);
       assert.ok(feedback.classList.contains("err"));
 
       // 2) Post-save /api/refresh HTTP error keeps Settings open and displays the error.
@@ -945,7 +945,7 @@ describe("real dashboard page controller (offline)", () => {
         { message: "refresh error feedback did not render" },
       );
       assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when refresh fails");
-      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.equal(usagePages.classList.contains("hidden"), true);
       assert.ok(feedback.classList.contains("err"));
       assert.deepEqual(configPosts.at(-1), {
         lang: "en",
@@ -977,7 +977,7 @@ describe("real dashboard page controller (offline)", () => {
         { message: "push error feedback did not render" },
       );
       assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open when push fails");
-      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.equal(usagePages.classList.contains("hidden"), true);
       assert.ok(feedback.classList.contains("err"));
 
       // 4) Per-device pull error without top-level pull.error keeps Settings open.
@@ -998,7 +998,7 @@ describe("real dashboard page controller (offline)", () => {
         { message: "per-device pull error feedback did not render" },
       );
       assert.equal(drawer.classList.contains("hidden"), false, "drawer must stay open on per-device pull failure");
-      assert.equal(backdrop.classList.contains("hidden"), false);
+      assert.equal(usagePages.classList.contains("hidden"), true);
       assert.ok(feedback.classList.contains("err"));
 
       // 5) Successful Save & Sync click auto-closes Settings and falls back focus
@@ -1012,7 +1012,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(configPosts.at(-1).repo, "alice/private-usage");
       assert.equal(configPosts.at(-1).deviceName, "dev-service");
       assert.equal(drawer.classList.contains("hidden"), true, "settings drawer should auto-close after save & sync");
-      assert.equal(backdrop.classList.contains("hidden"), true, "settings backdrop should auto-close after save & sync");
+      assert.equal(usagePages.classList.contains("hidden"), false, "usage pages should return after save & sync");
       assert.equal(document.activeElement, settingsBtn, "focus must fall back to settings button when opener is detached");
 
       // 6) Reopen via #settings-btn and save via Enter key in input.
@@ -1026,8 +1026,9 @@ describe("real dashboard page controller (offline)", () => {
       assertSelectedTab(generalTab);
       assert.equal(advanced.hasAttribute("open"), false);
       interval.value = "60";
-      fireEvent(document.getElementById("drawer-close"), "click");
-      assert.equal(document.activeElement, settingsBtn);
+      fireEvent(document.getElementById("overview-btn"), "click");
+      assert.equal(settingsBtn.getAttribute("aria-current"), null);
+      settingsBtn.focus();
       fireEvent(settingsBtn, "click");
       await settleUntil(() => interval.value === "0", {
         message: "saved Manual interval did not reload after discarding a draft",
@@ -1045,7 +1046,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(configPosts.at(-1).deviceName, "dev-service-2");
       assert.equal(configPosts.at(-1).autoSyncIntervalMin, 0);
       assert.equal(drawer.classList.contains("hidden"), true, "settings drawer should auto-close after Enter save");
-      assert.equal(backdrop.classList.contains("hidden"), true);
+      assert.equal(usagePages.classList.contains("hidden"), false);
       assert.equal(document.activeElement, settingsBtn, "focus should return to settings button after Enter save");
 
       // Test connection must read top-level canPush from /api/test-connection
@@ -1124,7 +1125,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.equal(configPosts.length, postsBeforeTestConnection);
 
       // A failed reload exposes only the error and retries the read on reopen.
-      fireEvent(document.getElementById("drawer-close"), "click");
+      fireEvent(document.getElementById("overview-btn"), "click");
       configGetError = "Offline config unavailable";
       settingsBtn.focus();
       fireEvent(settingsBtn, "click");
@@ -1134,10 +1135,10 @@ describe("real dashboard page controller (offline)", () => {
       );
       assert.equal(drawer.classList.contains("hidden"), false);
       assert.equal(form.hasAttribute("inert"), false);
-      assert.equal(document.activeElement, document.getElementById("drawer-close"));
+      assert.equal(document.activeElement, settingsBtn);
       assert.equal(saveBtn.disabled, false);
 
-      fireEvent(document.getElementById("drawer-close"), "click");
+      fireEvent(document.getElementById("overview-btn"), "click");
       configGetError = null;
       fireEvent(settingsBtn, "click");
       await settleUntil(() => !form.hasAttribute("inert") && deviceId.value === "1111111111111111", {
@@ -1616,7 +1617,7 @@ describe("real dashboard page controller (offline)", () => {
       fireEvent(document, "visibilitychange");
       await settleUntil(() => true);
       assert.equal(refreshCalls.length, 3, "open settings drawer must suppress resume refresh");
-      fireEvent(document.getElementById("drawer-close"), "click");
+      fireEvent(document.getElementById("overview-btn"), "click");
 
       // Active loading suppresses resume, then after loading finishes, resume runs once cooldown has passed.
       manualRefreshGate = Promise.withResolvers();
@@ -1992,7 +1993,7 @@ describe("real dashboard page controller (offline)", () => {
         await settleUntil(() => resolveHeldSave !== null, {
           message: "held save request did not start",
         });
-        fireEvent(document.getElementById("drawer-close"), "click");
+        fireEvent(document.getElementById("overview-btn"), "click");
         assert.equal(document.getElementById("settings-drawer").classList.contains("hidden"), true);
         fireEvent(document.getElementById("settings-btn"), "click");
         await settleUntil(() => !document.getElementById("settings-form").hasAttribute("inert"), {
@@ -2044,6 +2045,11 @@ describe("real dashboard page controller (offline)", () => {
       cost: 1.23,
       totalTokens: 89_052_468,
       cacheHitRatio: 0.934,
+    };
+    summary.comparison = {
+      startDay: "2026-03-01", endDay: "2026-03-07", endHour: null,
+      current: { totalTokens: 150, input: 20, output: 10, cacheHitRatio: 0.85, cost: 1 },
+      previous: { totalTokens: 100, input: 0, output: 20, cacheHitRatio: 0.8, cost: 1 },
     };
     summary.devices[0].totals = {
       calls: 50,
@@ -2098,33 +2104,28 @@ describe("real dashboard page controller (offline)", () => {
           message: "KPI strip did not render",
         });
 
-        // KPI strip: Total Tokens & Cache read values and compact sub-lines
         const kpis = findAllByClass(document.getElementById("kpi-strip"), "kpi");
-        const totalKpi = kpis[0];
-        assert.equal(totalKpi.children[0].textContent, "89.05M");
-        assert.equal(totalKpi.children[0].title, "89,052,468");
-        const totalSub = totalKpi.children[2];
-        assert.equal(totalSub.title, "5,871,234 in · 626,312 out · 82,554,922 cache");
-        const totalSubSpans = totalSub.children.filter((node) => node.tagName === "SPAN");
-        assert.deepEqual(
-          totalSubSpans.map((node) => [node.textContent, node.title]),
-          [
-            ["5.87M in", "5,871,234"],
-            ["626.3K out", "626,312"],
-            ["82.55M cache", "82,554,922"],
-          ],
-        );
-
-        const cacheKpi = kpis[1];
-        assert.equal(cacheKpi.children[0].textContent, "82.54M");
-        assert.equal(cacheKpi.children[0].title, "82,542,577");
-        const cacheSub = cacheKpi.children[2];
-        assert.equal(cacheSub.title, "hit rate 93.4% · 12,345 written");
-        const cacheSubSpans = cacheSub.children.filter((node) => node.tagName === "SPAN");
-        assert.deepEqual(
-          cacheSubSpans.map((node) => [node.textContent, node.title]),
-          [["12.3K written", "12,345"]],
-        );
+        assert.deepEqual(kpis.map((tile) => tile.children[0].textContent), ["89.05M", "91", "93.4%", "$1.23"]);
+        assert.equal(kpis[0].children[0].title, "89,052,468");
+        assert.equal(findAllByClass(document.getElementById("kpi-strip"), "kpi-change").length, 0);
+        assert.equal(document.getElementById("analysis-label").textContent, "Details");
+        const toggle = document.getElementById("analysis-btn");
+        fireEvent(toggle, "click");
+        assert.ok(document.getElementById("overview-page").classList.contains("hidden"));
+        assert.ok(!document.getElementById("analysis-page").classList.contains("hidden"));
+        const changes = findAllByClass(document.getElementById("analysis-content"), "kpi-change");
+        assert.deepEqual(changes.map((node) => node.textContent), ["+50%", "—", "+5 pp", "0%", "—", "−50%", "—", "—"]);
+        assert.match(changes[4].title, /Zero baseline/);
+        assert.equal(toggle.getAttribute("aria-current"), "page");
+        fireEvent(toggle, "click");
+        assert.equal(toggle.getAttribute("aria-current"), "page");
+        fireEvent(document.getElementById("settings-btn"), "click");
+        assert.equal(document.getElementById("settings-btn").getAttribute("aria-current"), "page");
+        assert.ok(document.getElementById("usage-pages").classList.contains("hidden"));
+        fireEvent(document.getElementById("overview-btn"), "click");
+        assert.equal(document.getElementById("overview-btn").getAttribute("aria-current"), "page");
+        assert.ok(document.getElementById("analysis-page").classList.contains("hidden"));
+        assert.equal(document.getElementById("kpi-strip").children[0], kpis[0]);
 
         // Trend chart: model ranking, active bucket readout, and daily-only note
         const rankLabels = findAllByClass(document.getElementById("trend-container"), "trend-rank-label");

@@ -33,7 +33,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ### Where to add the token
 
-- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → click the **Settings** (gear) icon in the top-right toolbar (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
+- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → select **Settings** in the sidebar or bottom navigation (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
 - **Headless `magpie serve` nodes**: configure settings via the [Headless CLI](cli.md) (`magpie-multi-usage config set ...` and `config set-token --stdin`), pass `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, or place the token in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
 
 > [!CAUTION]
@@ -41,7 +41,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ## 3. Settings page walkthrough
 
-Open **Multi-Device Usage → Settings**. Use the tabs at the top to switch between **General** and **Sync Repository**. Both tabs use the same **Save and sync** action. The controls become editable after the saved settings load.
+Open **Multi-Device Usage → Settings**. Use the toolbar next to the version number to switch between **General** and **Sync Repository**. Both tabs use the same **Save and sync** action. The controls become editable after the saved settings load.
 
 ### General
 
@@ -64,7 +64,7 @@ Expand **Logging** at the bottom of **Settings → General** to capture redacted
 | **Retained files** | `logMaxFiles` | `3` | Total log files retained including the active file and `.1..N` archives (`1`, `3`, `5`, or `10`). Disabled live when effective logging is off. |
 | **Log file path** | *(read-only)* | `<dataDir>/logs/plugin.jsonl` | Active validated log target (displays **Disabled** if an override path is unsafe or conflicting), with **View recent logs** and **Clear logs** actions. |
 
-**Clear logs** invalidates any running preview request and disables **View recent logs** until the clear finishes. If rotation keeps the preview from obtaining a consistent read, Settings asks you to retry. If settings are saved but log retention is deferred, the dialog stays open and shows the reason.
+**Clear logs** invalidates any running preview request and disables **View recent logs** until the clear finishes. If rotation keeps the preview from obtaining a consistent read, Settings asks you to retry. If settings are saved but log retention is deferred, the Settings page stays open and shows the reason.
 
 ### Sync Repository
 

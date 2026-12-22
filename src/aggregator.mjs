@@ -246,6 +246,8 @@ const MAX_TIMEZONE_CACHES = 16;
 const MAX_HOUR_PROJECTIONS_PER_ZONE = 4096;
 const timezoneHourFormatters = new Map();
 const timezoneHourProjections = new Map();
+// Internal only. Keep the public trend and serialized summary unchanged.
+const splitRemoteHours = new WeakMap();
 
 function getCachedUtcHourProjection(utcHourKey, timeZone) {
   if (timeZone === "UTC" || timeZone === "Etc/UTC") {
@@ -796,7 +798,7 @@ export function buildDeviceManifest({
   };
 }
 
-function shiftCalendarDay(dayString, offsetDays) {
+export function shiftCalendarDay(dayString, offsetDays) {
   if (!isValidCalendarDay(dayString)) {
     throw new AggregatorError("INVALID_DAY", `Invalid YYYY-MM-DD date: ${dayString}`);
   }
@@ -1074,6 +1076,7 @@ export function aggregateDevices({
   const deviceSummaries = [];
   const hourlyRows = [];
   const remoteHourBuckets = new Map();
+  const splitHours = [];
   let hasHourlySource = false;
   let verifiedDeviceCount = 0;
   let staleDeviceCount = 0;
@@ -1234,6 +1237,14 @@ export function aggregateDevices({
             continue;
           }
           const projected = getCachedUtcHourProjection(hourKey, effectiveTimeZone);
+          if (included && range === "today" && hasAnyMetric(hourBucket)
+              && effectiveTimeZone !== "UTC" && effectiveTimeZone !== "Etc/UTC") {
+            // A UTC bucket can span two civil hours, including across midnight.
+            const last = formatHourPartsWith(timezoneHourFormatters.get(effectiveTimeZone), `${hourKey}:59:59Z`);
+            if (last.hour !== projected.hour || last.day !== projected.day) {
+              splitHours.push([projected, last]);
+            }
+          }
           recordBucket(projected.day, hourBucket, projected.hour);
         }
         if (minHourKey !== null) {
@@ -1320,7 +1331,7 @@ export function aggregateDevices({
     availability,
   });
 
-  return {
+  const summary = {
     range,
     deviceFilter,
     bounds,
@@ -1343,4 +1354,36 @@ export function aggregateDevices({
     topAgents: sortBreakdownEntries(agentMap),
     topProviders: sortBreakdownEntries(providerMap),
   };
+  if (splitHours.length) splitRemoteHours.set(summary.trend, splitHours);
+  return summary;
+}
+
+function crossesComparisonBoundary(trend, hour) {
+  const inside = (part) => part.day === trend.startDay && part.hour < hour;
+  return splitRemoteHours.get(trend)?.some(([first, last]) => inside(first) !== inside(last));
+}
+
+// Hourly snapshots cannot distinguish minutes within the current hour.
+export function compareUsage(current, previous, hour) {
+  const hourly = current.range === "today";
+  const window = { ...previous.bounds, endHour: hourly ? hour : null };
+  const incompleteHistory = previous.devices.some(({ deviceId, coverage }) =>
+    (previous.deviceFilter === "all" || previous.deviceFilter === deviceId)
+    && coverage.firstDay > window.startDay);
+  if (incompleteHistory || current.trend.availability !== "ok" || previous.trend.availability !== "ok"
+      || !previous.daily.length || (hourly && (!hour || current.trend.dailyOnly || previous.trend.dailyOnly
+        || crossesComparisonBoundary(current.trend, hour) || crossesComparisonBoundary(previous.trend, hour)))) {
+    return { ...window, unavailable: true };
+  }
+  const metrics = (summary) => {
+    const totals = hourly ? sumPointMetrics(summary.trend.points.slice(0, hour)) : summary.totals;
+    const { input, output, cacheRead, cacheWrite, cost } = totals;
+    return {
+      totalTokens: computeTotalTokens(totals), calls: totals.calls, input, output, cacheRead, cacheWrite, cost,
+      cacheHitRatio: input + cacheRead + cacheWrite ? computeCacheHitRatio(totals) : null,
+    };
+  };
+  const baseline = metrics(previous);
+  if (!hasAnyMetric(baseline)) return { ...window, unavailable: true };
+  return { ...window, current: metrics(current), previous: baseline };
 }

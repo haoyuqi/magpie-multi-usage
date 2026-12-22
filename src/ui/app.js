@@ -55,6 +55,7 @@ const state = {
   lang: "en",
   langPref: "auto",
   queryLang: "",
+  usagePage: "overview",
   range: "7d",
   device: "all",
   breakdownTab: "agents",
@@ -255,11 +256,10 @@ function formatDevicesCount(count) {
 function renderStaticText() {
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = t(state.lang, "title");
+  renderPageSelection();
 
   document.getElementById("refresh-btn").title = t(state.lang, "refresh");
   document.getElementById("refresh-btn").setAttribute("aria-label", t(state.lang, "refresh"));
-  document.getElementById("settings-btn").title = t(state.lang, "settings");
-  document.getElementById("settings-btn").setAttribute("aria-label", t(state.lang, "settings"));
 
   document.getElementById("devices-heading").textContent = t(state.lang, "devicesHeading");
   document.getElementById("devices-meta").textContent = t(state.lang, "devicesHint");
@@ -268,7 +268,6 @@ function renderStaticText() {
   document.getElementById("trend-keyboard-hint").textContent = t(state.lang, "trendKeyboardHint");
 
   document.getElementById("drawer-title").textContent = t(state.lang, "drawerTitle");
-  document.getElementById("drawer-close").setAttribute("aria-label", t(state.lang, "close"));
   document.getElementById("settings-tab-general").textContent = t(state.lang, "settingsGeneral");
   document.getElementById("settings-tab-repo").textContent = t(state.lang, "settingsSyncRepo");
   document.getElementById("lbl-settings-advanced").textContent = t(state.lang, "settingsAdvanced");
@@ -440,59 +439,128 @@ function renderBanners(summary) {
   }
 }
 
+function comparisonBadge(comparison, key) {
+  const label = (id) => t(state.lang, id);
+  const badge = el("span", "kpi-change", "—");
+  const { startDay, endDay, endHour, current, previous } = comparison;
+  const rate = key === "cacheHitRatio";
+  const period = endHour == null
+    ? startDay + " – " + endDay
+    : startDay + " 00:00–" + String(endHour).padStart(2, "0") + ":00 · " + label("kpiHours");
+  const before = previous?.[key];
+  const after = current?.[key];
+  let detail;
+  if (before == null || after == null) {
+    detail = label("kpiMissing");
+  } else if (!rate && before === 0) {
+    detail = label("kpiZero");
+  } else {
+    const delta = (after - before) * 100 / (rate ? 1 : before);
+    const magnitude = Math.abs(delta);
+    const value = magnitude > 0 && magnitude < 0.05 ? "<0.1" : magnitude.toLocaleString("en-US", { maximumFractionDigits: 1 });
+    const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
+    badge.textContent = sign + value + (rate ? " " + label("kpiPoints") : "%");
+    const format = rate ? formatPercent : key === "cost" ? formatUsd : formatExactNumber;
+    detail = format(before) + " → " + format(after);
+  }
+  badge.title = label("kpiVersus") + " " + period + " · " + detail;
+  badge.tabIndex = 0;
+  badge.setAttribute("aria-label", badge.textContent + " · " + badge.title);
+  return badge;
+}
+
+function renderPageSelection() {
+  const settings = isSettingsDrawerOpen();
+  const current = settings ? "settings" : state.usagePage;
+  document.getElementById("page-nav").setAttribute("aria-label", t(state.lang, "title"));
+  for (const page of ["overview", "analysis", "settings"]) {
+    const button = document.getElementById(page + "-btn");
+    document.getElementById(page + "-label").textContent = t(state.lang, page);
+    if (page === current) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  document.getElementById("usage-pages").classList.toggle("hidden", settings);
+  document.getElementById("overview-page").classList.toggle("hidden", state.usagePage !== "overview");
+  document.getElementById("analysis-page").classList.toggle("hidden", state.usagePage !== "analysis");
+}
+
+const OVERVIEW_METRICS = [
+  ["totalTokens", "kpiTotalTokens"], ["calls", "kpiRequests"],
+  ["cacheHitRatio", "kpiHit"], ["cost", "kpiCost"],
+];
+
+function metricValue(metrics, key, tag) {
+  const value = metrics?.[key];
+  if (value == null) return el(tag, "", "—");
+  if (key === "cost") return el(tag, "cost-val", formatUsd(value));
+  if (key === "calls") return el(tag, "", formatExactNumber(value));
+  if (key === "cacheHitRatio") {
+    const empty = metrics.input + metrics.cacheRead + metrics.cacheWrite === 0;
+    return el(tag, "", empty ? "—" : formatPercent(value));
+  }
+  return elCompactToken(tag, "", value);
+}
+
 function renderKpis(summary) {
   const strip = document.getElementById("kpi-strip");
   strip.replaceChildren();
-  const totals = summary.totals || {};
-  const devices = summary.devices || [];
-  const cacheTotal = (totals.cacheRead || 0) + (totals.cacheWrite || 0);
-  const staleCount = devices.filter((d) => d.status === "stale" || d.status === "error").length;
-
-  const costSub = staleCount > 0
-    ? `${formatDevicesCount(devices.length)} · ${staleCount} ${t(state.lang, "cachedShort")}`
-    : formatDevicesCount(devices.length);
-
-  const tiles = [
-    {
-      valueEl: elCompactToken("b", "", totals.totalTokens),
-      label: t(state.lang, "kpiTotalTokens"),
-      subEl: buildTokenSub([
-        { value: totals.input, suffix: t(state.lang, "inShort") },
-        { value: totals.output, suffix: t(state.lang, "outShort") },
-        { value: cacheTotal, suffix: t(state.lang, "cacheShort") },
-      ]),
-    },
-    {
-      valueEl: elCompactToken("b", "", totals.cacheRead),
-      label: t(state.lang, "kpiCache"),
-      subEl: buildTokenSub([
-        `${t(state.lang, "kpiCacheHit")} ${formatPercent(totals.cacheHitRatio)}`,
-        { value: totals.cacheWrite, suffix: t(state.lang, "writtenShort") },
-      ]),
-    },
-    {
-      valueEl: el("b", "cost-val", formatUsd(totals.cost)),
-      label: t(state.lang, "kpiCost"),
-      subEl: el("small", "", costSub),
-    },
-    {
-      valueEl: el("b", "", formatExactNumber(totals.calls)),
-      label: t(state.lang, "kpiRequests"),
-      subEl: el(
-        "small",
-        "",
-        `${formatExactNumber(totals.errors)} ${t(state.lang, "kpiErrorsSuffix")} · ${formatExactNumber(totals.excludedForwarded)} ${t(state.lang, "kpiForwardedSuffix")}`,
-      ),
-    },
-  ];
-
-  for (const item of tiles) {
+  for (const [key, label] of OVERVIEW_METRICS) {
     const tile = el("div", "kpi");
-    tile.appendChild(item.valueEl);
-    tile.appendChild(el("span", "", item.label));
-    tile.appendChild(item.subEl);
+    tile.appendChild(metricValue(summary.totals, key, "b"));
+    tile.appendChild(el("span", "", t(state.lang, label)));
     strip.appendChild(tile);
   }
+}
+
+function renderAnalysis(summary) {
+  const content = document.getElementById("analysis-content");
+  const label = (id) => t(state.lang, id);
+  const comparison = summary.comparison;
+  const compare = summary.range !== "all";
+  const table = el("table", "comparison");
+  const header = el("thead");
+  const headings = el("tr");
+  const columns = compare ? ["metric", "currentPeriod", "previousPeriod", "change"] : ["metric", "currentPeriod"];
+  for (const key of columns) {
+    const cell = el("th", "", label(key));
+    cell.setAttribute("scope", "col");
+    headings.appendChild(cell);
+  }
+  header.appendChild(headings);
+  table.appendChild(header);
+
+  const body = el("tbody");
+  const rows = [
+    ...OVERVIEW_METRICS, ["input", "kpiInput"], ["output", "kpiOutput"],
+    ["cacheRead", "kpiCache"], ["cacheWrite", "cacheWritten"],
+  ];
+  for (const [key, name] of rows) {
+    const row = el("tr");
+    const heading = el("th", "", label(name));
+    heading.setAttribute("scope", "row");
+    row.appendChild(heading);
+    row.appendChild(metricValue(comparison?.current || summary.totals, key, "td"));
+    if (compare) {
+      row.appendChild(metricValue(comparison?.previous, key, "td"));
+      const change = el("td");
+      if (comparison) change.appendChild(comparisonBadge(comparison, key));
+      else change.textContent = "—";
+      row.appendChild(change);
+    }
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+  const note = el("p", "muted");
+  if (!compare) note.textContent = label("allComparison");
+  else if (!comparison?.current) note.textContent = label("kpiMissing");
+  else if (comparison.endHour != null) {
+    note.textContent = summary.todayDay + " " + label("kpiVersus") + " " + comparison.startDay
+      + " · " + label("kpiHours") + " 00:00–" + String(comparison.endHour).padStart(2, "0") + ":00";
+  } else {
+    note.textContent = summary.trend.startDay + " – " + summary.trend.endDay + " " + label("kpiVersus")
+      + " " + comparison.startDay + " – " + comparison.endDay;
+  }
+  content.replaceChildren(note, table);
 }
 
 function legacyTrend(summary) {
@@ -1057,6 +1125,7 @@ function renderDashboard({ footerOnly = false } = {}) {
     renderDeviceTabs(summary.devices || []);
     renderBanners(summary);
     renderKpis(summary);
+    renderAnalysis(summary);
     renderTrendChart(summary);
     renderDevicesList(summary);
     renderBreakdownList(summary);
@@ -1065,6 +1134,7 @@ function renderDashboard({ footerOnly = false } = {}) {
 }
 
 function renderSummaryPlaceholder(kpiKey, chartKey) {
+  document.getElementById("analysis-content").replaceChildren(el("div", "empty-state", t(state.lang, kpiKey)));
   document.getElementById("usage-cost").replaceChildren();
   renderDeviceTabs(state.deviceChoices || []);
   renderBanners({ devices: [], sync: state.sync || null });
@@ -1262,9 +1332,9 @@ async function openSettingsDrawer() {
   form.setAttribute("inert", "");
   form.classList.remove("settings-load-error");
   setFeedback("");
-  document.getElementById("drawer-backdrop").classList.remove("hidden");
   document.getElementById("settings-drawer").classList.remove("hidden");
-  document.getElementById("drawer-close").focus();
+  renderPageSelection();
+  document.getElementById("settings-btn").focus();
 
   const load = apiFetch("./api/config");
   state.settingsLoad = load;
@@ -1294,14 +1364,15 @@ async function openSettingsDrawer() {
   }
 }
 
-function closeSettingsDrawer() {
+function closeSettingsDrawer(restoreFocus = true) {
   const wasOpen = isSettingsDrawerOpen();
   state.settingsLoad = null;
-  document.getElementById("drawer-backdrop").classList.add("hidden");
   document.getElementById("settings-drawer").classList.add("hidden");
   if (wasOpen) {
     state.settingsGen += 1;
-    restoreSettingsFocus();
+    renderPageSelection();
+    if (restoreFocus) restoreSettingsFocus();
+    else state.settingsReturnFocus = null;
   }
 }
 
@@ -1666,6 +1737,14 @@ async function handleSaveSettings(event) {
 }
 
 function wireEvents() {
+  for (const page of ["overview", "analysis"]) {
+    document.getElementById(page + "-btn").addEventListener("click", () => {
+      state.usagePage = page;
+      if (isSettingsDrawerOpen()) closeSettingsDrawer(false);
+      else renderPageSelection();
+    });
+  }
+  document.getElementById("settings-btn").addEventListener("click", openSettingsDrawer);
   const tabs = Array.from(document.getElementById("settings-tabs").children);
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectSettingsTab(tab));
@@ -1713,9 +1792,6 @@ function wireEvents() {
     }
   });
   document.getElementById("refresh-btn").addEventListener("click", triggerRefresh);
-  document.getElementById("settings-btn").addEventListener("click", openSettingsDrawer);
-  document.getElementById("drawer-close").addEventListener("click", closeSettingsDrawer);
-  document.getElementById("drawer-backdrop").addEventListener("click", closeSettingsDrawer);
   document.getElementById("clear-token-btn").addEventListener("click", () => {
     state.clearTokenRequested = true;
     document.getElementById("cfg-token").value = "";
