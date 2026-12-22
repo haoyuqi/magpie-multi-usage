@@ -46,15 +46,46 @@ jobs:
           HOME="$FAKE_HOME" bun test test/
           HOME="$FAKE_HOME" bun test ./.github/scripts/release-notes.test.mjs
 
+  browser:
+    name: Dashboard (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install browser test dependencies outside the plugin
+        run: |
+          deps="$RUNNER_TEMP/browser"
+          npm install --prefix "$deps" --no-save --no-audit --no-fund @playwright/test@1.65.1 @fontsource-variable/inter@5.2.8
+          PLAYWRIGHT_BROWSERS_PATH="$deps/browsers" node "$deps/node_modules/playwright/cli.js" install --with-deps chromium --only-shell
+      - name: Run isolated browser tests
+        run: |
+          export E2E_BROWSER_DEPS="$RUNNER_TEMP/browser"
+          export PLAYWRIGHT_BROWSERS_PATH="$E2E_BROWSER_DEPS/browsers"
+          export HOME=$(mktemp -d)
+          trap 'rm -rf "$HOME"' EXIT
+          node "$E2E_BROWSER_DEPS/node_modules/playwright/cli.js" test --config .github/browser/playwright.config.mjs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: dashboard-image-diffs
+          path: ${{ runner.temp }}/browser/results/**/*.png
+          if-no-files-found: ignore
+          retention-days: 5
+
   ci-result:
     name: CI result
     if: always()
-    needs: [test-node, test-bun]
+    needs: [test-node, test-bun, browser]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required checks passed
         run: |
-          if [ "${{ needs.test-node.result }}" != "success" ] || [ "${{ needs.test-bun.result }}" != "success" ]; then
+          if [ "${{ needs.test-node.result }}" != "success" ] || [ "${{ needs.test-bun.result }}" != "success" ] || [ "${{ needs.browser.result }}" != "success" ]; then
             echo "One or more required test jobs failed."
             exit 1
           fi
