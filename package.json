@@ -59,22 +59,7 @@
         "option": "port"
       }
     },
-    "permissions": [],
-    "options": {
-      "port": 18792,
-      "dataDir": "",
-      "deviceName": "",
-      "repo": "",
-      "branch": "",
-      "prefix": "devices",
-      "pushEnabled": true,
-      "pushIntervalSec": 300,
-      "autoSyncIntervalMin": 3,
-      "filterForwarded": true,
-      "logLevel": "off",
-      "logMaxSizeMb": 2,
-      "logMaxFiles": 3
-    }
+    "permissions": []
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

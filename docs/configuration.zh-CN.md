@@ -109,6 +109,8 @@
 
 ### 插件选项（`magpie plugin options`）
 
+日常配置请使用「多端用量」页面的「设置」。插件不提供 JSON 示例，因此只有已在 Magpie 中保存插件选项时，插件列表才会显示「选项」。仍可通过 `magpie plugin options` 读写这些选项。
+
 通过 `magpie plugin options` 配置的值作为默认值；`<dataDir>/config.json` 中已保存的值优先级更高。
 CLI 只写入本次指定的覆盖项，并保留文件中已有的覆盖项。如果旧版 CLI 已写入非预期的覆盖项，可在设置页或通过 `config set` 恢复正确的值。
 

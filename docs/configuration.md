@@ -109,6 +109,8 @@ Omit the key or set it to `null` to use Magpie’s default usage chart colors in
 
 ### Plugin options (`magpie plugin options`)
 
+Use **Settings** in Multi-Device Usage for normal setup. The plugin supplies no JSON example, so Magpie hides **Options** unless host options are already saved. You can still read and write them with `magpie plugin options`.
+
 Options configured via `magpie plugin options` act as defaults; values saved in `<dataDir>/config.json` override them.
 CLI writes preserve this precedence by saving only the requested override and retaining existing file overrides. If an earlier CLI write already saved unintended overrides, restore the intended settings through Settings or `config set`.
 

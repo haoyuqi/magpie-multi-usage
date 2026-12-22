@@ -65,7 +65,7 @@ describe("package manifest and config", () => {
     assert.equal(buildDeviceManifest({ deviceId, pluginVersion: "custom" }).pluginVersion, "custom");
   });
 
-  it("declares zero runtime dependencies and zero secret keys in package.json", async () => {
+  it("keeps the service port mapping without publishing an options example or runtime dependencies", async () => {
     const pkgPath = path.resolve(import.meta.dirname, "..", "package.json");
     const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8"));
 
@@ -74,10 +74,8 @@ describe("package manifest and config", () => {
     assert.deepEqual(pkg.magpie.permissions, []);
     assert.equal(pkg.magpie.hooks, "./hooks.mjs");
 
-    const optionKeys = Object.keys(pkg.magpie.options);
-    for (const forbidden of ["token", "githubToken", "pat", "password", "passphrase", "secret"]) {
-      assert.equal(optionKeys.includes(forbidden), false, `Forbidden option key: ${forbidden}`);
-    }
+    assert.equal(Object.hasOwn(pkg.magpie, "options"), false);
+    assert.deepEqual(pkg.magpie.page.service, { port: 18792, option: "port" });
   });
 
   it("adds a three-minute automatic sync default to legacy files and validates every interval choice", async () => {

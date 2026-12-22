@@ -4,6 +4,7 @@ Include both languages of the CLI and configuration guides in the npm package so
 
 ## Runtime and dependencies
 
+- **Plugin manifest**: Keep `magpie.page.service.option` set to `port` for host port assignment. Omit `magpie.options` so Magpie does not offer a second settings editor based on sample values.
 - **Plugin version**: Change only `package.json` when bumping the version. Include the running version in the initial HTML only beside the Settings title so it remains visible if usage loading fails. Runtime modules import `PLUGIN_VERSION` from [src/version.mjs](../src/version.mjs).
 - **Pure ESM, zero runtime dependencies**: Every module in `src/` and `test/` uses standard ES modules and Node/Bun built-ins only (`node:crypto`, `node:fs/promises`, `node:http`, `node:os`, `node:path`, `node:test`, `node:assert/strict`).
 - **Dual-runtime compatibility (Bun + Node)**: Production code targets Magpie's bundled Bun plugin host and must run identically under Node 22+ and Bun without native addons or runtime-specific shims.
