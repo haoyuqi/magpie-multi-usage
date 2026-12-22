@@ -61,13 +61,16 @@ export const test = base.extend({
       assert.equal(synced.push.ok, true);
       await use({ origin, pagePort: server.port, api, device });
     } finally {
-      await server?.close();
+      // Chromium can leave speculative sockets open after the last assertion.
+      const closing = server?.close();
+      server?.server.closeAllConnections();
+      await closing;
       await relay?.close();
       if (gateway.listening) await new Promise(resolve => gateway.close(resolve));
       await fs.rm(root, { recursive: true, force: true });
     }
   },
-  ui: async ({ page, dashboard }, use) => {
+  ui: async ({ dashboard, page }, use) => {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const { origin } = dashboard;
