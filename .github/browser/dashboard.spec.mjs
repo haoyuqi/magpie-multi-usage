@@ -107,7 +107,15 @@ for (const width of [390, 768, 1100]) {
         const nav = await ui.locator("#page-nav").boundingBox();
         const usage = await ui.locator("#range-group").boundingBox();
         if (width <= 760) expect(nav.y + nav.height).toBe(900);
-        else expect(nav.x + nav.width).toBeLessThanOrEqual(usage.x);
+        else {
+          expect(nav.x + nav.width).toBeLessThanOrEqual(usage.x);
+          const buttons = ui.locator("#page-nav button");
+          await expect(buttons).toHaveText(["Overview", "Details", "Settings"]);
+          const [overview, details, settingsButton] = await buttons.evaluateAll(nodes =>
+            nodes.map(node => node.getBoundingClientRect().top));
+          expect(details - overview).toBeGreaterThan(0);
+          expect(settingsButton - details).toBeCloseTo(details - overview, 0);
+        }
         await screenshot("overview");
         await ui.locator("#analysis-btn").click();
         await expect(current).toHaveText("Details");

@@ -33,7 +33,7 @@ Create a GitHub **Fine-grained personal access token** scoped strictly to your d
 
 ### Where to add the token
 
-- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → select **Settings** in the sidebar or bottom navigation (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
+- **Magpie Desktop / `magpie web`**: open **Multi-Device Usage** → select **Settings** directly below **Details** in the sidebar or in the bottom navigation (or **Configure** in the banner) → open **Sync Repository** → paste the token into **GitHub Fine-grained PAT** → click **Test connection** → click **Save and sync**. The token is written locally to `<dataDir>/credentials.json` with `0600` permissions.
 - **Headless `magpie serve` nodes**: configure settings via the [Headless CLI](cli.md) (`magpie-multi-usage config set ...` and `config set-token --stdin`), pass `MAGPIE_MULTI_USAGE_GITHUB_TOKEN`, or place the token in a `0600`-mode `<dataDir>/credentials.json` file. See [Headless `magpie serve` setup](#5-headless-magpie-serve-setup) below.
 
 > [!CAUTION]

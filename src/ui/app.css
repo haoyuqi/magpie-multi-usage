@@ -203,10 +203,6 @@ select:focus-visible {
   font-weight: 500;
 }
 
-.page-nav button:last-child {
-  margin-top: auto;
-}
-
 .page-nav svg {
   width: 18px;
   height: 18px;
@@ -251,10 +247,6 @@ select:focus-visible {
     flex: 1;
     gap: 3px;
     padding: 5px 0;
-  }
-
-  .page-nav button:last-child {
-    margin-top: 0;
   }
 }
 

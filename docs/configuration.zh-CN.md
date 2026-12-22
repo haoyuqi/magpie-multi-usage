@@ -33,7 +33,7 @@
 
 ### 在插件中添加令牌
 
-- **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击左侧导航（窄窗口下位于底部）的 **设置**（或提示条中的 **去配置**）→ 打开 **同步仓库** → 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
+- **Magpie 桌面端 / `magpie web`**：打开 **多端用量** → 点击左侧 **详情** 下方的 **设置**（窄窗口下位于底部导航）（或提示条中的 **去配置**）→ 打开 **同步仓库** → 将令牌粘贴到 **GitHub Fine-grained PAT** → 点击 **测试连接** → 点击 **保存并同步**。令牌会以 `0600` 权限保存在本机 `<dataDir>/credentials.json`。
 - **无头 `magpie serve` 节点**：可使用[无头命令行（CLI）](cli.zh-CN.md)（`magpie-multi-usage config set ...` 与 `config set-token --stdin`）、通过环境变量 `MAGPIE_MULTI_USAGE_GITHUB_TOKEN` 提供，或写入 `0600` 权限的 `<dataDir>/credentials.json`。详见下方 [无头 `magpie serve` 配置](#5-无头-magpie-serve-配置)。
 
 > [!CAUTION]
