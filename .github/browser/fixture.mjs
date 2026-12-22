@@ -84,20 +84,6 @@ export const test = base.extend({
             '<iframe title="Usage" sandbox="allow-scripts" src="/"></iframe>',
         });
       }
-      // A pinned Latin font makes Linux screenshots independent of the host font set.
-      if (url.pathname === "/app.css") {
-        const response = await route.fetch();
-        return route.fulfill({ response, body: await response.text() + `
-          @font-face { font-family: Fixture; src: url(/inter.woff2); font-weight: 100 900; }
-          :root { --font: Fixture; --code: Fixture; }
-        ` });
-      }
-      if (url.pathname === "/inter.woff2") {
-        return route.fulfill({
-          path: require.resolve("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"),
-          headers: { "Access-Control-Allow-Origin": "*" }, contentType: "font/woff2",
-        });
-      }
       return route.continue();
     });
     await page.goto(origin + "/host");

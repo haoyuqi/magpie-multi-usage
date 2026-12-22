@@ -6,6 +6,7 @@ import {
   buildDeviceManifest,
   buildHourlyTrendPoints,
   buildMonthlySnapshot,
+  compareUsage,
   computeCacheHitRatio,
   computeMonthContentHash,
   computeMonthHoursHash,
@@ -22,6 +23,67 @@ import {
 } from "../src/aggregator.mjs";
 
 describe("aggregator", () => {
+  describe("dashboard comparisons", () => {
+    function today(hours, timeZone = "UTC", extra = [], deviceFilter = "all") {
+      const devices = [{ deviceId: "remote", months: [{ hours }] }, ...extra];
+      const summary = (todayDay) => aggregateDevices({ devices, deviceFilter, range: "today", todayDay, timeZone });
+      return compareUsage(summary("2026-03-03"), summary("2026-03-02"), 10);
+    }
+
+    it("does not establish a morning baseline from later calls or excluded forwards", () => {
+      const hours = { "2026-03-03T08": { calls: 1 } };
+      assert.equal(today({ ...hours, "2026-03-02T10": { calls: 1 } }).unavailable, true);
+      assert.equal(today({ ...hours, "2026-03-02T08": { excludedForwarded: 1 } }).unavailable, true);
+      const zero = today({ "2026-03-02T09": { calls: 1 } });
+      assert.equal(zero.previous.totalTokens, 0);
+      assert.equal(zero.previous.cacheHitRatio, null);
+      assert.equal(zero.current.calls, 0);
+    });
+
+    it("rejects selected remote usage crossing either completed-hour boundary only", () => {
+      const hours = { "2026-03-02T03": { calls: 1 }, "2026-03-03T03": { calls: 2 } };
+      const zone = "Asia/Kolkata";
+      // 04 UTC covers 09:30–10:30, and 18 UTC covers 23:30–00:30.
+      for (const key of ["2026-03-02T04", "2026-03-03T04", "2026-03-01T18", "2026-03-02T18"]) {
+        assert.equal(today({ ...hours, [key]: { calls: 1 } }, zone).unavailable, true, key);
+      }
+      const other = { deviceId: "other", months: [{ hours: { "2026-03-02T04": { calls: 1 } } }] };
+      assert.equal(today(hours, zone, [other], "remote").current.calls, 2);
+      assert.equal(today({ ...hours, "2026-03-03T04": { excludedForwarded: 1 } }, zone).previous.calls, 1);
+      assert.equal(today({ ...hours, "2026-03-03T05": { calls: 1 } }, zone).current.calls, 2);
+    });
+
+    for (const [range, start, end, next] of [
+      ["7d", "2026-03-18", "2026-03-24", "2026-03-25"],
+      ["30d", "2026-01-31", "2026-03-01", "2026-03-02"],
+    ]) {
+      it("compares adjacent " + range + " windows within the selected device", () => {
+        const days = {
+          "2026-01-30": { calls: 99 }, [start]: { calls: 1, input: 10 },
+          [end]: { calls: 2, input: 20 }, [next]: { calls: 4, input: 40 },
+          "2026-03-31": { calls: 8, input: 80 }, "2026-04-01": { calls: 99 },
+        };
+        const devices = [
+          { deviceId: "a", months: [{ days }] },
+          { deviceId: "b", months: [{ days: { [next]: { calls: 100 } } }] },
+        ];
+        const compare = (deviceFilter) => {
+          const summary = (todayDay) => aggregateDevices({ devices, deviceFilter, range, todayDay });
+          return compareUsage(summary("2026-03-31"), summary(end), 0);
+        };
+        const result = compare("a");
+        assert.equal(result.startDay, start);
+        assert.equal(result.endDay, end);
+        assert.equal(result.previous.calls, 3);
+        assert.equal(result.current.calls, 12);
+        assert.equal(result.previous.totalTokens, 30);
+        assert.equal(result.current.totalTokens, 120);
+        assert.equal(compare("all").unavailable, true);
+        assert.equal(compare("b").unavailable, true);
+      });
+    }
+  });
+
   it("reuses a feed normalizer across rows without sharing reporting zones between batches", () => {
     const normalizeUtc = createFeedRowNormalizer({ timeZone: "UTC" });
     const normalizeLosAngeles = createFeedRowNormalizer({ timeZone: "America/Los_Angeles" });

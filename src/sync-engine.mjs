@@ -8,7 +8,9 @@ import {
   buildMonthlySnapshotData,
   computeMonthContentHash,
   computeMonthHoursHash,
-  formatLocalDateParts,
+  compareUsage,
+  formatLocalHourParts,
+  shiftCalendarDay,
   getDateRangeBounds,
   isValidCalendarMonth,
   toUtcHourKey,
@@ -424,15 +426,17 @@ export function createSyncEngine({
   async function buildLocalSnapshots({ config, identity, revision, hourlyDay, bounds, includeHours = false }) {
     const months = await listLocalMonths(resolvedDataDir);
     const snapshots = [];
-    const hourMonth = hourlyDay?.slice(0, 7);
     const timestampIso = new Date(now()).toISOString();
     let hourRows = null;
 
     if (!includeHours) {
       for (const month of months) {
         const rows = await loadLocalMonthRows(resolvedDataDir, month);
-        if (month === hourMonth) {
-          hourRows = rows.filter((row) => row?.day === hourlyDay);
+        if (hourlyDay && (month === hourlyDay.slice(0, 7) || month === bounds?.startDay.slice(0, 7))) {
+          hourRows ??= [];
+          for (const row of rows) {
+            if (row?.day === hourlyDay || row?.day === bounds?.startDay) hourRows.push(row);
+          }
         }
         const snapshot = buildMonthlySnapshotData({
           deviceId: identity.deviceId,
@@ -1578,7 +1582,7 @@ export function createSyncEngine({
     await Promise.allSettled(operations);
   }
 
-  async function refreshUsage({ ingest = true, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay }) {
+  async function refreshUsage({ ingest = true, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay, compare }) {
     const localResult = ingest ? await ingestLocal() : { ok: true };
     let pushResult;
     if (!push) {
@@ -1602,7 +1606,7 @@ export function createSyncEngine({
     // A skipped pull changes no summarized data, so a remote-only refresh can
     // keep the already-rendered summary instead of rebuilding it.
     const summary = ingest || !pullResult.skipped
-      ? await engine.getSummary({ range, deviceFilter, todayDay })
+      ? await engine.getSummary({ range, deviceFilter, todayDay, compare })
       : null;
 
     return {
@@ -1616,7 +1620,7 @@ export function createSyncEngine({
     };
   }
 
-  async function readDashboardState({ range, deviceFilter, todayDay, persistFallback }, summaryOnly) {
+  async function readDashboardState({ range, deviceFilter, todayDay, persistFallback, compare }, summaryOnly) {
     await verifyPluginStorage();
     const config = await loadConfig(resolvedDataDir, { defaults });
     const identity = await resolveDeviceIdentity({
@@ -1638,7 +1642,12 @@ export function createSyncEngine({
       : 0;
 
     const reportingTimeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-    const effectiveToday = todayDay || formatLocalDateParts(new Date(now()), reportingTimeZone).day;
+    const clock = formatLocalHourParts(new Date(now()), reportingTimeZone);
+    const effectiveToday = todayDay || clock.day;
+    const bounds = getDateRangeBounds(range, effectiveToday);
+    const previousBounds = compare && bounds.startDay
+      ? getDateRangeBounds(range, shiftCalendarDay(bounds.startDay, -1))
+      : null;
     const [localBuilt, remoteDevices] = await Promise.all([
       effectiveIdentity.deviceId
         ? buildLocalSnapshots({
@@ -1646,7 +1655,9 @@ export function createSyncEngine({
             identity: effectiveIdentity,
             revision: pushRev,
             hourlyDay: range === "today" ? effectiveToday : undefined,
-            bounds: summaryOnly && range !== "all" ? getDateRangeBounds(range, effectiveToday) : undefined,
+            bounds: summaryOnly && bounds.startDay
+              ? { ...bounds, startDay: previousBounds?.startDay || bounds.startDay }
+              : undefined,
           })
         : Promise.resolve({ snapshots: [], hourRows: [] }),
       loadCachedRemoteDevices(effectiveIdentity.deviceId, config, state),
@@ -1666,14 +1677,22 @@ export function createSyncEngine({
       verified: localSyncStatus.status !== "error",
     };
 
-    const aggregated = aggregateDevices({
+    const selection = {
       devices: [localDevice, ...remoteDevices],
       range,
       deviceFilter,
       todayDay: effectiveToday,
       timeZone: reportingTimeZone,
       filterForwarded: config.filterForwarded,
-    });
+    };
+    const aggregated = aggregateDevices(selection);
+    if (previousBounds) {
+      const previous = aggregateDevices({
+        ...selection,
+        todayDay: previousBounds.endDay,
+      });
+      aggregated.comparison = compareUsage(aggregated, previous, clock.hour);
+    }
     if (!effectiveIdentity.deviceId && aggregated.devices[0]) {
       aggregated.devices[0] = { ...aggregated.devices[0], deviceId: null };
     }
@@ -1834,13 +1853,13 @@ export function createSyncEngine({
       return readDashboardState({ range, deviceFilter, todayDay, persistFallback }, false);
     },
 
-    async getSummary({ range = "7d", deviceFilter = "all", todayDay, persistFallback = true } = {}) {
-      const inspected = await readDashboardState({ range, deviceFilter, todayDay, persistFallback }, true);
+    async getSummary({ range = "7d", deviceFilter = "all", todayDay, compare = false, persistFallback = true } = {}) {
+      const inspected = await readDashboardState({ range, deviceFilter, todayDay, persistFallback, compare }, true);
       return inspected.summary;
     },
 
-    refresh({ ingest = true, push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay } = {}) {
-      const run = () => refreshUsage({ ingest, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay });
+    refresh({ ingest = true, push = true, pull = true, pullIfStale = false, forcePush = true, range = "7d", deviceFilter = "all", todayDay, compare = false } = {}) {
+      const run = () => refreshUsage({ ingest, push, pull, pullIfStale, forcePush, range, deviceFilter, todayDay, compare });
       if (!forcePush || (!push && !pull)) {
         return run();
       }

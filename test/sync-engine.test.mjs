@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { buildDeviceManifest, buildMonthlySnapshot, normalizeFeedRow } from "../src/aggregator.mjs";
+import { buildDeviceManifest, buildMonthlySnapshot, compareUsage, normalizeFeedRow } from "../src/aggregator.mjs";
 import { GITHUB_API_BASE_ENV, getConfigPaths, saveConfig, saveGitHubToken } from "../src/config.mjs";
 import { GitHubStoreError } from "../src/github-store.mjs";
 import {
@@ -61,6 +61,60 @@ function seedRemoteDevice(fakeGitHub, repo, { deviceId, displayName, rows, revis
 }
 
 describe("sync-engine", () => {
+  it("compares completed hours across months and keeps the current hour in the headline", async () => {
+    await withTempDir(async (dataDir) => {
+      const rows = ["01-31T08", "01-31T12", "02-01T07", "02-01T10"].map((stamp, i) => ({
+        id: "row-" + i, t: "2026-" + stamp + ":00:00Z", input: i * 10, output: 5, seq: i + 1,
+      }));
+      const gateway = http.createServer((req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ rows, deleted: [], next_cursor: "end", has_more: false }));
+      });
+      await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+      try {
+        const engine = createSyncEngine({
+          dataDir, magpieConfigDir: path.join(dataDir, "magpie"),
+          gatewayBaseUrl: "http://127.0.0.1:" + gateway.address().port,
+          timeZone: "UTC", now: () => Date.parse("2026-02-01T10:15:00Z"),
+        });
+        const { summary } = await engine.refresh({ range: "today", push: false, pull: false, compare: true });
+        assert.equal(summary.totals.input, 50);
+        assert.equal(summary.comparison.current.input, 20);
+        assert.equal(summary.comparison.previous.totalTokens, 5);
+        assert.equal(summary.comparison.previous.cacheHitRatio, null);
+        assert.equal(summary.comparison.endHour, 10);
+        assert.equal(summary.comparison.startDay, "2026-01-31");
+        const week = await engine.getSummary({ range: "7d", compare: true });
+        assert.equal(week.comparison.unavailable, true);
+        assert.equal(week.comparison.endDay, "2026-01-25");
+        assert.equal((await engine.getSummary({ range: "all", compare: true })).comparison, undefined);
+        assert.equal((await engine.getSummary({ range: "today" })).comparison, undefined);
+      } finally {
+        await new Promise((resolve) => gateway.close(resolve));
+      }
+    });
+  });
+
+  it("suppresses incomplete comparisons and uses calendar totals for multi-day windows", () => {
+    const totals = { input: 10, output: 20, cacheRead: 30, cacheWrite: 10, cost: 0.3 };
+    const previous = { devices: [], daily: [{}], trend: { availability: "ok" }, totals, bounds: {} };
+    const current = { ...previous, range: "30d" };
+    assert.equal(compareUsage(current, previous, 0).previous.totalTokens, 70);
+    assert.equal(compareUsage(current, previous, 0).endHour, null);
+    const recent = {
+      ...previous, bounds: { startDay: "2026-01-01" }, deviceFilter: "all",
+      devices: [{ deviceId: "new", coverage: { firstDay: "2026-01-12" } }],
+    };
+    assert.ok(compareUsage(current, recent, 10).unavailable);
+    assert.ok(compareUsage(current, { ...recent, deviceFilter: "other" }, 10).previous);
+    current.range = "today";
+    assert.ok(compareUsage(current, previous, 0).unavailable);
+    for (const trend of [{ availability: "partial" }, { availability: "ok", dailyOnly: totals }]) {
+      assert.ok(compareUsage({ ...current, trend }, previous, 10).unavailable);
+      assert.ok(compareUsage(current, { ...previous, trend }, 10).unavailable);
+    }
+  });
+
   it("serializes independent pulls before listing so an older pull cannot prune a restored device", async () => {
     await withTempDir(async (dataDir) => {
       const peer = "2222222222222222";
