@@ -90,16 +90,37 @@ for (const width of [390, 768, 1100]) {
         };
         await fits(body);
         await fits(ui.locator("#kpi-strip"));
-        const screenshot = async name => {
-          // Keep the baselines small. The entire matrix still checks real geometry.
-          if ((width === 1100 && colorScheme === "light") || (width === 390 && colorScheme === "dark")) {
-            await page.mouse.move(0, 0);
-            await expect(page).toHaveScreenshot(name + "-" + width + ".png", {
-              animations: "disabled", maxDiffPixelRatio: 0.002,
-              mask: [ui.locator("#sync-footer:visible"), ui.locator(".plugin-version:visible"),
-                ui.locator("#token-status-row:visible")],
+        const buttons = ui.locator("#page-nav button");
+        await expect(buttons).toHaveText(["Overview", "Details", "Settings"]);
+        const checkNavigation = async () => {
+          // Measure the selected state without the translucent hover overlay.
+          await page.mouse.move(width - 1, 0);
+          for (const button of await buttons.all()) {
+            await expect(button).toBeInViewport({ ratio: 1 });
+            const reachable = await button.evaluate(el => {
+              const { x, y, width, height } = el.getBoundingClientRect();
+              return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
             });
+            expect(reachable, "Navigation button must not be obscured").toBe(true);
           }
+          // Check the active label against the actual rendered button surface.
+          const { contrast, dark } = await current.evaluate(el => {
+            const luminance = rgb => {
+              const [r, g, b] = rgb.match(/[0-9.]+/g).map(channel => {
+                const c = Number(channel) / 255;
+                return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            };
+            const text = luminance(getComputedStyle(el.querySelector("span")).color);
+            const surface = luminance(getComputedStyle(el).backgroundColor);
+            return {
+              contrast: (Math.max(text, surface) + 0.05) / (Math.min(text, surface) + 0.05),
+              dark: surface < text,
+            };
+          });
+          expect(dark).toBe(colorScheme === "dark");
+          expect(contrast).toBeGreaterThanOrEqual(4.5);
         };
         const current = ui.locator('#page-nav [aria-current="page"]');
         await expect(current).toHaveText("Overview");
@@ -109,20 +130,18 @@ for (const width of [390, 768, 1100]) {
         if (width <= 760) expect(nav.y + nav.height).toBe(900);
         else {
           expect(nav.x + nav.width).toBeLessThanOrEqual(usage.x);
-          const buttons = ui.locator("#page-nav button");
-          await expect(buttons).toHaveText(["Overview", "Details", "Settings"]);
           const [overview, details, settingsButton] = await buttons.evaluateAll(nodes =>
             nodes.map(node => node.getBoundingClientRect().top));
           expect(details - overview).toBeGreaterThan(0);
           expect(settingsButton - details).toBeCloseTo(details - overview, 0);
         }
-        await screenshot("overview");
+        await checkNavigation();
         await ui.locator("#analysis-btn").click();
         await expect(current).toHaveText("Details");
         await expect(ui.locator(".comparison tbody tr")).toHaveCount(8);
         await fits(body);
         await fits(ui.locator(".comparison"));
-        await screenshot("details");
+        await checkNavigation();
         await ui.locator("#settings-btn").click();
         await expect(ui.locator("#cfg-device-name")).toHaveValue("Studio");
         await expect(current).toHaveText("Settings");
@@ -135,7 +154,8 @@ for (const width of [390, 768, 1100]) {
           await fits(ui.locator("#settings-drawer"));
           await fits(ui.locator("#settings-panel-" + tab));
           await expect(ui.locator("#save-cfg-btn")).toBeInViewport();
-          await screenshot(tab);
+          await checkNavigation();
+          await ui.locator("#save-cfg-btn").click({ trial: true });
         }
       });
     });

@@ -60,7 +60,7 @@ jobs:
       - name: Install browser test dependencies outside the plugin
         run: |
           deps="$RUNNER_TEMP/browser"
-          npm install --prefix "$deps" --no-save --no-audit --no-fund @playwright/test@1.65.1 @fontsource-variable/inter@5.2.8
+          npm install --prefix "$deps" --no-save --no-audit --no-fund @playwright/test@1.65.1
           PLAYWRIGHT_BROWSERS_PATH="$deps/browsers" node "$deps/node_modules/playwright/cli.js" install --with-deps chromium --only-shell
       - name: Run isolated browser tests
         run: |
@@ -69,13 +69,6 @@ jobs:
           export HOME=$(mktemp -d)
           trap 'rm -rf "$HOME"' EXIT
           node "$E2E_BROWSER_DEPS/node_modules/playwright/cli.js" test --config .github/browser/playwright.config.mjs
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: dashboard-image-diffs
-          path: ${{ runner.temp }}/browser/results/**/*.png
-          if-no-files-found: ignore
-          retention-days: 5
 
   ci-result:
     name: CI result
