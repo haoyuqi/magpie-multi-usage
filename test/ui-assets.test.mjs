@@ -30,6 +30,11 @@ describe("UI asset styling", () => {
     assert.match(lineBucket, /background:\s*transparent/);
     const readout = ruleBody(css, ".model-trend-readout");
     assert.match(readout, /overflow-wrap:\s*anywhere/);
+    const readoutModels = ruleBody(css, ".model-trend-readout-models");
+    assert.match(readoutModels, /flex-wrap:\s*wrap/);
+    const readoutItem = ruleBody(css, ".model-trend-readout-item");
+    assert.match(readoutItem, /display:\s*inline-flex/);
+    assert.match(readoutItem, /max-width:\s*100%/);
   });
 
   it("keeps the primary pill button accent-colored on hover and skips disabled buttons", async () => {

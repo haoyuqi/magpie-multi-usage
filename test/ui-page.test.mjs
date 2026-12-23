@@ -715,11 +715,19 @@ describe("real dashboard page controller (offline)", () => {
       const selectedMonthDetail = pointReadout().textContent;
       fireEvent(monthBucket, "mouseenter");
       assert.equal(monthBucket.title, "", "line hover must not open a native tooltip over the plot");
-      assert.equal(pointReadout().textContent, monthDetail, "show the full model breakdown below the chart");
+      const hoveredReadoutText = pointReadout().textContent;
+      assert.match(hoveredReadoutText, /2026-10-31.*501 tokens.*gpt-5191.*Other models7.*Model unavailable15/, "show the full model breakdown below the chart");
+      const readoutItems = findAllByClass(pointReadout(), "model-trend-readout-item");
+      assert.equal(readoutItems.length, 9, "render one chip per model segment");
+      assert.equal(findByClass(readoutItems[0], "model-trend-readout-name").textContent, "gpt-5");
+      assert.equal(findByClass(readoutItems[0], "model-trend-readout-val").textContent, "191");
+      assert.equal(findByClass(readoutItems[0], "model-trend-swatch").dataset.tone, monthColor);
+      assert.equal(findByClass(readoutItems[7], "model-trend-readout-name").textContent, "Other models");
+      assert.equal(findByClass(readoutItems[8], "model-trend-readout-name").textContent, "Model unavailable");
       fireEvent(monthBucket, "mouseleave");
       assert.equal(pointReadout().textContent, selectedMonthDetail);
       monthBucket.focus();
-      assert.equal(pointReadout().textContent, monthDetail, "keyboard focus must show the same detail");
+      assert.equal(pointReadout().textContent, hoveredReadoutText, "keyboard focus must show the same detail");
 
       clickRange(3);
       await settleUntil(() => bars().length === 15, { message: "All chart did not render" });

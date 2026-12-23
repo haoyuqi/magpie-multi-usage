@@ -736,6 +736,49 @@ function renderTrendRanking(panel, legend) {
   panel.appendChild(list);
 }
 
+function sortBucketSegments(segments) {
+  const rank = (tone) => (tone === "unknown" ? 2 : tone === "other" ? 1 : 0);
+  return [...segments].sort((a, b) => rank(a.tone) - rank(b.tone) || b.tokens - a.tokens || a.name.localeCompare(b.name));
+}
+
+function renderTrendReadout(container, detail) {
+  container.replaceChildren();
+  container.title = detail.exactSummary;
+
+  const head = el("div", "model-trend-readout-head");
+  head.appendChild(el("strong", "model-trend-readout-title", detail.title));
+
+  if (detail.unknown) {
+    head.appendChild(el("span", "model-trend-readout-empty", detail.unknownText));
+    container.appendChild(head);
+    return;
+  }
+
+  const stats = el("div", "model-trend-readout-stats");
+  stats.appendChild(elCompactToken("span", "model-trend-readout-stat", detail.totalTokens, t(state.lang, "tokensUnit")));
+  stats.appendChild(el("span", "model-trend-readout-stat", formatCallsLabel(detail.calls)));
+  stats.appendChild(el("span", "model-trend-readout-stat model-trend-readout-cost", formatUsd(detail.cost)));
+  head.appendChild(stats);
+  container.appendChild(head);
+
+  if (detail.segments.length === 0) {
+    return;
+  }
+
+  const list = el("div", "model-trend-readout-models");
+  for (const segment of detail.segments) {
+    const item = el("span", "model-trend-readout-item");
+    item.title = `${segment.name} ${formatExactNumber(segment.tokens)}`;
+    const swatch = el("span", "model-trend-swatch");
+    swatch.dataset.tone = segment.tone;
+    item.appendChild(swatch);
+    item.appendChild(el("span", "model-trend-readout-name", segment.name));
+    item.appendChild(elCompactToken("strong", "model-trend-readout-val", segment.tokens));
+    list.appendChild(item);
+  }
+  container.appendChild(list);
+}
+
 function renderTrendChart(summary) {
   const container = document.getElementById("trend-container");
   const readout = document.getElementById("trend-readout");
@@ -805,8 +848,7 @@ function renderTrendChart(summary) {
   const latest = points.findLastIndex((point) => point.totalTokens > 0 || point.calls > 0 || point.cost > 0);
   let activeIndex = selected >= 0 ? selected : Math.max(0, latest);
   let visibleIndex = -1;
-  const bucketReadouts = [];
-  const bucketExactReadouts = [];
+  const bucketDetails = [];
 
   const barNodes = points.map((point, index) => {
     const bar = el("div", "bar");
@@ -826,17 +868,18 @@ function renderTrendChart(summary) {
 
     const title = formatTrendPointTitle(point);
     const unknown = isUnverifiedEmptyTrendPoint(point, availability);
+    const unknownText = t(state.lang, "trendNoVerifiedPoint");
+    const sortedSegments = unknown ? [] : sortBucketSegments(segments);
     const metrics = unknown
-      ? [title, t(state.lang, "trendNoVerifiedPoint")]
+      ? [title, unknownText]
       : [
           title,
           `${formatCompactTokens(point.totalTokens)} ${t(state.lang, "tokensUnit")}`,
           formatCallsLabel(point.calls),
           formatUsd(point.cost),
         ];
-    const parts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatCompactTokens(tokens)}`);
+    const parts = sortedSegments.map(({ name, tokens }) => `${name} ${formatCompactTokens(tokens)}`);
     const detail = [...metrics, ...parts].join(" · ");
-    bucketReadouts.push(detail);
     const exactMetrics = unknown
       ? metrics
       : [
@@ -845,8 +888,17 @@ function renderTrendChart(summary) {
           formatCallsLabel(point.calls),
           formatUsd(point.cost),
         ];
-    const exactParts = unknown ? [] : segments.map(({ name, tokens }) => `${name} ${formatExactNumber(tokens)}`);
-    bucketExactReadouts.push([...exactMetrics, ...exactParts].join(" · "));
+    const exactParts = sortedSegments.map(({ name, tokens }) => `${name} ${formatExactNumber(tokens)}`);
+    bucketDetails.push({
+      title,
+      unknown,
+      unknownText,
+      totalTokens: point.totalTokens,
+      calls: point.calls,
+      cost: point.cost,
+      segments: sortedSegments,
+      exactSummary: [...exactMetrics, ...exactParts].join(" · "),
+    });
     bar.setAttribute("aria-label", detail);
     bar.setAttribute("role", "img");
     bar.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight ArrowUp ArrowDown Home End");
@@ -878,8 +930,7 @@ function renderTrendChart(summary) {
     labels.children[visibleIndex]?.classList.remove("model-trend-active");
     barNodes[next].classList.add("model-trend-active");
     labels.children[next].classList.add("model-trend-active");
-    selectionReadout.textContent = bucketReadouts[next];
-    selectionReadout.title = bucketExactReadouts[next];
+    renderTrendReadout(selectionReadout, bucketDetails[next]);
     visibleIndex = next;
   };
 
