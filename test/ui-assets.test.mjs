@@ -7,8 +7,13 @@ const uiDir = path.resolve(import.meta.dirname, "..", "src", "ui");
 
 function ruleBody(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = css.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`));
+  const match = css.match(new RegExp(`(?:^|\\r?\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`));
   return match ? match[1].replace(/\s+/g, " ").trim() : "";
+}
+
+function matchStandaloneRule(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return css.match(new RegExp(`(?:^|\\r?\\n)\\r?\\n${escaped}\\s*\\{([^}]*)\\}`));
 }
 
 describe("UI asset styling", () => {
@@ -66,8 +71,15 @@ describe("UI asset styling", () => {
     assert.match(ruleBody(css, ':root[data-theme="dark"]'), /--select-chevron:\s*url\("data:image\/svg\+xml,/);
     const forced = css.indexOf("@media (forced-colors: active)");
     assert.notEqual(forced, -1, "expected forced-colors media block");
-    const selectMatch = css.match(/\n\n\.field select\s*\{([^}]*)\}/);
+    const selectMatch = matchStandaloneRule(css, ".field select");
     assert.ok(selectMatch, "expected standalone .field select rule");
+    const crlfCss = css.replace(/\r?\n/g, "\r\n");
+    const crlfSelectMatch = matchStandaloneRule(crlfCss, ".field select");
+    assert.ok(crlfSelectMatch, "expected standalone .field select rule with CRLF line endings");
+    assert.ok(
+      crlfCss.indexOf("@media (forced-colors: active)") > crlfSelectMatch.index,
+      "forced-colors fallback must follow .field select with CRLF line endings",
+    );
     assert.ok(forced > selectMatch.index, "forced-colors fallback must follow .field select in cascade order");
     assert.match(
       css.slice(forced),
