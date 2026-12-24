@@ -590,6 +590,7 @@ describe("real dashboard page controller (offline)", () => {
       assert.match(bars()[1].getAttribute("aria-label"), /gpt-5 191.*Other models 7.*Model unavailable 15/);
       assert.match(bars()[0].getAttribute("aria-label"), /Model unavailable 500/);
       assert.match(ranking().textContent, /gpt-5/);
+      assert.equal(findAllByClass(trendContainer(), "trend-jump").length, 0);
       const weeklyRanking = ranking().textContent;
       fireEvent(chartMode.children[1], "click");
       assert.equal(chartMode.children[1].getAttribute("aria-pressed"), "true");
@@ -2121,6 +2122,7 @@ describe("real dashboard page controller (offline)", () => {
         fireEvent(toggle, "click");
         assert.ok(document.getElementById("overview-page").classList.contains("hidden"));
         assert.ok(!document.getElementById("analysis-page").classList.contains("hidden"));
+        assert.equal(findAllByClass(document.getElementById("analysis-content"), "token-mix").length, 0);
         const changes = findAllByClass(document.getElementById("analysis-content"), "kpi-change");
         assert.deepEqual(changes.map((node) => node.textContent), ["+50%", "—", "+5 pp", "0%", "—", "−50%", "—", "—"]);
         assert.match(changes[4].title, /Zero baseline/);
@@ -2172,6 +2174,191 @@ describe("real dashboard page controller (offline)", () => {
           breakdownNums[0].children[1].children.filter((node) => node.tagName === "SPAN").map((node) => node.title),
           ["987,654", "54,321", "2,345,678"],
         );
+      });
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it("renders KPI icons, token composition variants, change directions, and zh pp hit-rate units", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document, { search: "?lang=en" });
+    const buildSummary = (range, currentTotals, previousTotals) => ({
+      ...makeSummary(range),
+      totals: currentTotals,
+      comparison: range === "all"
+        ? null
+        : {
+            startDay: "2026-03-01",
+            endDay: "2026-03-07",
+            endHour: null,
+            current: currentTotals,
+            previous: previousTotals,
+          },
+    });
+    const fullCurrent = {
+      calls: 40,
+      errors: 0,
+      excludedForwarded: 0,
+      input: 2000,
+      output: 1000,
+      cacheRead: 6000,
+      cacheWrite: 1000,
+      totalTokens: 10000,
+      cacheHitRatio: 6000 / 9000,
+      cost: 1.5,
+    };
+    const fullPrevious = {
+      calls: 40,
+      errors: 0,
+      excludedForwarded: 0,
+      input: 1000,
+      output: 2000,
+      cacheRead: 5000,
+      cacheWrite: 0,
+      totalTokens: 8000,
+      cacheHitRatio: 5000 / 6000,
+      cost: 2.0,
+    };
+    const emptyCurrent = {
+      calls: 0,
+      errors: 0,
+      excludedForwarded: 0,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cacheHitRatio: 0,
+      cost: 0,
+    };
+    let currentConfig = defaultStoredConfig({ lang: "en" });
+    const fetchImpl = async (url, init = {}) => {
+      const href = String(url);
+      if (href.startsWith("./api/config")) {
+        if (init.method === "POST") {
+          currentConfig = { ...currentConfig, ...JSON.parse(init.body) };
+        }
+        return response(currentConfig);
+      }
+      if (href.startsWith("./api/refresh")) {
+        const body = JSON.parse(init.body || "{}");
+        return response({ summary: buildSummary(body.range || "7d", fullCurrent, fullPrevious) });
+      }
+      if (href.startsWith("./api/summary")) {
+        const params = new URL(href, "http://127.0.0.1").searchParams;
+        const range = params.get("range") || "7d";
+        if (range === "30d") {
+          return response(buildSummary("30d", fullCurrent, null));
+        }
+        if (range === "today") {
+          return response(buildSummary("today", emptyCurrent, fullPrevious));
+        }
+        return response(buildSummary(range, fullCurrent, fullPrevious));
+      }
+      throw new Error(`unexpected fetch: ${href}`);
+    };
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+
+    try {
+      await withFreshAppImport(async (appUrl) => {
+        await import(appUrl);
+        await settleUntil(() => findAllByClass(document.getElementById("kpi-strip"), "kpi").length === 4, {
+          message: "KPI strip did not render",
+        });
+
+        // KPI strip: 4 tiles with .kpi-label SVG icons and exact token title.
+        const kpis = findAllByClass(document.getElementById("kpi-strip"), "kpi");
+        assert.equal(kpis.length, 4);
+        for (const tile of kpis) {
+          const label = findByClass(tile, "kpi-label");
+          assert.ok(label, "expected .kpi-label inside each KPI tile");
+          assert.ok(label.children.some((node) => node.tagName.toLowerCase() === "svg"), "expected icon SVG in .kpi-label");
+          assert.ok(label.textContent.length > 0, "expected caption text in .kpi-label");
+        }
+        assert.equal(kpis[0].children[0].title, "10,000");
+
+        // Switch to Details for full two-period token mix and directional badges.
+        fireEvent(document.getElementById("analysis-btn"), "click");
+        const analysis = document.getElementById("analysis-content");
+        let mixRows = findAllByClass(analysis, "mix-row");
+        assert.equal(mixRows.length, 2);
+        assert.equal(findAllByClass(analysis, "mix-part").length, 8);
+        const tracks = findAllByClass(analysis, "mix-track");
+        for (const track of tracks) {
+          assert.equal(track.getAttribute("role"), "img");
+          assert.match(track.getAttribute("aria-label"), /Input .*Output .*Cache read .*Cache write /);
+        }
+        assert.equal(mixRows[0].children.find((node) => node.tagName === "B").title, "10,000");
+        assert.equal(mixRows[1].children.find((node) => node.tagName === "B").title, "8,000");
+        const legend = findByClass(analysis, "mix-legend");
+        assert.equal(legend.children[0].textContent, "Current share");
+        const legendItems = findAllByClass(analysis, "mix-item");
+        assert.deepEqual(
+          legendItems.map((node) => node.textContent),
+          ["Input20.0%", "Output10.0%", "Cache read60.0%", "Cache write10.0%"],
+        );
+
+        // Directional attributes on .kpi-change: up, down, flat, and absent on "—".
+        const changes = findAllByClass(analysis, "kpi-change");
+        assert.deepEqual(
+          changes.map((node) => node.dataset.direction ?? null),
+          ["up", "flat", "down", "down", "up", "down", "up", null],
+        );
+        assert.equal(changes[7].textContent, "—");
+
+        // Missing previous period: render only Current track.
+        fireEvent(document.getElementById("range-group").children[2], "click");
+        await settleUntil(() => findAllByClass(analysis, "mix-row").length === 1, {
+          message: "expected single mix row when previous period is missing",
+        });
+        assert.equal(findAllByClass(analysis, "mix-row")[0].children[0].textContent, "Current");
+
+        // Range "all": render only Current track.
+        fireEvent(document.getElementById("range-group").children[3], "click");
+        await settleUntil(
+          () => findAllByClass(analysis, "comparison").length === 1 && findAllByClass(analysis, "kpi-change").length === 0,
+          { message: "expected all-time comparison table without deltas" },
+        );
+        assert.equal(findAllByClass(analysis, "mix-row").length, 1);
+
+        // Empty current period: omit .token-mix while keeping the 8-row table.
+        fireEvent(document.getElementById("range-group").children[0], "click");
+        await settleUntil(
+          () => findAllByClass(analysis, "comparison").length === 1 && findAllByClass(analysis, "token-mix").length === 0,
+          { message: "expected .token-mix to be omitted for empty current period" },
+        );
+        const tbody = findByClass(analysis, "comparison").children.find((node) => node.tagName === "TBODY");
+        assert.equal(tbody.children.length, 8);
+
+        // Settings renders 4 groups without redundant h3 headings, and switching to zh keeps pp units.
+        fireEvent(document.getElementById("settings-btn"), "click");
+        await settleUntil(() => !document.getElementById("settings-form").hasAttribute("inert"), {
+          message: "settings form did not finish loading",
+        });
+        const settingsGroups = findAllByClass(document.getElementById("settings-form"), "settings-group");
+        assert.equal(settingsGroups.length, 4);
+        for (const group of settingsGroups) {
+          assert.equal(group.children.some((node) => node.tagName.toUpperCase() === "H3"), false);
+        }
+        assert.equal(document.getElementById("group-device"), null);
+        const langSelect = document.getElementById("cfg-lang");
+        langSelect.value = "zh";
+        fireEvent(langSelect, "change");
+        // Intentional zh assertions verifying Settings tab labels and pp hit-rate unit.
+        await settleUntil(() => document.getElementById("settings-tab-general").textContent === "常规", {
+          message: "settings tabs did not localize to zh",
+        });
+        assert.equal(document.getElementById("settings-tab-repo").textContent, "同步仓库");
+        fireEvent(document.getElementById("analysis-btn"), "click");
+        fireEvent(document.getElementById("range-group").children[1], "click");
+        await settleUntil(
+          () => findAllByClass(analysis, "kpi-change").length === 8
+            && findAllByClass(analysis, "kpi-change")[2].textContent.endsWith(" pp"),
+          { message: "expected zh cache hit rate change to use pp unit" },
+        );
+        assert.equal(findAllByClass(analysis, "kpi-change")[2].textContent.includes("百分点"), false);
       });
     } finally {
       restoreGlobals();
