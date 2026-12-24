@@ -66,9 +66,14 @@ describe("UI asset styling", () => {
     assert.match(ruleBody(css, ':root[data-theme="dark"]'), /--select-chevron:\s*url\("data:image\/svg\+xml,/);
     const forced = css.indexOf("@media (forced-colors: active)");
     assert.notEqual(forced, -1, "expected forced-colors media block");
-    assert.match(css.slice(forced), /\.field select\s*\{[^}]*appearance:\s*auto/);
     const selectMatch = css.match(/\n\n\.field select\s*\{([^}]*)\}/);
-    const selectRule = selectMatch ? selectMatch[1].replace(/\s+/g, " ").trim() : "";
+    assert.ok(selectMatch, "expected standalone .field select rule");
+    assert.ok(forced > selectMatch.index, "forced-colors fallback must follow .field select in cascade order");
+    assert.match(
+      css.slice(forced),
+      /\.field select\s*\{[^}]*appearance:\s*auto[^}]*background-image:\s*none[^}]*padding-right:\s*10px/,
+    );
+    const selectRule = selectMatch[1].replace(/\s+/g, " ").trim();
     assert.match(selectRule, /appearance:\s*none/);
     assert.match(selectRule, /padding:\s*6px 30px 6px 10px/);
     assert.match(selectRule, /background-image:\s*var\(--select-chevron\)/);

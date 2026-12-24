@@ -312,3 +312,23 @@ test("a new range drops stale values while loading and recovers after failure", 
   await expect(ui.locator(".bar")).toHaveCount(7);
   await expect(ui.locator("#banners")).not.toContainText("Fixture unavailable");
 });
+
+test.describe("forced colors", () => {
+  test.use({ forcedColors: "active" });
+  test("restores native select chrome in forced-colors mode", async ({ ui }) => {
+    await ui.locator("#settings-btn").click();
+    const lang = ui.locator("#cfg-lang");
+    await expect(lang).toBeVisible();
+    const styles = await lang.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        appearance: style.appearance,
+        backgroundImage: style.backgroundImage,
+        paddingRight: style.paddingRight,
+      };
+    });
+    expect(styles.appearance).not.toBe("none");
+    expect(styles.backgroundImage).toBe("none");
+    expect(styles.paddingRight).toBe("10px");
+  });
+});

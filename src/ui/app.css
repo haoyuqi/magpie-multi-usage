@@ -1117,17 +1117,6 @@ select:focus-visible {
   transform: translateX(13px);
 }
 
-@media (forced-colors: active) {
-  .field input[type="checkbox"] { appearance: auto; }
-  .field input[type="checkbox"]::before { display: none; }
-  .field select {
-    appearance: auto;
-    -webkit-appearance: auto;
-    background-image: none;
-    padding-right: 10px;
-  }
-}
-
 .field input[type="text"],
 .field input[type="password"],
 .field input[type="number"],
@@ -1176,6 +1165,17 @@ select:focus-visible {
 .field select:disabled {
   opacity: .55;
   cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  .field input[type="checkbox"] { appearance: auto; }
+  .field input[type="checkbox"]::before { display: none; }
+  .field select {
+    appearance: auto;
+    -webkit-appearance: auto;
+    background-image: none;
+    padding-right: 10px;
+  }
 }
 
 .log-actions {
