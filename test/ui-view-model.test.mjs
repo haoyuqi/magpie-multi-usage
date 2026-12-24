@@ -135,6 +135,7 @@ describe("ui view-model and safety invariants", () => {
       assert.equal(t(lang, "topAgentsHeading"), "Agents");
       assert.equal(t(lang, "topModelsHeading"), "Models");
       assert.equal(t(lang, "topProvidersHeading"), "Providers");
+      assert.equal(t(lang, "kpiPoints"), "pp");
     }
     assert.match(t("en", "fieldDeviceNameHelp"), /GitHub relay repo/i);
     assert.match(t("en", "fieldDeviceNameHelp"), /hostname/i);

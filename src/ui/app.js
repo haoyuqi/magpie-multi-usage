@@ -14,6 +14,7 @@ import {
   buildModelTrendPaths,
   buildModelTrendScale,
   buildTrendAxisModel,
+  buildTokenMix,
   extractDeviceWarnings,
   extractSyncBanners,
   formatCompactTokens,
@@ -456,6 +457,7 @@ function comparisonBadge(comparison, key) {
     detail = label("kpiZero");
   } else {
     const delta = (after - before) * 100 / (rate ? 1 : before);
+    badge.dataset.direction = delta > 0 ? "up" : delta < 0 ? "down" : "flat";
     const magnitude = Math.abs(delta);
     const value = magnitude > 0 && magnitude < 0.05 ? "<0.1" : magnitude.toLocaleString("en-US", { maximumFractionDigits: 1 });
     const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
@@ -501,15 +503,72 @@ function metricValue(metrics, key, tag) {
   return elCompactToken(tag, "", value);
 }
 
+const METRIC_ICONS = {
+  totalTokens: "M8 1.5 14 5 8 8.5 2 5Z M2 8l6 3.5L14 8 M2 11l6 3.5 6-3.5",
+  calls: "M1 8h3l2-6 4 12 2-6h3",
+  cacheHitRatio: "M13 5a6 6 0 1 0 1 4M13 1.5V5H9.5M5 8l2 2 3-3",
+  cost: "M8 1v14M12 4.5C11 2 4 2 4 5.5S12 7 12 10.5 5 14 4 11.5",
+};
+
 function renderKpis(summary) {
   const strip = document.getElementById("kpi-strip");
   strip.replaceChildren();
   for (const [key, label] of OVERVIEW_METRICS) {
     const tile = el("div", "kpi");
     tile.appendChild(metricValue(summary.totals, key, "b"));
-    tile.appendChild(el("span", "", t(state.lang, label)));
+    const caption = el("span", "kpi-label");
+    caption.appendChild(svgIcon(METRIC_ICONS[key]));
+    caption.appendChild(el("span", "", t(state.lang, label)));
+    tile.appendChild(caption);
     strip.appendChild(tile);
   }
+}
+
+const TOKEN_METRICS = [
+  ["input", "kpiInput"], ["output", "kpiOutput"],
+  ["cacheRead", "kpiCache"], ["cacheWrite", "cacheWritten"],
+];
+
+function renderTokenMix(current, previous) {
+  const valid = (metrics) => Number.isFinite(metrics?.totalTokens) && metrics.totalTokens > 0
+    && TOKEN_METRICS.every(([key]) => Number.isFinite(metrics[key]) && metrics[key] >= 0)
+    && TOKEN_METRICS.some(([key]) => metrics[key] > 0);
+  if (!valid(current)) return null;
+
+  const box = el("section", "token-mix");
+  box.appendChild(el("h2", "", t(state.lang, "tokenMix")));
+  const legend = el("div", "mix-legend");
+  legend.appendChild(el("span", "", t(state.lang, "currentShare")));
+  for (const [metrics, period] of [[current, "currentPeriod"], [previous, "previousPeriod"]]) {
+    if (!valid(metrics)) continue;
+    const row = el("div", "mix-row");
+    row.appendChild(el("span", "", t(state.lang, period)));
+    const track = el("div", "mix-track");
+    const descriptions = [];
+    for (const { key, pct } of buildTokenMix(metrics)) {
+      const label = t(state.lang, TOKEN_METRICS.find(([id]) => id === key)[1]);
+      const percentage = formatPercent(pct / 100);
+      const segment = el("span", "mix-part");
+      segment.dataset.metric = key;
+      segment.style.width = pct + "%";
+      segment.title = label + " " + percentage;
+      descriptions.push(segment.title);
+      track.appendChild(segment);
+      if (period === "currentPeriod") {
+        const item = el("span", "mix-item", label);
+        item.dataset.metric = key;
+        item.appendChild(el("b", "", percentage));
+        legend.appendChild(item);
+      }
+    }
+    track.setAttribute("role", "img");
+    track.setAttribute("aria-label", descriptions.join(", "));
+    row.appendChild(track);
+    row.appendChild(elCompactToken("b", "", metrics.totalTokens));
+    box.appendChild(row);
+  }
+  box.appendChild(legend);
+  return box;
 }
 
 function renderAnalysis(summary) {
@@ -530,10 +589,7 @@ function renderAnalysis(summary) {
   table.appendChild(header);
 
   const body = el("tbody");
-  const rows = [
-    ...OVERVIEW_METRICS, ["input", "kpiInput"], ["output", "kpiOutput"],
-    ["cacheRead", "kpiCache"], ["cacheWrite", "cacheWritten"],
-  ];
+  const rows = [...OVERVIEW_METRICS, ...TOKEN_METRICS];
   for (const [key, name] of rows) {
     const row = el("tr");
     const heading = el("th", "", label(name));
@@ -560,7 +616,8 @@ function renderAnalysis(summary) {
     note.textContent = summary.trend.startDay + " – " + summary.trend.endDay + " " + label("kpiVersus")
       + " " + comparison.startDay + " – " + comparison.endDay;
   }
-  content.replaceChildren(note, table);
+  const mix = renderTokenMix(comparison?.current || summary.totals, compare ? comparison?.previous : null);
+  content.replaceChildren(note, ...(mix ? [mix] : []), table);
 }
 
 function legacyTrend(summary) {

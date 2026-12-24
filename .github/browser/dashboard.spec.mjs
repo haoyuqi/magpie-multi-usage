@@ -17,8 +17,19 @@ test("overview selection, chart keyboard controls and breakdown", async ({ ui })
     await expect(ui.locator(".bar")).toHaveCount(count);
   }
   const first = ui.locator(".bar").first();
+  const readout = ui.locator("#trend-container .model-trend-readout");
+  await expect(ui.locator(".trend-jump")).toHaveCount(0);
   await first.press("ArrowRight");
   await expect(ui.locator(".bar").nth(1)).toBeFocused();
+  const secondReadout = await readout.textContent();
+  await ui.locator(".bar").nth(1).press("End");
+  await expect(ui.locator(".bar").last()).toBeFocused();
+  const endReadout = await readout.textContent();
+  expect(endReadout).not.toBe(secondReadout);
+  await ui.locator(".bar").last().press("Home");
+  await expect(first).toBeFocused();
+  const homeReadout = await readout.textContent();
+  expect(homeReadout).not.toBe(endReadout);
   await ui.locator("#trend-mode button").last().click();
   await expect(ui.locator('.model-trend-chart[data-mode="line"] svg')).toBeVisible();
   for (const label of ["Models", "Providers", "Agents"]) {
@@ -39,6 +50,9 @@ test("Details compares the selected device and preserves the range across pages"
   await expect(ui.locator("#overview-page")).toBeHidden();
   const rows = ui.locator(".comparison tbody tr");
   await expect(rows).toHaveCount(8);
+  await expect(ui.locator(".mix-row")).toHaveCount(2);
+  await expect(ui.locator(".mix-part")).toHaveCount(8);
+  await expect(ui.locator(".mix-item")).toHaveCount(4);
   await expect(rows.nth(1).locator("td")).toHaveText(["30", "30", "0%"]);
   await expect(rows.nth(2).locator(".kpi-change")).toHaveText(/ pp$/);
   await expect(ui.locator("#analysis-content p")).toContainText("2026-09-30");
@@ -48,6 +62,7 @@ test("Details compares the selected device and preserves the range across pages"
   await ranges.last().click();
   await expect(ui.locator(".comparison thead th")).toHaveCount(2);
   await expect(rows.nth(1).locator("td")).toHaveText(["64"]);
+  await expect(ui.locator(".mix-row")).toHaveCount(1);
   await expect(ui.locator(".kpi-change")).toHaveCount(0);
   await ui.locator("#settings-btn").click();
   await expect(ui.locator("#settings-tab-general")).toBeFocused();
@@ -73,12 +88,33 @@ test("Details keeps current totals when the previous period is unavailable", asy
   await expect(ui.locator(".comparison tbody tr").nth(1).locator("td")).toHaveText(["30", "—", "—"]);
 });
 
-for (const width of [390, 768, 1100]) {
+test("Details omits token composition when current usage is empty", async ({ ui, page }) => {
+  await expect(ui.locator(".bar")).toHaveCount(7);
+  await page.route("**/api/summary?range=today*", async route => {
+    const response = await route.fetch();
+    const summary = await response.json();
+    const empty = {
+      calls: 0, errors: 0, excludedForwarded: 0,
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
+      totalTokens: 0, cacheHitRatio: 0, cost: 0,
+    };
+    summary.totals = empty;
+    summary.comparison = { ...summary.comparison, current: empty };
+    await route.fulfill({ response, json: summary });
+  });
+  await ui.locator("#analysis-btn").click();
+  await ui.locator("#range-group button").first().click();
+  await expect(ui.locator(".comparison tbody tr")).toHaveCount(8);
+  await expect(ui.locator(".token-mix")).toHaveCount(0);
+});
+
+for (const width of [390, 768, 1100, 1280]) {
   for (const colorScheme of ["light", "dark"]) {
     test.describe(width + "px " + colorScheme, () => {
       test.use({ viewport: { width, height: 900 }, colorScheme });
       test("all pages and both settings panels fit", async ({ ui, page }) => {
-        await expect(ui.locator(".kpi")).toHaveCount(4);
+        await expect(ui.locator(".kpi-label svg")).toHaveCount(4);
+        await expect(ui.locator(".settings-group h3")).toHaveCount(0);
         await expect(ui.locator(".bar")).toHaveCount(7);
         await expect(ui.locator("#refresh-btn")).toBeEnabled();
         const body = ui.locator("body");
@@ -89,6 +125,12 @@ for (const width of [390, 768, 1100]) {
           })).toBe(true);
         };
         await fits(body);
+        const sections = ".usage-head, .stats, .kpi, .chart, .list, .token-mix, .comparison";
+        const surfaces = ui.locator(width > 760 ? sections + ", #page-nav" : sections);
+        expect(await surfaces.evaluateAll(nodes => nodes.every(node => {
+          const style = getComputedStyle(node);
+          return style.backgroundColor === "rgba(0, 0, 0, 0)" && style.borderRadius === "0px";
+        }))).toBe(true);
         await fits(ui.locator("#kpi-strip"));
         const buttons = ui.locator("#page-nav button");
         await expect(buttons).toHaveText(["Overview", "Details", "Settings"]);
@@ -139,6 +181,13 @@ for (const width of [390, 768, 1100]) {
         await ui.locator("#analysis-btn").click();
         await expect(current).toHaveText("Details");
         await expect(ui.locator(".comparison tbody tr")).toHaveCount(8);
+        await expect(ui.locator(".mix-row")).toHaveCount(2);
+        const mixLabelsSingleLine = await ui.locator(".mix-row > span:first-child").evaluateAll(nodes =>
+          nodes.every(node => {
+            const lineHeight = parseFloat(getComputedStyle(node).lineHeight) || 20;
+            return node.getBoundingClientRect().height <= lineHeight * 1.3 && node.scrollWidth <= node.clientWidth + 1;
+          }));
+        expect(mixLabelsSingleLine, ".mix-row period label must stay on one line").toBe(true);
         await fits(body);
         await fits(ui.locator(".comparison"));
         await checkNavigation();
@@ -146,13 +195,26 @@ for (const width of [390, 768, 1100]) {
         await expect(ui.locator("#cfg-device-name")).toHaveValue("Studio");
         await expect(current).toHaveText("Settings");
         await expect(ui.locator("#usage-pages")).toBeHidden();
+        const settingsGroupsTransparent = await ui.locator(".settings-group").evaluateAll(nodes =>
+          nodes.every(node => {
+            const style = getComputedStyle(node);
+            return style.backgroundColor === "rgba(0, 0, 0, 0)" && style.borderRadius === "0px";
+          }));
+        expect(settingsGroupsTransparent, ".settings-group must stay transparent").toBe(true);
         const settings = await ui.locator("#settings-tabs").boundingBox();
         expect(settings.x).toBeCloseTo(usage.x, 0);
         for (const tab of ["general", "repo"]) {
           await ui.locator("#settings-tab-" + tab).click();
           await expect(ui.locator("#settings-panel-" + tab)).toBeVisible();
+          if (tab === "general") {
+            await ui.locator("#settings-logging summary").click();
+            await expect(ui.locator("#settings-logging")).toHaveAttribute("open", "");
+          }
           await fits(ui.locator("#settings-drawer"));
           await fits(ui.locator("#settings-panel-" + tab));
+          if (tab === "general") {
+            await ui.locator("#save-cfg-btn").scrollIntoViewIfNeeded();
+          }
           await expect(ui.locator("#save-cfg-btn")).toBeInViewport();
           await checkNavigation();
           await ui.locator("#save-cfg-btn").click({ trial: true });
@@ -161,6 +223,59 @@ for (const width of [390, 768, 1100]) {
     });
   }
 }
+
+test("responsive layout switches at exact handoff breakpoints", async ({ ui, page }) => {
+  await expect(ui.locator(".bar")).toHaveCount(7);
+
+  // 760px vs 761px: bottom bar vs left rail
+  await page.setViewportSize({ width: 760, height: 900 });
+  const nav760 = await ui.locator("#page-nav").boundingBox();
+  expect(nav760.y + nav760.height).toBe(900);
+  await page.setViewportSize({ width: 761, height: 900 });
+  const nav761 = await ui.locator("#page-nav").boundingBox();
+  const range761 = await ui.locator("#range-group").boundingBox();
+  expect(nav761.x + nav761.width).toBeLessThanOrEqual(range761.x);
+
+  // 820px vs 821px: 2x2 KPI grid vs 4-across KPI row
+  await page.setViewportSize({ width: 820, height: 900 });
+  const kpis820 = await ui.locator("#kpi-strip .kpi").evaluateAll(nodes =>
+    nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { x: r.x, y: r.y, borderLeftWidth: getComputedStyle(node).borderLeftWidth };
+    }));
+  expect(Math.abs(kpis820[2].x - kpis820[0].x)).toBeLessThanOrEqual(1);
+  expect(kpis820[2].y).toBeGreaterThan(kpis820[0].y);
+  expect(kpis820[2].borderLeftWidth).toBe("0px");
+
+  await page.setViewportSize({ width: 821, height: 900 });
+  const kpis821 = await ui.locator("#kpi-strip .kpi").evaluateAll(nodes =>
+    nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { y: r.y, borderLeftWidth: getComputedStyle(node).borderLeftWidth };
+    }));
+  for (const tile of kpis821) {
+    expect(Math.abs(tile.y - kpis821[0].y)).toBeLessThanOrEqual(1);
+  }
+  expect(kpis821.slice(1).map(tile => tile.borderLeftWidth)).toEqual(["1px", "1px", "1px"]);
+
+  // 1079px vs 1080px: stacked lists vs paired side-by-side lists
+  await page.setViewportSize({ width: 1079, height: 900 });
+  const lists1079 = await ui.locator(".overview-lists > div").evaluateAll(nodes =>
+    nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom };
+    }));
+  expect(lists1079[1].top).toBeGreaterThanOrEqual(lists1079[0].bottom - 1);
+
+  await page.setViewportSize({ width: 1080, height: 900 });
+  const lists1080 = await ui.locator(".overview-lists > div").evaluateAll(nodes =>
+    nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { top: r.top, left: r.left, right: r.right };
+    }));
+  expect(Math.abs(lists1080[1].top - lists1080[0].top)).toBeLessThanOrEqual(1);
+  expect(lists1080[1].left).toBeGreaterThanOrEqual(lists1080[0].right + 28);
+});
 
 test("a new range drops stale values while loading and recovers after failure", async ({ ui, page }) => {
   await expect(ui.locator(".bar")).toHaveCount(7);
@@ -196,4 +311,24 @@ test("a new range drops stale values while loading and recovers after failure", 
   await ranges.nth(1).click();
   await expect(ui.locator(".bar")).toHaveCount(7);
   await expect(ui.locator("#banners")).not.toContainText("Fixture unavailable");
+});
+
+test.describe("forced colors", () => {
+  test.use({ forcedColors: "active" });
+  test("restores native select chrome in forced-colors mode", async ({ ui }) => {
+    await ui.locator("#settings-btn").click();
+    const lang = ui.locator("#cfg-lang");
+    await expect(lang).toBeVisible();
+    const styles = await lang.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        appearance: style.appearance,
+        backgroundImage: style.backgroundImage,
+        paddingRight: style.paddingRight,
+      };
+    });
+    expect(styles.appearance).not.toBe("none");
+    expect(styles.backgroundImage).toBe("none");
+    expect(styles.paddingRight).toBe("10px");
+  });
 });
