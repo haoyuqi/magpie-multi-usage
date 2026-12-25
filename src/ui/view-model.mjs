@@ -185,7 +185,7 @@ export const MESSAGES = Object.freeze({
     logLoadFailed: "Failed to load logs",
     logClearFailed: "Failed to clear logs",
     logRetentionDeferred: "Settings saved, but log retention was deferred ({reason}). Fix log access and save again.",
-    activityHeading: "Activity analysis",
+    activityHeading: "Usage distribution",
     activityViewHourly: "By hour",
     activityViewCalendar: "Calendar",
     activityMetricTokens: "Tokens",
@@ -408,7 +408,7 @@ export const MESSAGES = Object.freeze({
     logLoadFailed: "读取日志失败",
     logClearFailed: "清空日志失败",
     logRetentionDeferred: "设置已保存，但日志保留策略未能应用（{reason}）。请修复日志访问权限后再次保存。",
-    activityHeading: "活跃度分析",
+    activityHeading: "用量分布",
     activityViewHourly: "分时",
     activityViewCalendar: "日历",
     activityMetricTokens: "Token",
@@ -1316,6 +1316,20 @@ export function computeHeatLevel(value, maxValue) {
   return Math.min(4, Math.max(1, Math.ceil((value / maxValue) * 4)));
 }
 
+// Sparse grids use relative intensity. Larger samples use quartiles so a
+// single unusually busy day cannot flatten the rest of the distribution.
+function heatScale(values) {
+  const sorted = values.sort((a, b) => a - b);
+  const max = sorted.at(-1) || 0;
+  if (sorted.length < 8) return (value) => computeHeatLevel(value, max);
+  const thresholds = [0.25, 0.5, 0.75].map((p) => sorted[Math.floor(sorted.length * p)]);
+  return (value) => {
+    if (value >= max) return 4;
+    const index = thresholds.findIndex((limit) => value <= limit);
+    return index < 0 ? 4 : index + 1;
+  };
+}
+
 export function formatHourWindow(hour) {
   const start = String(hour).padStart(2, "0");
   const end = String((hour + 1) % 24).padStart(2, "0");
@@ -1378,7 +1392,7 @@ export function buildHourlyHeatmapModel(activity, metric = "tokens") {
   const matrix = hourly?.matrix || [];
   const coveredWeekdays = hourly?.coveredWeekdays || [false, false, false, false, false, false, false];
 
-  let maxValue = 0;
+  const positives = [];
   let coveredDayCount = 0;
   const hourSums = Array.from({ length: 24 }, (_, hour) => ({
     hour,
@@ -1397,9 +1411,7 @@ export function buildHourlyHeatmapModel(activity, metric = "tokens") {
       for (let h = 0; h < 24; h += 1) {
         const raw = matrix[w]?.[h];
         const val = activityMetricValue(raw, metric);
-        if (val > maxValue) {
-          maxValue = val;
-        }
+        if (val > 0) positives.push(val);
         hourSums[h].calls += Number(raw?.calls) || 0;
         hourSums[h].totalTokens += Number(raw?.totalTokens) || 0;
         hourSums[h].cost = Math.round((hourSums[h].cost + (Number(raw?.cost) || 0)) * 1e6) / 1e6;
@@ -1425,6 +1437,8 @@ export function buildHourlyHeatmapModel(activity, metric = "tokens") {
       : (item.value > 0 ? "active" : "zero"),
   }));
 
+  const levelFor = heatScale(positives);
+  const maxValue = positives.at(-1) || 0;
   const rows = [];
   for (let w = 0; w < 7; w += 1) {
     const cells = [];
@@ -1442,7 +1456,7 @@ export function buildHourlyHeatmapModel(activity, metric = "tokens") {
         level = -1;
       } else if (value > 0) {
         state = "active";
-        level = computeHeatLevel(value, maxValue);
+        level = levelFor(value);
       } else {
         state = "zero";
         level = 0;
@@ -1482,16 +1496,16 @@ export function buildCalendarHeatmapModel(activity, metric = "tokens") {
   const availability = calendar?.availability || "unavailable";
   const days = calendar?.days || [];
 
-  let maxValue = 0;
+  const positives = [];
   for (const day of days) {
     if (!day.missing) {
       const val = activityMetricValue(day, metric);
-      if (val > maxValue) {
-        maxValue = val;
-      }
+      if (val > 0) positives.push(val);
     }
   }
 
+  const levelFor = heatScale(positives);
+  const maxValue = positives.at(-1) || 0;
   const weeks = [];
   if (days.length > 0) {
     const firstWeekday = days[0].weekday;
@@ -1508,7 +1522,7 @@ export function buildCalendarHeatmapModel(activity, metric = "tokens") {
         level = -1;
       } else if (value > 0) {
         state = "active";
-        level = computeHeatLevel(value, maxValue);
+        level = levelFor(value);
       } else {
         state = "zero";
         level = 0;
@@ -1538,17 +1552,6 @@ export function buildCalendarHeatmapModel(activity, metric = "tokens") {
     }
   }
 
-  let lastMonth = "";
-  const weekLabels = weeks.map((week, idx) => {
-    const firstReal = week.find((c) => c.day !== null);
-    const month = firstReal.day.slice(0, 7);
-    if (idx === 0 || month !== lastMonth) {
-      lastMonth = month;
-      return firstReal.day.slice(5, 7);
-    }
-    return "";
-  });
-
   return {
     availability,
     startDay: calendar?.startDay || null,
@@ -1556,7 +1559,6 @@ export function buildCalendarHeatmapModel(activity, metric = "tokens") {
     truncated: Boolean(calendar?.truncated),
     maxValue,
     weeks,
-    weekLabels,
   };
 }
 

@@ -884,6 +884,12 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(computeHeatLevel(50, 100), 2);
     assert.equal(computeHeatLevel(75, 100), 3);
     assert.equal(computeHeatLevel(100, 100), 4);
+    const days = [1, 2, 3, 4, 5, 6, 7, 8, 1000].map((calls, i) => ({
+      day: "2026-11-0" + (i + 1), weekday: (i + 6) % 7, calls,
+    }));
+    const dense = buildCalendarHeatmapModel({ calendar: { days, availability: "ok" } }, "calls");
+    assert.deepEqual(dense.weeks.flat().filter((cell) => cell.day).map((cell) => cell.level),
+      [1, 1, 1, 2, 2, 3, 3, 4, 4]);
     assert.equal(formatHourWindow(9), "09:00–10:00");
     assert.equal(formatHourWindow(23), "23:00–00:00");
 
@@ -967,20 +973,20 @@ describe("ui view-model and safety invariants", () => {
     assert.equal(calModel.weeks[0][5].state, "active");
     assert.equal(calModel.weeks[0][5].level, 4);
     assert.equal(calModel.weeks[1][6].state, "out-of-range");
-    assert.deepEqual(calModel.weekLabels, ["11", ""]);
 
     const crossMonth = buildCalendarHeatmapModel({
       calendar: {
         availability: "ok",
         startDay: "2026-11-29",
-        endDay: "2026-12-08",
+        endDay: "2026-12-01",
         days: [
           { day: "2026-11-29", weekday: 6, calls: 1, totalTokens: 10, cost: 0.01, hasHourly: true, hasDailyOnly: false, missing: false },
+          { day: "2026-11-30", weekday: 0, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
           { day: "2026-12-01", weekday: 1, calls: 2, totalTokens: 20, cost: 0.02, hasHourly: true, hasDailyOnly: false, missing: false },
         ],
       },
     }, "tokens");
-    assert.deepEqual(crossMonth.weekLabels, ["11", "12"]);
+    assert.equal(crossMonth.weeks[1][1].day, "2026-12-01");
 
     const emptyCal = buildCalendarHeatmapModel(null, "tokens");
     assert.equal(emptyCal.weeks.length, 0);
