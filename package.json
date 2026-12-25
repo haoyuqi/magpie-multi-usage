@@ -1,6 +1,6 @@
 {
   "name": "magpie-multi-usage",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Multi-device token usage dashboard plugin for Magpie using a dedicated private GitHub repository relay (no decryption passphrase required).",
   "type": "module",
   "main": "./index.mjs",
@@ -59,22 +59,7 @@
         "option": "port"
       }
     },
-    "permissions": [],
-    "options": {
-      "port": 18792,
-      "dataDir": "",
-      "deviceName": "",
-      "repo": "",
-      "branch": "",
-      "prefix": "devices",
-      "pushEnabled": true,
-      "pushIntervalSec": 300,
-      "autoSyncIntervalMin": 3,
-      "filterForwarded": true,
-      "logLevel": "off",
-      "logMaxSizeMb": 2,
-      "logMaxFiles": 3
-    }
+    "permissions": []
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

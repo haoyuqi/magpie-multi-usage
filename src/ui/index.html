@@ -61,17 +61,22 @@
           <div id="trend-container"></div>
         </section>
 
-        <div class="sec-head">
-          <span id="devices-heading" class="sec-title">Devices</span>
-          <span id="devices-meta" class="sec-meta"></span>
+        <div class="overview-lists">
+          <div>
+            <div class="sec-head">
+              <span id="devices-heading" class="sec-title">Devices</span>
+              <span id="devices-meta" class="sec-meta"></span>
+            </div>
+            <section id="devices-list" class="list" aria-label="Devices"></section>
+          </div>
+          <div>
+            <div class="sec-head sec-head-tabs">
+              <div id="breakdown-tabs" class="segs segs-compact" role="tablist" aria-label="Usage breakdown"></div>
+              <span id="breakdown-meta" class="sec-meta"></span>
+            </div>
+            <section id="breakdown-list" class="list" aria-label="Breakdown"></section>
+          </div>
         </div>
-        <section id="devices-list" class="list" aria-label="Devices"></section>
-
-        <div class="sec-head sec-head-tabs">
-          <div id="breakdown-tabs" class="segs segs-compact" role="tablist" aria-label="Usage breakdown"></div>
-          <span id="breakdown-meta" class="sec-meta"></span>
-        </div>
-        <section id="breakdown-list" class="list" aria-label="Breakdown"></section>
       </div>
       <section id="analysis-page" class="hidden" aria-labelledby="analysis-btn">
         <div id="analysis-content" aria-live="polite"></div>
