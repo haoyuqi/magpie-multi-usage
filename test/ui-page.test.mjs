@@ -2237,6 +2237,7 @@ describe("real dashboard page controller (offline)", () => {
         });
 
         fireEvent(document.getElementById("analysis-btn"), "click");
+        assert.equal(document.getElementById("activity-heading-text").textContent, "Usage distribution");
         const statsItems = document.getElementById("activity-stats").children;
         assert.equal(statsItems[0].children[1].textContent, "14:00–15:00");
         assert.equal(statsItems[1].children[1].textContent, "3 days");
@@ -2276,6 +2277,22 @@ describe("real dashboard page controller (offline)", () => {
         const dailyOnlyBtn = calButtons.find((b) => b.dataset.day === "2026-11-26");
         fireEvent(dailyOnlyBtn, "mouseenter");
         assert.ok(document.getElementById("activity-readout").textContent.includes("Includes daily-only history"));
+
+        const calendar = activitySummary.activity.calendar;
+        calendar.startDay = "2026-09-27";
+        calendar.days.unshift(...Array.from({ length: 56 }, (_, i) => ({
+          ...calendar.days[0],
+          day: new Date(Date.UTC(2026, 8, 27 + i)).toISOString().slice(0, 10),
+          weekday: (i + 6) % 7,
+        })));
+        fireEvent(document.getElementById("activity-view").children[0], "click");
+        fireEvent(document.getElementById("activity-view").children[1], "click");
+        const grid = document.getElementById("activity-grid-wrap");
+        assert.equal(findAllByClass(grid, "activity-cal-scroll").length, 1);
+        assert.equal(findAllByClass(grid, "cal-day-val").length, 63);
+        const latest = findAllByClass(grid, "cal-day-num").at(-1);
+        assert.equal(latest.textContent, "28");
+        assert.ok(document.getElementById("activity-readout").textContent.includes("2026-11-28"));
       });
     } finally {
       restoreGlobals();

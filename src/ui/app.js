@@ -848,8 +848,8 @@ function renderActivityLegend() {
   return legend;
 }
 
-function wireActivityGridFocus(buttons, details, readout, cols) {
-  let activeIndex = 0;
+function wireActivityGridFocus(buttons, details, readout, cols, initialIndex = 0) {
+  let activeIndex = initialIndex;
   const setReadout = (index) => {
     const detail = details[index];
     if (!detail) {
@@ -873,7 +873,7 @@ function wireActivityGridFocus(buttons, details, readout, cols) {
     }
   };
   buttons.forEach((btn, idx) => {
-    btn.tabIndex = idx === 0 ? 0 : -1;
+    btn.tabIndex = idx === activeIndex ? 0 : -1;
     btn.addEventListener("mouseenter", () => setReadout(idx));
     btn.addEventListener("focus", () => {
       if (buttons[activeIndex]) {
@@ -893,7 +893,7 @@ function wireActivityGridFocus(buttons, details, readout, cols) {
     });
   });
   if (buttons.length > 0) {
-    setReadout(0);
+    setReadout(activeIndex);
   }
 }
 
@@ -1025,7 +1025,8 @@ function renderActivity(summary) {
     }
     if (model.weeks.length === 0) {
       wrap.appendChild(el("div", "empty-state", t(state.lang, "activityEmpty")));
-    } else if (model.weeks.length <= 8) {
+    } else {
+      const longRange = model.weeks.length > 8;
       // Standard 7-column calendar grid (Mon..Sun columns, weeks as rows) with day numbers and values.
       const cal = el("div", "activity-cal-month-grid");
       cal.setAttribute("role", "grid");
@@ -1037,6 +1038,10 @@ function renderActivity(summary) {
         headerRow.appendChild(el("span", "activity-cal-weekday", t(state.lang, key)));
       }
       cal.appendChild(headerRow);
+      const viewport = el("div", longRange ? "activity-cal-scroll" : "");
+      const rows = el("div", "activity-cal-weeks");
+      viewport.appendChild(rows);
+      cal.appendChild(viewport);
 
       const buttons = [];
       const details = [];
@@ -1070,59 +1075,10 @@ function renderActivity(summary) {
             details.push(detail);
           }
         }
-        cal.appendChild(rowEl);
+        rows.appendChild(rowEl);
       }
       wrap.appendChild(cal);
-      wireActivityGridFocus(buttons, details, readout, 7);
-    } else {
-      // Compact multi-month contribution grid for long All-range spans (>8 weeks).
-      const cal = el("div", "activity-calendar");
-      cal.style.setProperty("--cal-weeks", String(model.weeks.length));
-      cal.setAttribute("role", "grid");
-      cal.setAttribute("aria-label", t(state.lang, "activityViewCalendar"));
-      cal.setAttribute("aria-describedby", "activity-keyboard-hint");
-
-      const monthRow = el("div", "activity-cal-months");
-      monthRow.appendChild(el("span", "activity-row-label", ""));
-      for (const label of model.weekLabels) {
-        monthRow.appendChild(el("span", "activity-cal-month", label));
-      }
-      cal.appendChild(monthRow);
-
-      const buttons = [];
-      const details = [];
-      for (let w = 0; w < 7; w += 1) {
-        const rowEl = el("div", "activity-cal-row");
-        rowEl.appendChild(el("span", "activity-row-label", t(state.lang, ACTIVITY_WEEKDAY_KEYS[w])));
-        for (const week of model.weeks) {
-          const cell = week[w];
-          if (cell.state === "out-of-range") {
-            const pad = el("span", "heat-cell");
-            pad.dataset.state = "out-of-range";
-            pad.setAttribute("aria-hidden", "true");
-            rowEl.appendChild(pad);
-          } else {
-            const detail = formatActivityCellDetail(cell, {
-              kind: "calendar",
-              availability: model.availability,
-              lang: state.lang,
-            });
-            const btn = el("button", "heat-cell");
-            btn.type = "button";
-            btn.dataset.state = cell.state;
-            btn.dataset.level = String(cell.level);
-            btn.dataset.day = cell.day;
-            btn.setAttribute("aria-label", detail.text);
-            btn.title = detail.exactTitle;
-            rowEl.appendChild(btn);
-            buttons.push(btn);
-            details.push(detail);
-          }
-        }
-        cal.appendChild(rowEl);
-      }
-      wrap.appendChild(cal);
-      wireActivityGridFocus(buttons, details, readout, model.weeks.length);
+      wireActivityGridFocus(buttons, details, readout, 7, longRange ? buttons.length - 1 : 0);
     }
   }
 

@@ -654,7 +654,7 @@ select:focus-visible {
   }
 }
 
-/* Activity analysis section inside Details */
+/* Usage distribution section inside Details */
 .activity-card {
   margin-top: var(--panel-gap);
   padding: 18px 3px 14px;
@@ -745,8 +745,7 @@ select:focus-visible {
   padding-bottom: 2px;
 }
 
-.activity-hourly-grid,
-.activity-calendar {
+.activity-hourly-grid {
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -830,20 +829,19 @@ select:focus-visible {
   margin-top: 2px;
 }
 
-.activity-cal-months,
-.activity-cal-row {
-  display: grid;
-  grid-template-columns: 34px repeat(var(--cal-weeks, 1), 14px);
-  align-items: center;
-  gap: 3px;
+/* Anchor the single weeks container at the latest week, even when initially hidden. */
+.activity-cal-scroll {
+  display: flex;
+  flex-direction: column-reverse;
+  max-height: 361px;
+  overflow-y: auto;
 }
 
-.activity-calendar .heat-cell {
-  width: 14px;
-  height: 14px;
-  border-radius: 3px;
+.activity-cal-weeks {
+  flex: none;
 }
 
+.activity-cal-weeks,
 .activity-cal-month-grid {
   display: flex;
   flex-direction: column;
@@ -932,8 +930,7 @@ select:focus-visible {
   white-space: nowrap;
 }
 
-.activity-hour-tick,
-.activity-cal-month {
+.activity-hour-tick {
   font-size: 11px;
   color: var(--muted);
   text-align: left;
