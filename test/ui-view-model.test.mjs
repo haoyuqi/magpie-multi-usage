@@ -3,19 +3,27 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  ACTIVITY_WEEKDAY_KEYS,
   BUNDLED_ICON_KEYS,
   MESSAGES,
+  activityGridFocusTarget,
+  activityMetricValue,
   assignModelColorSlots,
+  buildCalendarHeatmapModel,
   buildDailyChartModel,
+  buildHourlyHeatmapModel,
   buildModelTrendPaths,
   buildModelTrendScale,
   buildTokenMix,
   buildTrendAxisModel,
+  computeActivityStats,
+  computeHeatLevel,
   extractDeviceWarnings,
   extractSyncBanners,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
+  formatHourWindow,
   formatLogPreviewLine,
   formatLogRetentionHint,
   formatPercent,
@@ -861,5 +869,129 @@ describe("ui view-model and safety invariants", () => {
       formatLogPreviewLine({ ts: "t", level: "warn", event: "e", msg: "m", meta: {} }),
       "t [WARN] e — m",
     );
+  });
+
+  it("builds hourly/calendar activity heatmap models, stats, and 2D keyboard navigation", () => {
+    assert.equal(ACTIVITY_WEEKDAY_KEYS.length, 7);
+    assert.equal(activityMetricValue(null, "tokens"), 0);
+    assert.equal(activityMetricValue({ totalTokens: 100, calls: 3, cost: 0.2 }, "tokens"), 100);
+    assert.equal(activityMetricValue({ totalTokens: 100, calls: 3, cost: 0.2 }, "calls"), 3);
+    assert.equal(activityMetricValue({ totalTokens: 100, calls: 3, cost: 0.2 }, "cost"), 0.2);
+    assert.equal(computeHeatLevel(0, 100), 0);
+    assert.equal(computeHeatLevel(50, 0), 0);
+    assert.equal(computeHeatLevel(25, 100), 1);
+    assert.equal(computeHeatLevel(50, 100), 2);
+    assert.equal(computeHeatLevel(75, 100), 3);
+    assert.equal(computeHeatLevel(100, 100), 4);
+    assert.equal(formatHourWindow(9), "09:00–10:00");
+    assert.equal(formatHourWindow(23), "23:00–00:00");
+
+    const matrix = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ calls: 0, totalTokens: 0, cost: 0 })));
+    matrix[0][14] = { calls: 4, totalTokens: 400, cost: 0.12 };
+    matrix[2][14] = { calls: 2, totalTokens: 200, cost: 0.08 };
+    matrix[2][9] = { calls: 5, totalTokens: 100, cost: 0.5 };
+
+    const activity = {
+      availability: "ok",
+      hourly: {
+        availability: "partial",
+        matrix,
+        coveredWeekdays: [true, false, true, true, true, true, true],
+        dailyOnly: { calls: 1, totalTokens: 50, cost: 0.01 },
+      },
+      calendar: {
+        availability: "ok",
+        startDay: "2026-11-25",
+        endDay: "2026-12-02",
+        truncated: false,
+        days: [
+          { day: "2026-11-25", weekday: 2, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: true },
+          { day: "2026-11-26", weekday: 3, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+          { day: "2026-11-27", weekday: 4, calls: 3, totalTokens: 300, cost: 0.1, hasHourly: true, hasDailyOnly: false, missing: false },
+          { day: "2026-11-28", weekday: 5, calls: 6, totalTokens: 600, cost: 0.3, hasHourly: true, hasDailyOnly: false, missing: false },
+          { day: "2026-11-29", weekday: 6, calls: 1, totalTokens: 100, cost: 0.05, hasHourly: false, hasDailyOnly: true, missing: false },
+          { day: "2026-11-30", weekday: 0, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+          { day: "2026-12-01", weekday: 1, calls: 2, totalTokens: 200, cost: 0.08, hasHourly: true, hasDailyOnly: false, missing: false },
+          { day: "2026-12-02", weekday: 2, calls: 1, totalTokens: 150, cost: 0.04, hasHourly: true, hasDailyOnly: false, missing: false },
+        ],
+      },
+      stats: { activeDays: 5, totalDays: 8, avgCallsPerActiveDay: 2.6 },
+    };
+
+    const tokenStats = computeActivityStats(activity, { metric: "tokens" });
+    assert.deepEqual(tokenStats.peakHour, { hour: 14, label: "14:00–15:00", value: 600 });
+    assert.deepEqual(tokenStats.peakDay, { day: "2026-11-28", value: 600 });
+    assert.equal(tokenStats.activeDays, 5);
+    assert.equal(tokenStats.avgCallsPerActiveDay, 2.6);
+
+    const costStats = computeActivityStats(activity, { metric: "cost", daily: [{ day: "2026-10-01", cost: 1.5, totalTokens: 100, calls: 1 }] });
+    assert.deepEqual(costStats.peakHour, { hour: 9, label: "09:00–10:00", value: 0.5 });
+    assert.deepEqual(costStats.peakDay, { day: "2026-10-01", value: 1.5 });
+
+    const emptyStats = computeActivityStats({ hourly: { availability: "unavailable" }, calendar: { days: [] } });
+    assert.equal(emptyStats.peakHour, null);
+    assert.equal(emptyStats.peakDay, null);
+    assert.equal(emptyStats.activeDays, 0);
+    assert.equal(emptyStats.avgCallsPerActiveDay, null);
+
+    const hourlyModel = buildHourlyHeatmapModel(activity, "tokens");
+    assert.equal(hourlyModel.availability, "partial");
+    assert.equal(hourlyModel.maxValue, 400);
+    assert.equal(hourlyModel.hourMaxValue, 600);
+    assert.equal(hourlyModel.coveredDayCount, 6);
+    assert.equal(hourlyModel.hourTotals.length, 24);
+    assert.equal(hourlyModel.hourTotals[14].value, 600);
+    assert.equal(hourlyModel.hourTotals[14].ratio, 1);
+    assert.equal(hourlyModel.hourTotals[14].isPeak, true);
+    assert.equal(hourlyModel.hourTotals[14].state, "active");
+    assert.equal(hourlyModel.hourTotals[0].state, "zero");
+    assert.equal(hourlyModel.rows[0].cells[14].state, "active");
+    assert.equal(hourlyModel.rows[0].cells[14].level, 4);
+    assert.equal(hourlyModel.rows[0].cells[0].state, "zero");
+    assert.equal(hourlyModel.rows[0].cells[0].level, 0);
+    assert.equal(hourlyModel.rows[1].cells[0].state, "out-of-range");
+    assert.equal(hourlyModel.rows[1].cells[0].level, -1);
+
+    const unavailableHourly = buildHourlyHeatmapModel(null, "tokens");
+    assert.equal(unavailableHourly.availability, "unavailable");
+    assert.equal(unavailableHourly.coveredDayCount, 0);
+    assert.equal(unavailableHourly.hourTotals[0].state, "missing");
+    assert.equal(unavailableHourly.rows[0].cells[0].state, "missing");
+
+    const calModel = buildCalendarHeatmapModel(activity, "tokens");
+    assert.equal(calModel.weeks.length, 2);
+    assert.equal(calModel.weeks[0][0].state, "out-of-range");
+    assert.equal(calModel.weeks[0][2].state, "missing");
+    assert.equal(calModel.weeks[0][3].state, "zero");
+    assert.equal(calModel.weeks[0][5].state, "active");
+    assert.equal(calModel.weeks[0][5].level, 4);
+    assert.equal(calModel.weeks[1][6].state, "out-of-range");
+    assert.deepEqual(calModel.weekLabels, ["11", ""]);
+
+    const crossMonth = buildCalendarHeatmapModel({
+      calendar: {
+        availability: "ok",
+        startDay: "2026-11-29",
+        endDay: "2026-12-08",
+        days: [
+          { day: "2026-11-29", weekday: 6, calls: 1, totalTokens: 10, cost: 0.01, hasHourly: true, hasDailyOnly: false, missing: false },
+          { day: "2026-12-01", weekday: 1, calls: 2, totalTokens: 20, cost: 0.02, hasHourly: true, hasDailyOnly: false, missing: false },
+        ],
+      },
+    }, "tokens");
+    assert.deepEqual(crossMonth.weekLabels, ["11", "12"]);
+
+    const emptyCal = buildCalendarHeatmapModel(null, "tokens");
+    assert.equal(emptyCal.weeks.length, 0);
+
+    assert.equal(activityGridFocusTarget(0, "ArrowRight", { cols: 24, count: 168 }), 1);
+    assert.equal(activityGridFocusTarget(1, "ArrowLeft", { cols: 24, count: 168 }), 0);
+    assert.equal(activityGridFocusTarget(0, "ArrowDown", { cols: 24, count: 168 }), 24);
+    assert.equal(activityGridFocusTarget(24, "ArrowUp", { cols: 24, count: 168 }), 0);
+    assert.equal(activityGridFocusTarget(50, "Home", { cols: 24, count: 168 }), 0);
+    assert.equal(activityGridFocusTarget(50, "End", { cols: 24, count: 168 }), 167);
+    assert.equal(activityGridFocusTarget(50, "Tab", { cols: 24, count: 168 }), null);
+    assert.equal(activityGridFocusTarget(0, "ArrowRight", { cols: 24, count: 0 }), null);
+    assert.equal(activityGridFocusTarget(-1, "ArrowRight", { cols: 24, count: 10 }), 1);
   });
 });

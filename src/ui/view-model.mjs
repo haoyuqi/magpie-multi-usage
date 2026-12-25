@@ -59,6 +59,8 @@ export const MESSAGES = Object.freeze({
     writtenShort: "written",
     callsSingular: "call",
     callsPlural: "calls",
+    daysSingular: "day",
+    daysPlural: "days",
     mixHeading: "Token composition",
     devicesHeading: "Devices",
     devicesHint: "Click a device to filter",
@@ -181,6 +183,47 @@ export const MESSAGES = Object.freeze({
     logLoadFailed: "Failed to load logs",
     logClearFailed: "Failed to clear logs",
     logRetentionDeferred: "Settings saved, but log retention was deferred ({reason}). Fix log access and save again.",
+    activityHeading: "Activity analysis",
+    activityViewHourly: "By hour",
+    activityViewCalendar: "Calendar",
+    activityMetricTokens: "Tokens",
+    activityMetricCalls: "Calls",
+    activityMetricCost: "Est. cost",
+    activityPeakHour: "Peak hour",
+    activityActiveDays: "Active days",
+    activityAvgCalls: "Avg calls / active day",
+    activityPeakDay: "Peak day",
+    activityCoverageComplete: "Complete coverage",
+    activityCoveragePartial: "Partial coverage",
+    activityCoverageDailyOnly: "Includes daily-only history",
+    activityCoverageMissing: "No data coverage",
+    activityCoverageOutOfRange: "Outside selected range",
+    activityHourlyUnavailable: "Hourly data is unavailable for this selection. Switch to Calendar for daily totals.",
+    activityHourlyDailyOnlyNote: "Daily-only history excluded from hourly view",
+    activityCalendarTruncated: "Calendar shows the latest 53 weeks; stats cover the full range.",
+    activityUnavailable: "Activity data is unavailable for this selection.",
+    activityEmpty: "No activity in the selected range.",
+    activityLegendLess: "Less",
+    activityLegendMore: "More",
+    activityLegendMissing: "No data",
+    activityHourSumLabel: "24h",
+    activityExplainHourlyToday: "Hourly totals for today",
+    activityExplainHourly7d: "Last 7 days by weekday and hour; 24h totals above",
+    activityExplainHourly30d: "Last 30 days summed by weekday and hour; 24h totals above",
+    activityExplainHourlyAll: "All history summed by weekday and hour; 24h totals above",
+    activityExplainCalToday: "Daily total for today",
+    activityExplainCalDays: "Daily totals by calendar date",
+    activityExplainCalAll: "Daily totals by week (up to latest 53 weeks)",
+    activityAllWeekdayPrefix: "All ",
+    activityHourTotalSuffix: " total",
+    activityKeyboardHint: "Use arrow keys, Home, or End to inspect activity cells; press Tab to leave.",
+    weekdayMon: "Mon",
+    weekdayTue: "Tue",
+    weekdayWed: "Wed",
+    weekdayThu: "Thu",
+    weekdayFri: "Fri",
+    weekdaySat: "Sat",
+    weekdaySun: "Sun",
   }),
   zh: Object.freeze({
     title: "多端用量",
@@ -237,6 +280,8 @@ export const MESSAGES = Object.freeze({
     writtenShort: "写入",
     callsSingular: "次调用",
     callsPlural: "次调用",
+    daysSingular: "天",
+    daysPlural: "天",
     mixHeading: "Token 构成",
     devicesHeading: "设备",
     devicesHint: "点击任意设备筛选范围",
@@ -359,6 +404,47 @@ export const MESSAGES = Object.freeze({
     logLoadFailed: "读取日志失败",
     logClearFailed: "清空日志失败",
     logRetentionDeferred: "设置已保存，但日志保留策略未能应用（{reason}）。请修复日志访问权限后再次保存。",
+    activityHeading: "活跃度分析",
+    activityViewHourly: "分时",
+    activityViewCalendar: "日历",
+    activityMetricTokens: "Token",
+    activityMetricCalls: "调用次数",
+    activityMetricCost: "预估费用",
+    activityPeakHour: "高峰时段",
+    activityActiveDays: "活跃天数",
+    activityAvgCalls: "活跃日均调用",
+    activityPeakDay: "单日峰值",
+    activityCoverageComplete: "数据完整",
+    activityCoveragePartial: "部分覆盖",
+    activityCoverageDailyOnly: "含仅每日汇总历史",
+    activityCoverageMissing: "无数据覆盖",
+    activityCoverageOutOfRange: "不在所选范围内",
+    activityHourlyUnavailable: "所选来源暂无小时级数据，可切换日历视图查看每日汇总。",
+    activityHourlyDailyOnlyNote: "仅每日汇总历史未计入分时",
+    activityCalendarTruncated: "日历仅展示最近 53 周，统计卡片覆盖所选全部范围。",
+    activityUnavailable: "当前选择暂无已校验的活跃度数据。",
+    activityEmpty: "所选范围内暂无活跃记录。",
+    activityLegendLess: "少",
+    activityLegendMore: "多",
+    activityLegendMissing: "缺失",
+    activityHourSumLabel: "24h",
+    activityExplainHourlyToday: "今日各小时实际用量",
+    activityExplainHourly7d: "近 7 天按星期 × 小时统计，上方为 24 小时合计",
+    activityExplainHourly30d: "近 30 天按星期 × 小时累计，上方为 24 小时合计",
+    activityExplainHourlyAll: "全部历史按星期 × 小时累计，上方为 24 小时合计",
+    activityExplainCalToday: "今日单日合计",
+    activityExplainCalDays: "按自然日展示每日合计",
+    activityExplainCalAll: "按周展示每日合计（最多最近 53 周）",
+    activityAllWeekdayPrefix: "所有",
+    activityHourTotalSuffix: " 合计",
+    activityKeyboardHint: "使用方向键、Home 或 End 查看格子详情；按 Tab 离开。",
+    weekdayMon: "周一",
+    weekdayTue: "周二",
+    weekdayWed: "周三",
+    weekdayThu: "周四",
+    weekdayFri: "周五",
+    weekdaySat: "周六",
+    weekdaySun: "周日",
   }),
 });
 
@@ -1194,4 +1280,303 @@ export function formatLogPreviewLine(entry) {
   const metaPairs = Object.entries(entry?.meta || {}).map(([k, v]) => `${k}=${v}`);
   const metaSuffix = metaPairs.length > 0 ? ` (${metaPairs.join(" ")})` : "";
   return `${entry?.ts || ""} [${String(entry?.level || "").toUpperCase()}] ${entry?.event || ""} — ${entry?.msg || ""}${metaSuffix}`;
+}
+
+export const ACTIVITY_WEEKDAY_KEYS = Object.freeze([
+  "weekdayMon",
+  "weekdayTue",
+  "weekdayWed",
+  "weekdayThu",
+  "weekdayFri",
+  "weekdaySat",
+  "weekdaySun",
+]);
+
+export function activityMetricValue(cell, metric = "tokens") {
+  if (!cell || typeof cell !== "object") {
+    return 0;
+  }
+  if (metric === "calls") {
+    return Number(cell.calls) || 0;
+  }
+  if (metric === "cost") {
+    return Number(cell.cost) || 0;
+  }
+  return Number(cell.totalTokens) || 0;
+}
+
+export function computeHeatLevel(value, maxValue) {
+  if (!(value > 0) || !(maxValue > 0)) {
+    return 0;
+  }
+  return Math.min(4, Math.max(1, Math.ceil((value / maxValue) * 4)));
+}
+
+export function formatHourWindow(hour) {
+  const start = String(hour).padStart(2, "0");
+  const end = String((hour + 1) % 24).padStart(2, "0");
+  return `${start}:00–${end}:00`;
+}
+
+export function computeActivityStats(activity, { metric = "tokens", daily = null } = {}) {
+  const activeDays = activity?.stats?.activeDays ?? 0;
+  const avgCallsPerActiveDay = activity?.stats?.avgCallsPerActiveDay ?? null;
+
+  let peakHour = null;
+  if (activity?.hourly && activity.hourly.availability !== "unavailable") {
+    const matrix = activity.hourly.matrix || [];
+    let bestHour = -1;
+    let bestValue = 0;
+    for (let h = 0; h < 24; h += 1) {
+      let sum = 0;
+      for (let w = 0; w < 7; w += 1) {
+        sum += activityMetricValue(matrix[w]?.[h], metric);
+      }
+      if (sum > bestValue) {
+        bestValue = sum;
+        bestHour = h;
+      }
+    }
+    if (bestHour >= 0) {
+      peakHour = {
+        hour: bestHour,
+        label: formatHourWindow(bestHour),
+        value: metric === "cost" ? Math.round(bestValue * 1e6) / 1e6 : bestValue,
+      };
+    }
+  }
+
+  let peakDay = null;
+  const daySource = Array.isArray(daily) && daily.length > 0
+    ? daily
+    : (activity?.calendar?.days || []);
+  for (const entry of daySource) {
+    if (entry.missing) {
+      continue;
+    }
+    const val = activityMetricValue(entry, metric);
+    if (val > (peakDay ? peakDay.value : 0)) {
+      peakDay = { day: entry.day, value: val };
+    }
+  }
+
+  return {
+    peakHour,
+    activeDays,
+    avgCallsPerActiveDay,
+    peakDay,
+  };
+}
+
+export function buildHourlyHeatmapModel(activity, metric = "tokens") {
+  const hourly = activity?.hourly;
+  const availability = hourly?.availability || "unavailable";
+  const matrix = hourly?.matrix || [];
+  const coveredWeekdays = hourly?.coveredWeekdays || [false, false, false, false, false, false, false];
+
+  let maxValue = 0;
+  let coveredDayCount = 0;
+  const hourSums = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    calls: 0,
+    totalTokens: 0,
+    cost: 0,
+    value: 0,
+  }));
+
+  if (availability !== "unavailable") {
+    for (let w = 0; w < 7; w += 1) {
+      if (!coveredWeekdays[w]) {
+        continue;
+      }
+      coveredDayCount += 1;
+      for (let h = 0; h < 24; h += 1) {
+        const raw = matrix[w]?.[h];
+        const val = activityMetricValue(raw, metric);
+        if (val > maxValue) {
+          maxValue = val;
+        }
+        hourSums[h].calls += Number(raw?.calls) || 0;
+        hourSums[h].totalTokens += Number(raw?.totalTokens) || 0;
+        hourSums[h].cost = Math.round((hourSums[h].cost + (Number(raw?.cost) || 0)) * 1e6) / 1e6;
+        hourSums[h].value = Math.round((hourSums[h].value + val) * 1e6) / 1e6;
+      }
+    }
+  }
+
+  let hourMaxValue = 0;
+  let peakHourIndex = -1;
+  for (let h = 0; h < 24; h += 1) {
+    if (hourSums[h].value > hourMaxValue) {
+      hourMaxValue = hourSums[h].value;
+      peakHourIndex = h;
+    }
+  }
+  const hourTotals = hourSums.map((item) => ({
+    ...item,
+    ratio: hourMaxValue > 0 ? item.value / hourMaxValue : 0,
+    isPeak: availability !== "unavailable" && item.hour === peakHourIndex && item.value > 0,
+    state: availability === "unavailable"
+      ? "missing"
+      : (item.value > 0 ? "active" : "zero"),
+  }));
+
+  const rows = [];
+  for (let w = 0; w < 7; w += 1) {
+    const cells = [];
+    const covered = availability !== "unavailable" && Boolean(coveredWeekdays[w]);
+    for (let h = 0; h < 24; h += 1) {
+      const raw = matrix[w]?.[h];
+      const calls = Number(raw?.calls) || 0;
+      const totalTokens = Number(raw?.totalTokens) || 0;
+      const cost = Number(raw?.cost) || 0;
+      const value = covered ? activityMetricValue(raw, metric) : 0;
+      let state;
+      let level;
+      if (!covered) {
+        state = availability === "unavailable" ? "missing" : "out-of-range";
+        level = -1;
+      } else if (value > 0) {
+        state = "active";
+        level = computeHeatLevel(value, maxValue);
+      } else {
+        state = "zero";
+        level = 0;
+      }
+      cells.push({
+        weekday: w,
+        hour: h,
+        calls,
+        totalTokens,
+        cost,
+        value,
+        state,
+        level,
+      });
+    }
+    rows.push({
+      weekday: w,
+      labelKey: ACTIVITY_WEEKDAY_KEYS[w],
+      covered,
+      cells,
+    });
+  }
+
+  return {
+    availability,
+    maxValue,
+    hourMaxValue,
+    coveredDayCount,
+    dailyOnly: hourly?.dailyOnly || null,
+    hourTotals,
+    rows,
+  };
+}
+
+export function buildCalendarHeatmapModel(activity, metric = "tokens") {
+  const calendar = activity?.calendar;
+  const availability = calendar?.availability || "unavailable";
+  const days = calendar?.days || [];
+
+  let maxValue = 0;
+  for (const day of days) {
+    if (!day.missing) {
+      const val = activityMetricValue(day, metric);
+      if (val > maxValue) {
+        maxValue = val;
+      }
+    }
+  }
+
+  const weeks = [];
+  if (days.length > 0) {
+    const firstWeekday = days[0].weekday;
+    let currentWeek = [];
+    for (let pad = 0; pad < firstWeekday; pad += 1) {
+      currentWeek.push({ day: null, weekday: pad, state: "out-of-range", level: -1, calls: 0, totalTokens: 0, cost: 0, value: 0 });
+    }
+    for (const entry of days) {
+      const value = entry.missing ? 0 : activityMetricValue(entry, metric);
+      let state;
+      let level;
+      if (entry.missing) {
+        state = "missing";
+        level = -1;
+      } else if (value > 0) {
+        state = "active";
+        level = computeHeatLevel(value, maxValue);
+      } else {
+        state = "zero";
+        level = 0;
+      }
+      currentWeek.push({
+        day: entry.day,
+        weekday: entry.weekday,
+        calls: entry.calls,
+        totalTokens: entry.totalTokens,
+        cost: entry.cost,
+        hasHourly: Boolean(entry.hasHourly),
+        hasDailyOnly: Boolean(entry.hasDailyOnly),
+        value,
+        state,
+        level,
+      });
+      if (currentWeek.length === 7) {
+        weeks.push(currentWeek);
+        currentWeek = [];
+      }
+    }
+    if (currentWeek.length > 0) {
+      for (let pad = currentWeek.length; pad < 7; pad += 1) {
+        currentWeek.push({ day: null, weekday: pad, state: "out-of-range", level: -1, calls: 0, totalTokens: 0, cost: 0, value: 0 });
+      }
+      weeks.push(currentWeek);
+    }
+  }
+
+  let lastMonth = "";
+  const weekLabels = weeks.map((week, idx) => {
+    const firstReal = week.find((c) => c.day !== null);
+    const month = firstReal.day.slice(0, 7);
+    if (idx === 0 || month !== lastMonth) {
+      lastMonth = month;
+      return firstReal.day.slice(5, 7);
+    }
+    return "";
+  });
+
+  return {
+    availability,
+    startDay: calendar?.startDay || null,
+    endDay: calendar?.endDay || null,
+    truncated: Boolean(calendar?.truncated),
+    maxValue,
+    weeks,
+    weekLabels,
+  };
+}
+
+export function activityGridFocusTarget(currentIndex, key, { cols, count }) {
+  if (!(count > 0) || !(cols > 0)) {
+    return null;
+  }
+  const current = Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < count
+    ? currentIndex
+    : 0;
+  switch (key) {
+    case "ArrowRight":
+      return Math.min(count - 1, current + 1);
+    case "ArrowLeft":
+      return Math.max(0, current - 1);
+    case "ArrowDown":
+      return Math.min(count - 1, current + cols);
+    case "ArrowUp":
+      return Math.max(0, current - cols);
+    case "Home":
+      return 0;
+    case "End":
+      return count - 1;
+    default:
+      return null;
+  }
 }

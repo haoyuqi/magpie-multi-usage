@@ -4512,6 +4512,35 @@ describe("UTC hourly cross-month publishing, upgrade backfill, and timezone aggr
           todayDay: "2026-12-17",
         });
         assert.equal(legacyToday.totals.totalTokens, 0);
+
+        // Opt-in activity aggregation includes local hourly buckets without spreading legacy remote days.
+        const defaultSummary = await engine.getSummary({ range: "7d", todayDay: "2026-12-17" });
+        assert.equal(defaultSummary.activity, undefined);
+
+        const withActivity = await engine.getSummary({ range: "7d", todayDay: "2026-12-17", activity: true });
+        assert.equal(withActivity.activity.weekStartsOn, "monday");
+        assert.equal(withActivity.activity.availability, "ok");
+        assert.equal(withActivity.activity.hourly.availability, "partial");
+        assert.ok(withActivity.activity.hourly.dailyOnly);
+
+        const refreshedActivity = await engine.refresh({
+          ingest: false,
+          push: false,
+          pull: false,
+          range: "7d",
+          todayDay: "2026-12-17",
+          activity: true,
+        });
+        assert.equal(refreshedActivity.summary, null);
+        const refreshedWithIngest = await engine.refresh({
+          ingest: true,
+          push: false,
+          pull: false,
+          range: "all",
+          todayDay: "2026-12-17",
+          activity: true,
+        });
+        assert.equal(refreshedWithIngest.summary.activity.weekStartsOn, "monday");
       } finally {
         await fakeGitHub.close();
       }

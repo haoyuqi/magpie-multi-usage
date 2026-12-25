@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  accumulateLocalActivityRows,
   aggregateDevices,
   AggregatorError,
   buildDeviceManifest,
@@ -10,11 +11,13 @@ import {
   computeCacheHitRatio,
   computeMonthContentHash,
   computeMonthHoursHash,
+  createEmptyActivityMatrix,
   createFeedRowNormalizer,
   formatLocalDateParts,
   formatLocalHourParts,
   getDateRangeBounds,
   isErrorRow,
+  isoWeekday,
   isValidCalendarDay,
   isValidCalendarMonth,
   isValidUtcHourKey,
@@ -1577,5 +1580,225 @@ describe("aggregator", () => {
       timeZone: "Asia/Shanghai",
     });
     assert.equal(manyRes.totals.calls, 4100);
+  });
+
+  describe("activity analysis", () => {
+    it("computes ISO weekdays and accumulates local rows without spreading day-disagreeing rows into hours", () => {
+      // 2026-11-23 is Monday (0), 2026-11-29 is Sunday (6).
+      assert.equal(isoWeekday("2026-11-23"), 0);
+      assert.equal(isoWeekday("2026-11-29"), 6);
+
+      const rows = [
+        null,
+        { id: "fwd", t: "2026-11-23T14:15:00Z", day: "2026-11-23", in: 100, out: 50, cost: 0.1, via: "peer" },
+        { id: "early", t: "2026-11-20T10:00:00Z", day: "2026-11-20", in: 10, out: 5, cost: 0.01, via: "" },
+        { id: "late", t: "2026-11-30T10:00:00Z", day: "2026-11-30", in: 10, out: 5, cost: 0.01, via: "" },
+        { id: "ok", t: "2026-11-23T14:30:00Z", day: "2026-11-23", in: 100, out: 40, cacheRead: 10, cacheWrite: 5, cost: 0.05, via: "" },
+        // Authoritative day disagrees with UTC timestamp date -> routed to dailyOnly, never spread.
+        { id: "mismatch", t: "2026-11-24T01:00:00Z", day: "2026-11-23", in: 20, out: 10, cost: 0.02, via: "" },
+        { id: "zeros", t: "2026-11-24T09:00:00Z", day: "2026-11-24", via: "" },
+      ];
+      const acc = accumulateLocalActivityRows(rows, {
+        bounds: { startDay: "2026-11-23", endDay: "2026-11-29" },
+        timeZone: "UTC",
+        filterForwarded: true,
+      });
+      assert.equal(acc.matrix[0][14].calls, 1);
+      assert.equal(acc.matrix[0][14].totalTokens, 155);
+      assert.equal(acc.matrix[0][14].cost, 0.05);
+      assert.equal(acc.matrix[1][9].calls, 1);
+      assert.equal(acc.matrix[1][9].totalTokens, 0);
+      assert.equal(acc.dailyOnly.calls, 1);
+      assert.equal(acc.dailyOnly.totalTokens, 30);
+      assert.equal(acc.hourlyDays.has("2026-11-23"), true);
+      assert.equal(acc.dailyOnlyDays.has("2026-11-23"), true);
+
+      // Default options path
+      const emptyAcc = accumulateLocalActivityRows([]);
+      assert.equal(emptyAcc.matrix.length, 7);
+      assert.equal(emptyAcc.matrix[0].length, 24);
+    });
+
+    it("mixes hourly and legacy daily-only history without spreading daily totals into hourly cells", () => {
+      const localRows = [
+        normalizeFeedRow({
+          id: "loc_1",
+          t: "2026-11-25T14:10:00Z",
+          in: 200,
+          out: 100,
+          cost: 0.1,
+          status: 200,
+        }, { timeZone: "UTC" }),
+      ];
+      const localSnap = buildMonthlySnapshot({
+        deviceId: "1111111111111111",
+        month: "2026-11",
+        rows: localRows,
+        includeHours: false,
+      }).snapshot;
+      const remoteHourlySnap = buildMonthlySnapshot({
+        deviceId: "2222222222222222",
+        month: "2026-11",
+        rows: [normalizeFeedRow({
+          id: "rem_h",
+          t: "2026-11-26T08:00:00Z",
+          in: 300,
+          out: 50,
+          cost: 0.2,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        includeHours: true,
+      }).snapshot;
+      const legacyRemoteSnap = buildMonthlySnapshot({
+        deviceId: "3333333333333333",
+        month: "2026-11",
+        rows: [normalizeFeedRow({
+          id: "rem_d",
+          t: "2026-11-27T11:00:00Z",
+          in: 500,
+          out: 100,
+          cost: 0.3,
+          status: 200,
+        }, { timeZone: "UTC" })],
+        includeHours: false,
+      }).snapshot;
+
+      const devices = [
+        {
+          deviceId: "1111111111111111",
+          displayName: "Local",
+          isLocal: true,
+          status: "ok",
+          months: [localSnap],
+          hourRows: localRows,
+        },
+        {
+          deviceId: "2222222222222222",
+          displayName: "RemoteHourly",
+          isLocal: false,
+          status: "ok",
+          months: [remoteHourlySnap],
+        },
+        {
+          deviceId: "3333333333333333",
+          displayName: "LegacyRemote",
+          isLocal: false,
+          status: "ok",
+          months: [legacyRemoteSnap],
+        },
+      ];
+
+      const mixed = aggregateDevices({
+        devices,
+        range: "7d",
+        todayDay: "2026-11-28",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(mixed.activity.weekStartsOn, "monday");
+      assert.equal(mixed.activity.availability, "ok");
+      assert.equal(mixed.activity.hourly.availability, "partial");
+      // 2026-11-25 is Wednesday (2), hour 14
+      assert.equal(mixed.activity.hourly.matrix[2][14].totalTokens, 300);
+      // 2026-11-26 is Thursday (3), hour 8
+      assert.equal(mixed.activity.hourly.matrix[3][8].totalTokens, 350);
+      // 2026-11-27 (Friday=4) legacy daily-only MUST NOT appear in hourly matrix
+      assert.equal(mixed.activity.hourly.matrix[4][11].calls, 0);
+      assert.equal(mixed.activity.hourly.dailyOnly.calls, 1);
+      assert.equal(mixed.activity.hourly.dailyOnly.totalTokens, 600);
+      // Legacy daily-only DOES appear in calendar with hasDailyOnly=true
+      const fri = mixed.activity.calendar.days.find((d) => d.day === "2026-11-27");
+      assert.equal(fri.calls, 1);
+      assert.equal(fri.totalTokens, 600);
+      assert.equal(fri.hasDailyOnly, true);
+      assert.equal(fri.hasHourly, false);
+      assert.equal(fri.missing, false);
+      assert.equal(mixed.activity.stats.activeDays, 3);
+      assert.equal(mixed.activity.stats.avgCallsPerActiveDay, 1);
+
+      // Selecting only the legacy remote device marks hourly unavailable while keeping calendar
+      const legacyOnly = aggregateDevices({
+        devices,
+        range: "7d",
+        deviceFilter: "3333333333333333",
+        todayDay: "2026-11-28",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(legacyOnly.activity.availability, "ok");
+      assert.equal(legacyOnly.activity.hourly.availability, "unavailable");
+      assert.equal(legacyOnly.activity.calendar.days.find((d) => d.day === "2026-11-27").totalTokens, 600);
+
+      // Today range covers only 1 weekday (2026-11-28 is Saturday=5)
+      const todayRes = aggregateDevices({
+        devices: [devices[0]],
+        range: "today",
+        todayDay: "2026-11-28",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(todayRes.activity.hourly.availability, "ok");
+      assert.deepEqual(todayRes.activity.hourly.coveredWeekdays, [false, false, false, false, false, true, false]);
+      assert.equal(todayRes.activity.stats.activeDays, 0);
+      assert.equal(todayRes.activity.stats.avgCallsPerActiveDay, null);
+    });
+
+    it("supports pre-aggregated local activityHourly, unavailable selections, and all-range truncation", () => {
+      const preMatrix = createEmptyActivityMatrix();
+      preMatrix[0][10] = { calls: 2, totalTokens: 500, cost: 0.25 };
+      const localWithPre = {
+        deviceId: "1111111111111111",
+        isLocal: true,
+        status: "ok",
+        months: [{
+          month: "2025-01",
+          days: { "2025-01-01": { calls: 1, input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01 } },
+        }, {
+          month: "2026-12",
+          days: { "2026-12-30": { calls: 2, input: 400, output: 100, cacheRead: 0, cacheWrite: 0, cost: 0.25 } },
+        }],
+        activityHourly: {
+          matrix: preMatrix,
+          dailyOnly: { calls: 0, totalTokens: 0, cost: 0 },
+          hourlyDays: new Set(["2026-12-30"]),
+          dailyOnlyDays: new Set(),
+        },
+      };
+      const allTruncated = aggregateDevices({
+        devices: [localWithPre],
+        range: "all",
+        todayDay: "2026-12-25",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(allTruncated.activity.calendar.truncated, true);
+      assert.equal(allTruncated.activity.calendar.days.length, 371);
+      assert.equal(allTruncated.activity.calendar.endDay, "2026-12-30");
+      assert.equal(allTruncated.activity.stats.activeDays, 2);
+      assert.equal(allTruncated.activity.hourly.matrix[0][10].totalTokens, 500);
+
+      // Empty all-range
+      const emptyAll = aggregateDevices({
+        devices: [{ deviceId: "1111111111111111", isLocal: true, status: "empty", months: [], hourRows: [] }],
+        range: "all",
+        todayDay: "2026-12-25",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(emptyAll.activity.calendar.startDay, null);
+      assert.equal(emptyAll.activity.calendar.days.length, 0);
+
+      // Unavailable selection marks calendar days as missing
+      const unavailable = aggregateDevices({
+        devices: [{ deviceId: "1111111111111111", isLocal: true, status: "error", verified: false, months: [] }],
+        range: "7d",
+        todayDay: "2026-11-28",
+        timeZone: "UTC",
+        includeActivity: true,
+      });
+      assert.equal(unavailable.activity.availability, "unavailable");
+      assert.equal(unavailable.activity.hourly.availability, "unavailable");
+      assert.equal(unavailable.activity.calendar.days.every((d) => d.missing === true), true);
+    });
   });
 });

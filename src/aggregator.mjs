@@ -1047,6 +1047,179 @@ function buildTrendSeries({
   };
 }
 
+export function isoWeekday(dayString) {
+  const [y, m, d] = dayString.split("-").map(Number);
+  return (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7;
+}
+
+function createEmptyActivityCell() {
+  return { calls: 0, totalTokens: 0, cost: 0 };
+}
+
+export function createEmptyActivityMatrix() {
+  return Array.from({ length: 7 }, () => Array.from({ length: 24 }, createEmptyActivityCell));
+}
+
+function addActivityDelta(target, delta) {
+  target.calls += delta.calls;
+  target.totalTokens += delta.totalTokens;
+  target.cost = roundCost(target.cost + delta.cost);
+}
+
+function hasActivityMetric(cell) {
+  return cell.calls > 0 || cell.totalTokens > 0 || cell.cost > 0;
+}
+
+/**
+ * Accumulate local ledger rows into an ISO weekday (0=Mon..6=Sun) x 24-hour
+ * activity matrix in one pass. Rows whose local civil date disagrees with their
+ * authoritative feed day are routed to `dailyOnly` instead of being spread into
+ * hourly buckets.
+ */
+export function accumulateLocalActivityRows(rows, {
+  bounds,
+  timeZone,
+  filterForwarded = true,
+  matrix = createEmptyActivityMatrix(),
+  dailyOnly = createEmptyActivityCell(),
+  hourlyDays = new Set(),
+  dailyOnlyDays = new Set(),
+} = {}) {
+  const formatter = createHourFormatter(timeZone);
+  for (const row of rows) {
+    if (!row || typeof row !== "object") {
+      continue;
+    }
+    if (filterForwarded && row.via) {
+      continue;
+    }
+    const day = row.day;
+    if (bounds?.startDay && day < bounds.startDay) {
+      continue;
+    }
+    if (bounds?.endDay && day > bounds.endDay) {
+      continue;
+    }
+    const delta = {
+      calls: 1,
+      totalTokens: (Number(row.in) || 0) + (Number(row.out) || 0) + (Number(row.cacheRead) || 0) + (Number(row.cacheWrite) || 0),
+      cost: Number(row.cost) || 0,
+    };
+    const parts = formatHourPartsWith(formatter, row.t);
+    if (parts.day !== day) {
+      addActivityDelta(dailyOnly, delta);
+      dailyOnlyDays.add(day);
+      continue;
+    }
+    addActivityDelta(matrix[isoWeekday(day)][parts.hour], delta);
+    hourlyDays.add(day);
+  }
+  return { matrix, dailyOnly, hourlyDays, dailyOnlyDays };
+}
+
+const MAX_CALENDAR_DAYS = 371;
+
+function calendarDaySpan(startDay, endDay) {
+  const [sy, sm, sd] = startDay.split("-").map(Number);
+  const [ey, em, ed] = endDay.split("-").map(Number);
+  return Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86400000) + 1;
+}
+
+function buildActivitySummary({
+  range,
+  bounds,
+  todayDay,
+  effectiveTimeZone,
+  availability,
+  daily,
+  dailyMap,
+  totals,
+  matrix,
+  dailyOnly,
+  hourlyDays,
+  dailyOnlyDays,
+  hasHourlySource,
+}) {
+  const hasDailyOnly = hasActivityMetric(dailyOnly);
+  let hourlyAvailability = "unavailable";
+  if (availability !== "unavailable" && hasHourlySource) {
+    hourlyAvailability = availability === "ok" && !hasDailyOnly ? "ok" : "partial";
+  }
+
+  let calStart = bounds.startDay;
+  let calEnd = bounds.endDay;
+  let truncated = false;
+  if (range === "all") {
+    if (daily.length > 0) {
+      calStart = daily[0].day;
+      calEnd = daily[daily.length - 1].day > todayDay ? daily[daily.length - 1].day : todayDay;
+      if (calendarDaySpan(calStart, calEnd) > MAX_CALENDAR_DAYS) {
+        calStart = shiftCalendarDay(calEnd, -(MAX_CALENDAR_DAYS - 1));
+        truncated = true;
+      }
+    }
+  }
+
+  const coveredWeekdays = [false, false, false, false, false, false, false];
+  const calendarDays = [];
+  if (calStart && calEnd) {
+    const span = calendarDaySpan(calStart, calEnd);
+    for (let offset = 0; offset < span; offset += 1) {
+      const day = shiftCalendarDay(calStart, offset);
+      const weekday = isoWeekday(day);
+      coveredWeekdays[weekday] = true;
+      const entry = dailyMap[day];
+      const calls = entry ? entry.calls : 0;
+      const totalTokens = entry ? computeTotalTokens(entry) : 0;
+      const cost = entry ? entry.cost : 0;
+      calendarDays.push({
+        day,
+        weekday,
+        calls,
+        totalTokens,
+        cost,
+        hasHourly: hourlyDays.has(day),
+        hasDailyOnly: dailyOnlyDays.has(day),
+        missing: availability === "unavailable",
+      });
+    }
+  }
+
+  let activeDays = 0;
+  for (const entry of daily) {
+    if (entry.calls > 0) {
+      activeDays += 1;
+    }
+  }
+  const avgCallsPerActiveDay = activeDays > 0
+    ? Math.round((totals.calls / activeDays) * 10) / 10
+    : null;
+
+  return {
+    weekStartsOn: "monday",
+    timeZone: effectiveTimeZone,
+    availability,
+    hourly: {
+      availability: hourlyAvailability,
+      matrix: hourlyAvailability === "unavailable" ? createEmptyActivityMatrix() : matrix,
+      coveredWeekdays,
+      dailyOnly: hasDailyOnly ? dailyOnly : null,
+    },
+    calendar: {
+      availability,
+      startDay: calStart,
+      endDay: calEnd,
+      truncated,
+      days: calendarDays,
+    },
+    stats: {
+      activeDays,
+      totalDays: calendarDays.length,
+      avgCallsPerActiveDay,
+    },
+  };
+}
+
 /**
  * Aggregate local and cached remote device snapshots across a date range and
  * optional device filter.
@@ -1058,6 +1231,7 @@ export function aggregateDevices({
   todayDay = formatLocalDateParts(new Date()).day,
   timeZone,
   filterForwarded = true,
+  includeActivity = false,
 } = {}) {
   const bounds = getDateRangeBounds(range, todayDay);
   const effectiveTimeZone = timeZone || "UTC";
@@ -1078,6 +1252,11 @@ export function aggregateDevices({
   const remoteHourBuckets = new Map();
   const splitHours = [];
   let hasHourlySource = false;
+  const activityMatrix = includeActivity ? createEmptyActivityMatrix() : null;
+  const activityDailyOnly = includeActivity ? createEmptyActivityCell() : null;
+  const activityHourlyDays = includeActivity ? new Set() : null;
+  const activityDailyOnlyDays = includeActivity ? new Set() : null;
+  let hasActivityHourlySource = false;
   let verifiedDeviceCount = 0;
   let staleDeviceCount = 0;
   let unknownDeviceCount = 0;
@@ -1104,6 +1283,30 @@ export function aggregateDevices({
           hasHourlySource = true;
           for (const row of device.hourRows) {
             hourlyRows.push(row);
+          }
+        }
+        if (includeActivity) {
+          if (device.activityHourly) {
+            hasActivityHourlySource = true;
+            for (let w = 0; w < 7; w += 1) {
+              for (let h = 0; h < 24; h += 1) {
+                addActivityDelta(activityMatrix[w][h], device.activityHourly.matrix[w][h]);
+              }
+            }
+            addActivityDelta(activityDailyOnly, device.activityHourly.dailyOnly);
+            for (const day of device.activityHourly.hourlyDays) activityHourlyDays.add(day);
+            for (const day of device.activityHourly.dailyOnlyDays) activityDailyOnlyDays.add(day);
+          } else if (Array.isArray(device.hourRows)) {
+            hasActivityHourlySource = true;
+            accumulateLocalActivityRows(device.hourRows, {
+              bounds,
+              timeZone: effectiveTimeZone,
+              filterForwarded,
+              matrix: activityMatrix,
+              dailyOnly: activityDailyOnly,
+              hourlyDays: activityHourlyDays,
+              dailyOnlyDays: activityDailyOnlyDays,
+            });
           }
         }
       } else {
@@ -1170,6 +1373,21 @@ export function aggregateDevices({
       dailyEntry.cost = roundCost(dailyEntry.cost + cost);
       dailyEntry.excludedForwarded += excluded;
 
+      if (includeActivity) {
+        const activityDelta = {
+          calls,
+          totalTokens: input + output + cacheRead + cacheWrite,
+          cost,
+        };
+        if (projectedHour !== null) {
+          addActivityDelta(activityMatrix[isoWeekday(dayKey)][projectedHour], activityDelta);
+          activityHourlyDays.add(dayKey);
+        } else if (!isLocalDevice) {
+          addActivityDelta(activityDailyOnly, activityDelta);
+          activityDailyOnlyDays.add(dayKey);
+        }
+      }
+
       if (range === "today") {
         if (projectedHour !== null) {
           let hourEntry = remoteHourBuckets.get(projectedHour);
@@ -1210,6 +1428,9 @@ export function aggregateDevices({
       if (hasRemoteHours) {
         if (included && range === "today") {
           hasHourlySource = true;
+        }
+        if (included && includeActivity) {
+          hasActivityHourlySource = true;
         }
         let minHourKey = null;
         let maxHourKey = null;
@@ -1354,6 +1575,23 @@ export function aggregateDevices({
     topAgents: sortBreakdownEntries(agentMap),
     topProviders: sortBreakdownEntries(providerMap),
   };
+  if (includeActivity) {
+    summary.activity = buildActivitySummary({
+      range,
+      bounds,
+      todayDay,
+      effectiveTimeZone,
+      availability,
+      daily,
+      dailyMap,
+      totals: combinedTotals,
+      matrix: activityMatrix,
+      dailyOnly: activityDailyOnly,
+      hourlyDays: activityHourlyDays,
+      dailyOnlyDays: activityDailyOnlyDays,
+      hasHourlySource: hasActivityHourlySource,
+    });
+  }
   if (splitHours.length) splitRemoteHours.set(summary.trend, splitHours);
   return summary;
 }

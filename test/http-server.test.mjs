@@ -1481,12 +1481,12 @@ describe("http-server, launcher, and plugin lifecycle", () => {
           assert.equal(res.status, 200);
         }
         assert.deepEqual(calls, [
-          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: true, pullIfStale: false, forcePush: true },
-          { compare: true, range: "today", deviceFilter: "1111111111111111", ingest: true, push: false, pull: false, pullIfStale: true, forcePush: false },
-          { compare: true, range: "7d", deviceFilter: "all", ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false },
-          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: true, pullIfStale: false, forcePush: true },
-          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: false, pullIfStale: false, forcePush: true },
-          { compare: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: false, pullIfStale: false, forcePush: false },
+          { compare: true, activity: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: true, pullIfStale: false, forcePush: true },
+          { compare: true, activity: true, range: "today", deviceFilter: "1111111111111111", ingest: true, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { compare: true, activity: true, range: "7d", deviceFilter: "all", ingest: false, push: false, pull: false, pullIfStale: true, forcePush: false },
+          { compare: true, activity: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: true, pullIfStale: false, forcePush: true },
+          { compare: true, activity: true, range: "7d", deviceFilter: "all", ingest: true, push: true, pull: false, pullIfStale: false, forcePush: true },
+          { compare: true, activity: true, range: "7d", deviceFilter: "all", ingest: true, push: false, pull: false, pullIfStale: false, forcePush: false },
         ]);
       } finally {
         await handle.close();

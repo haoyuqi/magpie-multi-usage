@@ -321,7 +321,7 @@ export async function startHttpServer({
         return;
       }
       const deviceFilter = searchParams.get("device") || "all";
-      const summary = await syncEngine.getSummary({ range, deviceFilter, compare: true });
+      const summary = await syncEngine.getSummary({ range, deviceFilter, compare: true, activity: true });
       sendJson(res, 200, summary, corsHeaders);
       return;
     }
@@ -335,6 +335,7 @@ export async function startHttpServer({
       const ingest = body.ingest !== false;
       const result = await syncEngine.refresh({
         compare: true,
+        activity: true,
         range,
         deviceFilter,
         ingest,

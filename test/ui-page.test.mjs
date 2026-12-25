@@ -2169,4 +2169,106 @@ describe("real dashboard page controller (offline)", () => {
       restoreGlobals();
     }
   });
+
+  it("renders activity analysis hourly/calendar views, metric switches, keyboard navigation, and coverage notes", async () => {
+    const html = await fs.readFile(path.join(uiDir, "index.html"), "utf8");
+    const document = createDom(html);
+    const window = createWindow(document, { search: "?lang=en" });
+    const matrix = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ calls: 0, totalTokens: 0, cost: 0 })));
+    matrix[0][14] = { calls: 4, totalTokens: 12000, cost: 0.42 };
+    matrix[2][9] = { calls: 9, totalTokens: 3000, cost: 0.95 };
+
+    const activitySummary = {
+      ...makeSummary("7d"),
+      activity: {
+        weekStartsOn: "monday",
+        timeZone: "UTC",
+        availability: "ok",
+        hourly: {
+          availability: "partial",
+          matrix,
+          coveredWeekdays: [true, true, true, true, true, true, true],
+          dailyOnly: { calls: 2, totalTokens: 1500, cost: 0.05 },
+        },
+        calendar: {
+          availability: "ok",
+          startDay: "2026-11-22",
+          endDay: "2026-11-28",
+          truncated: false,
+          days: [
+            { day: "2026-11-22", weekday: 6, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+            { day: "2026-11-23", weekday: 0, calls: 4, totalTokens: 12000, cost: 0.42, hasHourly: true, hasDailyOnly: false, missing: false },
+            { day: "2026-11-24", weekday: 1, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+            { day: "2026-11-25", weekday: 2, calls: 9, totalTokens: 3000, cost: 0.95, hasHourly: true, hasDailyOnly: false, missing: false },
+            { day: "2026-11-26", weekday: 3, calls: 2, totalTokens: 1500, cost: 0.05, hasHourly: false, hasDailyOnly: true, missing: false },
+            { day: "2026-11-27", weekday: 4, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+            { day: "2026-11-28", weekday: 5, calls: 0, totalTokens: 0, cost: 0, hasHourly: false, hasDailyOnly: false, missing: false },
+          ],
+        },
+        stats: { activeDays: 3, totalDays: 7, avgCallsPerActiveDay: 5 },
+      },
+    };
+
+    const fetchImpl = async (input) => {
+      const url = String(input);
+      if (url.startsWith("./api/config")) return response(makeConfig());
+      if (url.startsWith("./api/summary")) return response(activitySummary);
+      if (url.startsWith("./api/refresh")) {
+        return response({ summary: activitySummary, local: { ok: true }, push: { ok: true, skipped: true }, pull: { ok: true, skipped: true } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    const restoreGlobals = installGlobals(document, window, fetchImpl);
+    try {
+      await withFreshAppImport(async (moduleUrl) => {
+        await import(moduleUrl);
+        await settleUntil(() => document.getElementById("activity-stats").children.length === 4, {
+          message: "activity stats did not render",
+        });
+
+        fireEvent(document.getElementById("analysis-btn"), "click");
+        const statsItems = document.getElementById("activity-stats").children;
+        assert.equal(statsItems[0].children[1].textContent, "14:00–15:00");
+        assert.equal(statsItems[1].children[1].textContent, "3 days");
+        assert.equal(statsItems[2].children[1].textContent, "5 calls");
+        assert.ok(statsItems[3].children[1].textContent.includes("tokens"));
+        assert.ok(statsItems[3].children[1].textContent.includes("2026-11-23"));
+
+        // Daily-only note is displayed in hourly view
+        assert.ok(document.getElementById("activity-footer").textContent.includes("Daily-only history excluded from hourly view"));
+
+        // Hourly view has 24 summary bars + 7 * 24 = 168 heatmap cells in one 24-column keyboard grid
+        const barButtons = findAllByClass(document.getElementById("activity-grid-wrap"), "activity-hour-bar-slot");
+        assert.equal(barButtons.length, 24);
+        assert.equal(barButtons[14].dataset.peak, "true");
+        assert.equal(barButtons[0].tabIndex, 0);
+        fireEvent(barButtons[0], "keydown", { key: "ArrowRight" });
+        assert.equal(barButtons[1].tabIndex, 0);
+        assert.ok(document.getElementById("activity-readout").textContent.includes("01:00–02:00"));
+        const hourlyCells = findAllByClass(document.getElementById("activity-grid-wrap"), "heat-cell")
+          .filter((n) => n.tagName === "BUTTON");
+        assert.equal(hourlyCells.length, 168);
+        fireEvent(barButtons[1], "keydown", { key: "ArrowDown" });
+        assert.equal(hourlyCells[1].tabIndex, 0);
+
+        // Switching metric to Calls updates peak hour to 09:00–10:00 and peak day to 2026-11-25
+        const metricButtons = document.getElementById("activity-metric").children;
+        fireEvent(metricButtons[1], "click");
+        assert.equal(document.getElementById("activity-stats").children[0].children[1].textContent, "09:00–10:00");
+        assert.ok(document.getElementById("activity-stats").children[3].children[1].textContent.includes("2026-11-25"));
+
+        // Switching to Calendar view renders 7 real day buttons and shows daily-only coverage on 2026-11-26
+        const viewButtons = document.getElementById("activity-view").children;
+        fireEvent(viewButtons[1], "click");
+        const calButtons = findAllByClass(document.getElementById("activity-grid-wrap"), "heat-cell")
+          .filter((n) => n.tagName === "BUTTON");
+        assert.equal(calButtons.length, 7);
+        const dailyOnlyBtn = calButtons.find((b) => b.dataset.day === "2026-11-26");
+        fireEvent(dailyOnlyBtn, "mouseenter");
+        assert.ok(document.getElementById("activity-readout").textContent.includes("Includes daily-only history"));
+      });
+    } finally {
+      restoreGlobals();
+    }
+  });
 });

@@ -73,6 +73,22 @@ test("Details keeps current totals when the previous period is unavailable", asy
   await expect(ui.locator(".comparison tbody tr").nth(1).locator("td")).toHaveText(["30", "—", "—"]);
 });
 
+test("Details activity analysis switches between hourly and calendar views and metrics", async ({ ui }) => {
+  await ui.locator("#analysis-btn").click();
+  await expect(ui.locator("#activity-stats .activity-stat")).toHaveCount(4);
+  const hourBars = ui.locator("#activity-grid-wrap button.activity-hour-bar-slot");
+  await expect(hourBars).toHaveCount(24);
+  await expect(ui.locator("#activity-grid-wrap button.heat-cell")).toHaveCount(168);
+  await hourBars.first().focus();
+  await hourBars.first().press("ArrowRight");
+  await expect(hourBars.nth(1)).toBeFocused();
+  await expect(ui.locator("#activity-readout")).toContainText("01:00–02:00");
+  await ui.locator("#activity-metric button").nth(1).click();
+  await expect(ui.locator("#activity-metric button").nth(1)).toHaveAttribute("aria-pressed", "true");
+  await ui.locator("#activity-view button").nth(1).click();
+  await expect(ui.locator("#activity-grid-wrap button.heat-cell")).toHaveCount(7);
+});
+
 for (const width of [390, 768, 1100]) {
   for (const colorScheme of ["light", "dark"]) {
     test.describe(width + "px " + colorScheme, () => {
@@ -139,8 +155,10 @@ for (const width of [390, 768, 1100]) {
         await ui.locator("#analysis-btn").click();
         await expect(current).toHaveText("Details");
         await expect(ui.locator(".comparison tbody tr")).toHaveCount(8);
+        await expect(ui.locator("#activity-stats .activity-stat")).toHaveCount(4);
         await fits(body);
         await fits(ui.locator(".comparison"));
+        await fits(ui.locator("#activity-section"));
         await checkNavigation();
         await ui.locator("#settings-btn").click();
         await expect(ui.locator("#cfg-device-name")).toHaveValue("Studio");

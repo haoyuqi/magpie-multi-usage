@@ -8,17 +8,23 @@ import {
   shouldTriggerResumeRefresh,
 } from "./dashboard-state.mjs";
 import {
+  ACTIVITY_WEEKDAY_KEYS,
   MODEL_COLOR_SLOTS,
+  activityGridFocusTarget,
   assignModelColorSlots,
   breakdownLabel,
+  buildCalendarHeatmapModel,
+  buildHourlyHeatmapModel,
   buildModelTrendPaths,
   buildModelTrendScale,
   buildTrendAxisModel,
+  computeActivityStats,
   extractDeviceWarnings,
   extractSyncBanners,
   formatCompactTokens,
   formatCoverageWindow,
   formatExactNumber,
+  formatHourWindow,
   formatLogPreviewLine,
   formatLogRetentionHint,
   formatPercent,
@@ -68,6 +74,8 @@ const state = {
   requestError: null,
   selectedTrendPoints: new Map(),
   trendMode: "models",
+  activityView: "hourly",
+  activityMetric: "tokens",
   deviceChoices: [],
   pendingSelection: null,
   sync: null,
@@ -561,6 +569,510 @@ function renderAnalysis(summary) {
       + " " + comparison.startDay + " – " + comparison.endDay;
   }
   content.replaceChildren(note, table);
+}
+
+function formatActivityMetricValue(value, metric) {
+  if (metric === "calls") {
+    return formatCallsLabel(value);
+  }
+  if (metric === "cost") {
+    return formatUsd(value);
+  }
+  return `${formatCompactTokens(value)} ${t(state.lang, "tokensUnit")}`;
+}
+
+function activityExplainText(view, range, lang) {
+  if (view === "hourly") {
+    if (range === "today") return t(lang, "activityExplainHourlyToday");
+    if (range === "7d") return t(lang, "activityExplainHourly7d");
+    if (range === "30d") return t(lang, "activityExplainHourly30d");
+    return t(lang, "activityExplainHourlyAll");
+  }
+  if (range === "today") return t(lang, "activityExplainCalToday");
+  if (range === "all") return t(lang, "activityExplainCalAll");
+  return t(lang, "activityExplainCalDays");
+}
+
+function formatActivityCellDetail(cell, { kind, availability, lang, range }) {
+  const multiWeek = range === "30d" || range === "all";
+  const timeLabel = kind === "hourly"
+    ? `${multiWeek ? t(lang, "activityAllWeekdayPrefix") : ""}${t(lang, ACTIVITY_WEEKDAY_KEYS[cell.weekday])} ${formatHourWindow(cell.hour)}`
+    : kind === "hour-total"
+      ? `${formatHourWindow(cell.hour)}${range !== "today" ? t(lang, "activityHourTotalSuffix") : ""}`
+      : cell.day;
+
+  let coverageText;
+  if (cell.state === "out-of-range") {
+    coverageText = t(lang, "activityCoverageOutOfRange");
+  } else if (cell.state === "missing") {
+    coverageText = t(lang, "activityCoverageMissing");
+  } else if (kind === "calendar" && cell.hasDailyOnly) {
+    coverageText = availability === "partial"
+      ? `${t(lang, "activityCoveragePartial")} · ${t(lang, "activityCoverageDailyOnly")}`
+      : t(lang, "activityCoverageDailyOnly");
+  } else if (availability === "partial") {
+    coverageText = t(lang, "activityCoveragePartial");
+  } else {
+    coverageText = t(lang, "activityCoverageComplete");
+  }
+
+  if (cell.state === "missing" || cell.state === "out-of-range") {
+    return {
+      text: `${timeLabel} · ${coverageText}`,
+      exactTitle: `${timeLabel} · ${coverageText}`,
+    };
+  }
+
+  const metricSummary = [
+    `${formatCompactTokens(cell.totalTokens)} ${t(lang, "tokensUnit")}`,
+    formatCallsLabel(cell.calls),
+    formatUsd(cell.cost),
+  ].join(" · ");
+  const exactSummary = [
+    `${formatExactNumber(cell.totalTokens)} ${t(lang, "tokensUnit")}`,
+    formatCallsLabel(cell.calls),
+    formatUsd(cell.cost),
+  ].join(" · ");
+  return {
+    text: `${timeLabel} · ${metricSummary} · ${coverageText}`,
+    exactTitle: `${timeLabel} · ${exactSummary} · ${coverageText}`,
+  };
+}
+
+function renderActivityControls(summary) {
+  const headingText = document.getElementById("activity-heading-text");
+  const infoBtn = document.getElementById("activity-info-btn");
+  const viewGroup = document.getElementById("activity-view");
+  const metricGroup = document.getElementById("activity-metric");
+  if (!headingText || !viewGroup || !metricGroup) {
+    return;
+  }
+  headingText.textContent = t(state.lang, "activityHeading");
+  const explain = activityExplainText(state.activityView, summary?.range || state.range, state.lang);
+  if (infoBtn) {
+    infoBtn.title = explain;
+    infoBtn.dataset.tip = explain;
+    infoBtn.setAttribute("aria-label", explain);
+  }
+
+  viewGroup.replaceChildren();
+  viewGroup.setAttribute("aria-label", t(state.lang, "activityHeading"));
+  for (const [view, labelKey] of [["hourly", "activityViewHourly"], ["calendar", "activityViewCalendar"]]) {
+    const active = state.activityView === view;
+    const btn = el("button", active ? "opt on" : "opt", t(state.lang, labelKey));
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(active));
+    btn.addEventListener("click", () => {
+      if (state.activityView !== view) {
+        state.activityView = view;
+        renderActivity(summary);
+      }
+    });
+    viewGroup.appendChild(btn);
+  }
+
+  metricGroup.replaceChildren();
+  metricGroup.setAttribute("aria-label", t(state.lang, "metric"));
+  for (const [metric, labelKey] of [
+    ["tokens", "activityMetricTokens"],
+    ["calls", "activityMetricCalls"],
+    ["cost", "activityMetricCost"],
+  ]) {
+    const active = state.activityMetric === metric;
+    const btn = el("button", active ? "opt on" : "opt", t(state.lang, labelKey));
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(active));
+    btn.addEventListener("click", () => {
+      if (state.activityMetric !== metric) {
+        state.activityMetric = metric;
+        renderActivity(summary);
+      }
+    });
+    metricGroup.appendChild(btn);
+  }
+}
+
+function formatDaysLabel(count) {
+  const n = Number(count) || 0;
+  const unit = n === 1 ? t(state.lang, "daysSingular") : t(state.lang, "daysPlural");
+  return `${formatExactNumber(n)} ${unit}`;
+}
+
+function formatAvgCallsLabel(value) {
+  const formatted = Number(value).toLocaleString("en-US", {
+    minimumFractionDigits: Number.isInteger(value) ? 0 : 1,
+    maximumFractionDigits: 1,
+  });
+  const unit = value === 1 ? t(state.lang, "callsSingular") : t(state.lang, "callsPlural");
+  return `${formatted} ${unit}`;
+}
+
+function formatCalendarDayLabel(day, isFirst) {
+  const mm = day.slice(5, 7);
+  const dd = day.slice(8, 10);
+  if (isFirst || dd === "01") {
+    return `${Number(mm)}/${Number(dd)}`;
+  }
+  return String(Number(dd));
+}
+
+function formatCalendarCellShortValue(cell, metric) {
+  if (cell.state === "missing") {
+    return "—";
+  }
+  if (cell.state === "zero") {
+    return "0";
+  }
+  if (metric === "calls") {
+    return formatExactNumber(cell.calls);
+  }
+  if (metric === "cost") {
+    return formatUsd(cell.cost);
+  }
+  return formatCompactTokens(cell.totalTokens);
+}
+
+function renderActivityStats(stats, metric) {
+  const container = document.getElementById("activity-stats");
+  container.replaceChildren();
+
+  const appendStat = (labelText, valueText, { title = "", valueClass = "" } = {}) => {
+    const item = el("span", "activity-stat");
+    item.appendChild(el("span", "activity-stat-label", labelText));
+    const val = el("strong", valueClass ? `activity-stat-val ${valueClass}` : "activity-stat-val", valueText);
+    if (title) {
+      val.title = title;
+    }
+    item.appendChild(val);
+    container.appendChild(item);
+  };
+
+  appendStat(
+    t(state.lang, "activityPeakHour"),
+    stats.peakHour ? stats.peakHour.label : "—",
+    { title: stats.peakHour ? formatActivityMetricValue(stats.peakHour.value, metric) : "" },
+  );
+  appendStat(t(state.lang, "activityActiveDays"), formatDaysLabel(stats.activeDays));
+  appendStat(
+    t(state.lang, "activityAvgCalls"),
+    stats.avgCallsPerActiveDay == null ? "—" : formatAvgCallsLabel(stats.avgCallsPerActiveDay),
+  );
+  const peakDayText = stats.peakDay
+    ? `${formatActivityMetricValue(stats.peakDay.value, metric)} (${stats.peakDay.day})`
+    : "—";
+  appendStat(
+    t(state.lang, "activityPeakDay"),
+    peakDayText,
+    {
+      title: stats.peakDay ? `${stats.peakDay.day} · ${formatActivityMetricValue(stats.peakDay.value, metric)}` : "",
+      valueClass: stats.peakDay && metric === "cost" ? "cost-val" : "",
+    },
+  );
+}
+
+function renderActivityLegend() {
+  const legend = el("div", "activity-legend");
+  legend.appendChild(el("span", "muted", t(state.lang, "activityLegendLess")));
+  for (let level = 0; level <= 4; level += 1) {
+    const swatch = el("span", "heat-swatch");
+    swatch.dataset.level = String(level);
+    swatch.setAttribute("aria-hidden", "true");
+    legend.appendChild(swatch);
+  }
+  legend.appendChild(el("span", "muted", t(state.lang, "activityLegendMore")));
+
+  const missingWrap = el("span", "activity-legend-missing");
+  const missingSwatch = el("span", "heat-swatch");
+  missingSwatch.dataset.state = "missing";
+  missingSwatch.setAttribute("aria-hidden", "true");
+  missingWrap.appendChild(missingSwatch);
+  missingWrap.appendChild(el("span", "muted", t(state.lang, "activityLegendMissing")));
+  legend.appendChild(missingWrap);
+  return legend;
+}
+
+function wireActivityGridFocus(buttons, details, readout, cols) {
+  let activeIndex = 0;
+  const setReadout = (index) => {
+    const detail = details[index];
+    if (!detail) {
+      return;
+    }
+    readout.textContent = detail.text;
+    readout.title = detail.exactTitle;
+  };
+  const setActive = (nextIndex, shouldFocus) => {
+    if (nextIndex < 0 || nextIndex >= buttons.length) {
+      return;
+    }
+    if (buttons[activeIndex]) {
+      buttons[activeIndex].tabIndex = -1;
+    }
+    activeIndex = nextIndex;
+    buttons[activeIndex].tabIndex = 0;
+    setReadout(activeIndex);
+    if (shouldFocus) {
+      buttons[activeIndex].focus();
+    }
+  };
+  buttons.forEach((btn, idx) => {
+    btn.tabIndex = idx === 0 ? 0 : -1;
+    btn.addEventListener("mouseenter", () => setReadout(idx));
+    btn.addEventListener("focus", () => {
+      if (buttons[activeIndex]) {
+        buttons[activeIndex].tabIndex = -1;
+      }
+      activeIndex = idx;
+      btn.tabIndex = 0;
+      setReadout(idx);
+    });
+    btn.addEventListener("keydown", (event) => {
+      const target = activityGridFocusTarget(idx, event.key, { cols, count: buttons.length });
+      if (target === null) {
+        return;
+      }
+      event.preventDefault();
+      setActive(target, true);
+    });
+  });
+  if (buttons.length > 0) {
+    setReadout(0);
+  }
+}
+
+function renderActivity(summary) {
+  const section = document.getElementById("activity-section");
+  const statsBox = document.getElementById("activity-stats");
+  const hint = document.getElementById("activity-keyboard-hint");
+  const readout = document.getElementById("activity-readout");
+  const wrap = document.getElementById("activity-grid-wrap");
+  const footer = document.getElementById("activity-footer");
+  if (!section || !statsBox || !wrap || !footer) {
+    return;
+  }
+
+  renderActivityControls(summary);
+  hint.textContent = t(state.lang, "activityKeyboardHint");
+  readout.textContent = "";
+  readout.title = "";
+  wrap.replaceChildren();
+  statsBox.replaceChildren();
+  footer.replaceChildren(statsBox);
+
+  const activity = summary?.activity;
+  if (!activity || activity.availability === "unavailable") {
+    wrap.appendChild(el("div", "empty-state", t(state.lang, "activityUnavailable")));
+    return;
+  }
+
+  const metric = state.activityMetric;
+  const stats = computeActivityStats(activity, { metric, daily: summary.daily });
+  renderActivityStats(stats, metric);
+
+  const notes = el("div", "activity-notes");
+  if (state.activityView === "hourly") {
+    const model = buildHourlyHeatmapModel(activity, metric);
+    if (model.availability === "unavailable") {
+      notes.appendChild(el("div", "trend-note", t(state.lang, "activityHourlyUnavailable")));
+    } else if (model.dailyOnly) {
+      const dailyOnlyText = [
+        t(state.lang, "activityHourlyDailyOnlyNote"),
+        `${formatCompactTokens(model.dailyOnly.totalTokens)} ${t(state.lang, "tokensUnit")}`,
+        formatCallsLabel(model.dailyOnly.calls),
+        formatUsd(model.dailyOnly.cost),
+      ].join(" · ");
+      notes.appendChild(el("div", "trend-note", dailyOnlyText));
+    }
+
+    const grid = el("div", "activity-hourly-grid");
+    grid.setAttribute("role", "grid");
+    grid.setAttribute("aria-label", t(state.lang, "activityViewHourly"));
+    grid.setAttribute("aria-describedby", "activity-keyboard-hint");
+
+    const buttons = [];
+    const details = [];
+
+    // Top 24-hour aggregate distribution bar chart aligned with the 24 columns below.
+    const barsRow = el("div", "activity-hour-bars");
+    barsRow.appendChild(el("span", "activity-row-label activity-bars-label", t(state.lang, "activityHourSumLabel")));
+    for (const item of model.hourTotals) {
+      const detail = formatActivityCellDetail(item, {
+        kind: "hour-total",
+        availability: model.availability,
+        lang: state.lang,
+        range: summary.range,
+      });
+      const slot = el("button", "activity-hour-bar-slot");
+      slot.type = "button";
+      slot.dataset.state = item.state;
+      if (item.isPeak) {
+        slot.dataset.peak = "true";
+      }
+      slot.setAttribute("aria-label", detail.text);
+      slot.title = detail.exactTitle;
+      const bar = el("span", "activity-hour-bar");
+      if (item.state === "active") {
+        bar.style.height = `${Math.max(6, Math.round(item.ratio * 100))}%`;
+      } else if (item.state === "missing") {
+        bar.style.height = "100%";
+      } else {
+        bar.style.height = "2px";
+      }
+      slot.appendChild(bar);
+      barsRow.appendChild(slot);
+      buttons.push(slot);
+      details.push(detail);
+    }
+    grid.appendChild(barsRow);
+
+    // Show the 7x24 weekday breakdown below when more than one weekday is covered
+    // (or when unavailable, so missing coverage is unmistakable).
+    if (model.coveredDayCount > 1 || model.availability === "unavailable") {
+      for (const row of model.rows) {
+        const rowEl = el("div", "activity-hour-row");
+        rowEl.appendChild(el("span", "activity-row-label", t(state.lang, row.labelKey)));
+        for (const cell of row.cells) {
+          const detail = formatActivityCellDetail(cell, {
+            kind: "hourly",
+            availability: model.availability,
+            lang: state.lang,
+            range: summary.range,
+          });
+          const btn = el("button", "heat-cell");
+          btn.type = "button";
+          btn.dataset.state = cell.state;
+          btn.dataset.level = String(cell.level);
+          btn.setAttribute("aria-label", detail.text);
+          btn.title = detail.exactTitle;
+          rowEl.appendChild(btn);
+          buttons.push(btn);
+          details.push(detail);
+        }
+        grid.appendChild(rowEl);
+      }
+    }
+
+    const axisRow = el("div", "activity-hour-axis");
+    axisRow.appendChild(el("span", "activity-row-label", ""));
+    for (let h = 0; h < 24; h += 1) {
+      axisRow.appendChild(el("span", "activity-hour-tick", h % 3 === 0 ? String(h).padStart(2, "0") : ""));
+    }
+    grid.appendChild(axisRow);
+
+    wrap.appendChild(grid);
+    wireActivityGridFocus(buttons, details, readout, 24);
+  } else {
+    const model = buildCalendarHeatmapModel(activity, metric);
+    if (model.truncated) {
+      notes.appendChild(el("div", "trend-note", t(state.lang, "activityCalendarTruncated")));
+    }
+    if (model.weeks.length === 0) {
+      wrap.appendChild(el("div", "empty-state", t(state.lang, "activityEmpty")));
+    } else if (model.weeks.length <= 8) {
+      // Standard 7-column calendar grid (Mon..Sun columns, weeks as rows) with day numbers and values.
+      const cal = el("div", "activity-cal-month-grid");
+      cal.setAttribute("role", "grid");
+      cal.setAttribute("aria-label", t(state.lang, "activityViewCalendar"));
+      cal.setAttribute("aria-describedby", "activity-keyboard-hint");
+
+      const headerRow = el("div", "activity-cal-week-head");
+      for (const key of ACTIVITY_WEEKDAY_KEYS) {
+        headerRow.appendChild(el("span", "activity-cal-weekday", t(state.lang, key)));
+      }
+      cal.appendChild(headerRow);
+
+      const buttons = [];
+      const details = [];
+      let seenFirstReal = false;
+      for (const week of model.weeks) {
+        const rowEl = el("div", "activity-cal-week-row");
+        for (const cell of week) {
+          if (cell.state === "out-of-range") {
+            const pad = el("span", "heat-cell cal-day-cell");
+            pad.dataset.state = "out-of-range";
+            pad.setAttribute("aria-hidden", "true");
+            rowEl.appendChild(pad);
+          } else {
+            const detail = formatActivityCellDetail(cell, {
+              kind: "calendar",
+              availability: model.availability,
+              lang: state.lang,
+            });
+            const btn = el("button", "heat-cell cal-day-cell");
+            btn.type = "button";
+            btn.dataset.state = cell.state;
+            btn.dataset.level = String(cell.level);
+            btn.dataset.day = cell.day;
+            btn.setAttribute("aria-label", detail.text);
+            btn.title = detail.exactTitle;
+            btn.appendChild(el("span", "cal-day-num", formatCalendarDayLabel(cell.day, !seenFirstReal)));
+            btn.appendChild(el("span", "cal-day-val", formatCalendarCellShortValue(cell, metric)));
+            seenFirstReal = true;
+            rowEl.appendChild(btn);
+            buttons.push(btn);
+            details.push(detail);
+          }
+        }
+        cal.appendChild(rowEl);
+      }
+      wrap.appendChild(cal);
+      wireActivityGridFocus(buttons, details, readout, 7);
+    } else {
+      // Compact multi-month contribution grid for long All-range spans (>8 weeks).
+      const cal = el("div", "activity-calendar");
+      cal.style.setProperty("--cal-weeks", String(model.weeks.length));
+      cal.setAttribute("role", "grid");
+      cal.setAttribute("aria-label", t(state.lang, "activityViewCalendar"));
+      cal.setAttribute("aria-describedby", "activity-keyboard-hint");
+
+      const monthRow = el("div", "activity-cal-months");
+      monthRow.appendChild(el("span", "activity-row-label", ""));
+      for (const label of model.weekLabels) {
+        monthRow.appendChild(el("span", "activity-cal-month", label));
+      }
+      cal.appendChild(monthRow);
+
+      const buttons = [];
+      const details = [];
+      for (let w = 0; w < 7; w += 1) {
+        const rowEl = el("div", "activity-cal-row");
+        rowEl.appendChild(el("span", "activity-row-label", t(state.lang, ACTIVITY_WEEKDAY_KEYS[w])));
+        for (const week of model.weeks) {
+          const cell = week[w];
+          if (cell.state === "out-of-range") {
+            const pad = el("span", "heat-cell");
+            pad.dataset.state = "out-of-range";
+            pad.setAttribute("aria-hidden", "true");
+            rowEl.appendChild(pad);
+          } else {
+            const detail = formatActivityCellDetail(cell, {
+              kind: "calendar",
+              availability: model.availability,
+              lang: state.lang,
+            });
+            const btn = el("button", "heat-cell");
+            btn.type = "button";
+            btn.dataset.state = cell.state;
+            btn.dataset.level = String(cell.level);
+            btn.dataset.day = cell.day;
+            btn.setAttribute("aria-label", detail.text);
+            btn.title = detail.exactTitle;
+            rowEl.appendChild(btn);
+            buttons.push(btn);
+            details.push(detail);
+          }
+        }
+        cal.appendChild(rowEl);
+      }
+      wrap.appendChild(cal);
+      wireActivityGridFocus(buttons, details, readout, model.weeks.length);
+    }
+  }
+
+  footer.appendChild(renderActivityLegend());
+  if (notes.children.length > 0) {
+    footer.appendChild(notes);
+  }
 }
 
 function legacyTrend(summary) {
@@ -1126,6 +1638,7 @@ function renderDashboard({ footerOnly = false } = {}) {
     renderBanners(summary);
     renderKpis(summary);
     renderAnalysis(summary);
+    renderActivity(summary);
     renderTrendChart(summary);
     renderDevicesList(summary);
     renderBreakdownList(summary);
@@ -1135,6 +1648,14 @@ function renderDashboard({ footerOnly = false } = {}) {
 
 function renderSummaryPlaceholder(kpiKey, chartKey) {
   document.getElementById("analysis-content").replaceChildren(el("div", "empty-state", t(state.lang, kpiKey)));
+  const activityWrap = document.getElementById("activity-grid-wrap");
+  if (activityWrap) {
+    const statsBox = document.getElementById("activity-stats");
+    statsBox.replaceChildren();
+    document.getElementById("activity-readout").textContent = "";
+    activityWrap.replaceChildren(el("div", "empty-state", t(state.lang, chartKey)));
+    document.getElementById("activity-footer").replaceChildren(statsBox);
+  }
   document.getElementById("usage-cost").replaceChildren();
   renderDeviceTabs(state.deviceChoices || []);
   renderBanners({ devices: [], sync: state.sync || null });
