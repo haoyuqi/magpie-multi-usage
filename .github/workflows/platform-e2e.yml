@@ -3,10 +3,10 @@ name: Platform e2e
 # Run the real Magpie checks on main and on demand. A release can call this
 # workflow for its validated commit when no standalone run passed for that SHA.
 #
-# Windows uses the terminal-only magpie CLI build (magpie-cli-windows-amd64.exe
-# from the latest yetone/magpie-releases release); POSIX installs via the
-# official install.sh --tui. macOS runners are Apple Silicon and install.sh
-# ships the arm64 build.
+# All platforms download the terminal-only magpie CLI build from the latest
+# yetone/magpie-releases release (magpie-cli-<os>-<arch>[.exe]): POSIX uses
+# `gh release download` rather than piping install.sh into sh so scanning the
+# repository checkout stays clean.
 
 on:
   push:
@@ -64,11 +64,23 @@ jobs:
           export LOCALAPPDATA="$FAKE_HOME/AppData/Local" APPDATA="$FAKE_HOME/AppData/Roaming"
           bun test test/
 
-      - name: Install Magpie (POSIX)
+      - name: Install Magpie (POSIX, terminal-only build)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://usemagpie.ai/install.sh | sh -s -- --tui
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          case "$(uname -m)" in
+            x86_64|amd64) arch=amd64 ;;
+            arm64|aarch64) arch=arm64 ;;
+            *) echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          asset="magpie-cli-${os}-${arch}"
+          mkdir -p "$HOME/.local/bin"
+          gh release download --repo yetone/magpie-releases --pattern "$asset" --dir "$HOME/.local/bin" --clobber
+          mv "$HOME/.local/bin/$asset" "$HOME/.local/bin/magpie"
+          chmod +x "$HOME/.local/bin/magpie"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install Magpie (Windows, terminal-only build)
