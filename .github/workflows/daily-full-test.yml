@@ -3,7 +3,6 @@ name: Daily full test
 on:
   schedule:
     - cron: "23 17 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read

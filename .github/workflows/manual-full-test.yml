@@ -1,0 +1,26 @@
+name: Manual full test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-full-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  offline-ci:
+    name: Offline CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  platform-e2e:
+    name: Platform e2e
+    permissions:
+      contents: read
+    uses: ./.github/workflows/platform-e2e.yml
+    with:
+      sha: ${{ github.sha }}
