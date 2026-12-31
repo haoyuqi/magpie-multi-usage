@@ -29,7 +29,7 @@ Run applicable offline checks (`node --test test/*.test.mjs`, `node .github/scri
 
 ## Delivery
 
-- Branch from `main` as `<type>/<issue-number>-<kebab-case-description>`, or `<type>/<kebab-case-description>` when there is no issue. Supported types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`.
+- Branch from `main` as `<type>/<kebab-case-description>`. Supported types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`.
 - Commit messages and pull request titles use `<type>(<scope>): <imperative summary>` in lowercase English, without a trailing period, within 72 characters.
 - Keep commits focused on one goal, describe observable behavior, and record verification checks in the body.
 - Do not commit, push, or open or merge pull requests without explicit user authorization.
